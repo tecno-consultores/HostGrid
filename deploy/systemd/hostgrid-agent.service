@@ -1,0 +1,21 @@
+[Unit]
+Description=HostGrid Security Posture & Governed Patching Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Por defecto el agente corre en modo solo lectura (dry-run).
+# Para habilitar parcheo vivo aprobado (Maker-Checker + Safe Mode),
+# defina HOSTGRID_AGENT_EXTRA_ARGS="--allow-mutation=true" en /etc/default/hostgrid-agent.
+EnvironmentFile=-/etc/default/hostgrid-agent
+ExecStart=/usr/local/bin/hostgrid-agent run --config /etc/hostgrid/agent.json $HOSTGRID_AGENT_EXTRA_ARGS
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

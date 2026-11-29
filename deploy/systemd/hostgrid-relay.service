@@ -1,0 +1,24 @@
+[Unit]
+Description=HostGrid DMZ Relay Node (TLS 1.3 / mTLS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hostgrid
+Group=hostgrid
+EnvironmentFile=/etc/hostgrid/relay.env
+ExecStart=/usr/local/bin/hostgrid-relay
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/cache/hostgrid-relay
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

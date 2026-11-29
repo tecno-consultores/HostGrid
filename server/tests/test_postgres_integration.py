@@ -1,0 +1,425 @@
+"""Real PostgreSQL 17 integration tests (Alembic, WORM advisory locks, full API & patching)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from alembic.config import Config
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from alembic import command
+from app.core.config import Settings
+from app.core.security import hash_password, sha256_hex
+from app.db.base import create_engine_and_sessionmaker, init_schema
+from app.db.models import User
+from app.main import create_app
+from app.services.eol.detector import seed_eol_catalog
+from app.services.worm import append_audit_log, verify_audit_chain
+from tests.conftest import FIXTURES_DIR, login_as
+
+pytestmark = pytest.mark.postgres
+
+SERVER_ROOT = Path(__file__).resolve().parents[1]
+EXPECTED_TABLES = {
+    "users",
+    "enrollment_tokens",
+    "hosts",
+    "snapshots",
+    "snapshot_packages",
+    "findings",
+    "snapshot_drift_items",
+    "cve_advisories",
+    "host_cve_matches",
+    "eol_catalog",
+    "tool_bundles",
+    "audit_logs",
+    "patch_plans",
+    "patch_approvals",
+    "idempotency_records",
+}
+
+
+def _require_pg_url() -> str:
+    pg_url = os.environ.get("HOSTGRID_PG_TEST_URL", "").strip()
+    if not pg_url:
+        pytest.skip("HOSTGRID_PG_TEST_URL not set; skipping real PostgreSQL integration test")
+    return pg_url
+
+
+def _alembic_config() -> Config:
+    cfg = Config(str(SERVER_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(SERVER_ROOT / "alembic"))
+    return cfg
+
+
+async def _fetch_public_tables(pg_url: str) -> set[str]:
+    engine, _ = create_engine_and_sessionmaker(pg_url)
+    try:
+        async with engine.connect() as conn:
+            result = await conn.execute(
+                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+            )
+            return {str(row[0]) for row in result.fetchall()}
+    finally:
+        await engine.dispose()
+
+
+async def _truncate_all_tables(engine: AsyncEngine) -> None:
+    table_list = ", ".join(sorted(EXPECTED_TABLES))
+    async with engine.begin() as conn:
+        await conn.execute(text(f"TRUNCATE TABLE {table_list} RESTART IDENTITY CASCADE"))
+
+
+def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify full Alembic downgrade/upgrade/downgrade/upgrade cycle against PostgreSQL 17."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    cfg = _alembic_config()
+
+    command.downgrade(cfg, "base")
+    command.upgrade(cfg, "head")
+    tables_after_up = asyncio.run(_fetch_public_tables(pg_url))
+    assert EXPECTED_TABLES.issubset(tables_after_up)
+
+    command.downgrade(cfg, "base")
+    tables_after_down = asyncio.run(_fetch_public_tables(pg_url))
+    assert EXPECTED_TABLES.isdisjoint(tables_after_down)
+
+    command.upgrade(cfg, "head")
+    tables_final = asyncio.run(_fetch_public_tables(pg_url))
+    assert EXPECTED_TABLES.issubset(tables_final)
+
+
+async def _append_concurrent_worm_entry(
+    session_factory: async_sessionmaker[AsyncSession],
+    idx: int,
+) -> None:
+    async with session_factory() as session:
+        await append_audit_log(
+            session,
+            actor_id=None,
+            actor_username=f"pg_worker_{idx}",
+            action="pg.concurrent_worm_test",
+            resource_type="test",
+            resource_id=f"item-{idx}",
+            details={"worker": idx},
+        )
+        await session.commit()
+
+
+async def test_postgres_worm_concurrent_advisory_lock() -> None:
+    """Verify pg_advisory_xact_lock serializes concurrent WORM audit writes cleanly."""
+    pg_url = _require_pg_url()
+    engine, session_factory = create_engine_and_sessionmaker(pg_url)
+    try:
+        await init_schema(engine)
+        await _truncate_all_tables(engine)
+        await asyncio.gather(
+            *[_append_concurrent_worm_entry(session_factory, idx) for idx in range(12)]
+        )
+        async with session_factory() as session:
+            verification = await verify_audit_chain(session)
+        assert verification.valid is True
+        assert verification.checked_records == 12
+        assert verification.first_seq_num == 1
+        assert verification.last_seq_num == 12
+        assert verification.broken_at_seq_num is None
+    finally:
+        await engine.dispose()
+
+
+async def _seed_pg_users(
+    session_factory: async_sessionmaker[AsyncSession],
+    passwords: dict[str, str],
+) -> None:
+    async with session_factory() as session:
+        await seed_eol_catalog(session)
+        session.add_all(
+            [
+                User(
+                    username="pg_admin",
+                    email="pg-admin@hostgrid.local",
+                    password_hash=hash_password(passwords["pg_admin"]),
+                    role="admin",
+                    is_active=True,
+                ),
+                User(
+                    username="pg_operator",
+                    email="pg-operator@hostgrid.local",
+                    password_hash=hash_password(passwords["pg_operator"]),
+                    role="operator",
+                    is_active=True,
+                ),
+                User(
+                    username="pg_approver",
+                    email="pg-approver@hostgrid.local",
+                    password_hash=hash_password(passwords["pg_approver"]),
+                    role="approver",
+                    is_active=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+
+def _build_pg_snapshot_payload(host_id: str) -> dict[str, object]:
+    lynis_dat = (FIXTURES_DIR / "lynis_debian8.dat").read_text(encoding="utf-8")
+    return {
+        "host_id": host_id,
+        "collected_at": datetime.now(UTC).isoformat(),
+        "agent_version": "0.1.0",
+        "connectivity_mode": "lan",
+        "probe": {
+            "os_family": "debian",
+            "os_name": "Debian GNU/Linux",
+            "os_version": "12",
+            "kernel_version": "6.1.0-26-amd64",
+            "arch": "amd64",
+            "init_system": "systemd",
+            "capabilities": {
+                "network_inspector": {
+                    "status": "supported",
+                    "binary": "ss",
+                    "fallback_used": False,
+                }
+            },
+        },
+        "packages": [
+            {
+                "package_manager": "dpkg",
+                "name": "openssh-server",
+                "source_package": "openssh",
+                "epoch": "1",
+                "version": "9.2p1-2+deb12u1",
+                "release": "",
+                "arch": "amd64",
+            }
+        ],
+        "network": {
+            "listening_sockets": [
+                {
+                    "proto": "tcp",
+                    "local_addr": "127.0.0.1",
+                    "port": 22,
+                    "process": "sshd",
+                    "pid": 120,
+                }
+            ]
+        },
+        "services": [{"name": "ssh.service", "state": "running", "init_system": "systemd"}],
+        "sysctl": {"net.ipv4.ip_forward": "0"},
+        "repos": {
+            "access_ok": True,
+            "configured_sources": ["deb https://mirror.internal/debian bookworm main"],
+            "check_detail": "ok",
+        },
+        "lynis": {"executed": True, "lynis_version": "3.1.4", "report_dat": lynis_dat},
+    }
+
+
+def _build_osv_feed_payload() -> str:
+    return json.dumps(
+        {
+            "vulns": [
+                {
+                    "id": "DSA-5724-1",
+                    "aliases": ["CVE-2024-6387"],
+                    "summary": "OpenSSH regreSSHion",
+                    "database_specific": {"severity": "CRITICAL"},
+                    "affected": [
+                        {
+                            "package": {"ecosystem": "Debian:12", "name": "openssh-server"},
+                            "ranges": [
+                                {"events": [{"introduced": "0"}, {"fixed": "1:9.2p1-2+deb12u3"}]}
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+
+async def _enroll_host_and_ingest(
+    client: httpx.AsyncClient,
+    admin_hdr: dict[str, str],
+) -> str:
+    tok_resp = await client.post(
+        "/api/v1/enrollments/tokens",
+        headers=admin_hdr,
+        json={"label": "pg-e2e", "environment": "prod", "ttl_minutes": 30},
+    )
+    assert tok_resp.status_code == 201
+    reg_resp = await client.post(
+        "/api/v1/enrollments/register",
+        json={
+            "enrollment_token": tok_resp.json()["enrollment_token"],
+            "hostname": "pg-srv-01.internal",
+            "machine_id_hash": sha256_hex("pg-srv-01-machine"),
+            "os_family": "debian",
+            "os_name": "Debian GNU/Linux",
+            "os_version": "12",
+            "kernel_version": "6.1.0-26-amd64",
+            "arch": "amd64",
+            "init_system": "systemd",
+            "connectivity_mode": "lan",
+        },
+    )
+    assert reg_resp.status_code == 201
+    host_id = str(reg_resp.json()["host_id"])
+    agent_cred = str(reg_resp.json()["agent_credential"])
+
+    snap_resp = await client.post(
+        "/api/v1/snapshots",
+        headers={"Authorization": f"Bearer {agent_cred}"},
+        json=_build_pg_snapshot_payload(host_id),
+    )
+    assert snap_resp.status_code == 201
+    return host_id
+
+
+async def _verify_cve_and_patching_flow(
+    client: httpx.AsyncClient,
+    *,
+    admin_hdr: dict[str, str],
+    op_hdr: dict[str, str],
+    approver_hdr: dict[str, str],
+    host_id: str,
+) -> None:
+    cve_resp = await client.post(
+        "/api/v1/cves/import-feed",
+        headers=admin_hdr,
+        json={
+            "feed_format": "osv",
+            "ecosystem": "Debian:12",
+            "payload": _build_osv_feed_payload(),
+            "rescan_fleet": True,
+        },
+    )
+    assert cve_resp.status_code == 200
+    search_resp = await client.get("/api/v1/cves/search?q=CVE-2024-6387", headers=admin_hdr)
+    assert search_resp.status_code == 200
+    assert search_resp.json()["total"] == 1
+
+    idem_key = str(uuid4())
+    plan_payload = {
+        "title": "PG Integration Patch Plan",
+        "target_host_ids": [host_id],
+        "packages": ["openssh-server"],
+        "canary_percent": 50,
+        "max_wave_percent": 100,
+    }
+    plan_1 = await client.post(
+        "/api/v1/patching/plans",
+        headers={**op_hdr, "Idempotency-Key": idem_key},
+        json=plan_payload,
+    )
+    assert plan_1.status_code == 201
+    plan_id = str(plan_1.json()["id"])
+
+    plan_replay = await client.post(
+        "/api/v1/patching/plans",
+        headers={**op_hdr, "Idempotency-Key": idem_key},
+        json=plan_payload,
+    )
+    assert plan_replay.status_code == 201
+    assert plan_replay.json()["id"] == plan_id
+
+    plan_conflict = await client.post(
+        "/api/v1/patching/plans",
+        headers={**op_hdr, "Idempotency-Key": idem_key},
+        json={**plan_payload, "title": "Tampered Title"},
+    )
+    assert plan_conflict.status_code == 409
+
+    dry_run = await client.post(
+        f"/api/v1/patching/plans/{plan_id}/dry-run",
+        headers=op_hdr,
+        json={
+            "outcomes": [
+                {
+                    "host_id": host_id,
+                    "succeeded": True,
+                    "repo_verified": True,
+                    "planned_changes_count": 1,
+                }
+            ]
+        },
+    )
+    assert dry_run.status_code == 200
+    assert dry_run.json()["status"] == "PENDING_APPROVAL"
+
+    self_approve = await client.post(
+        f"/api/v1/patching/plans/{plan_id}/decision",
+        headers=op_hdr,
+        json={"decision": "approved", "rationale": "Self approval should fail"},
+    )
+    assert self_approve.status_code == 403
+
+    approved = await client.post(
+        f"/api/v1/patching/plans/{plan_id}/decision",
+        headers=approver_hdr,
+        json={"decision": "approved", "rationale": "Verified in PG integration test"},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "APPROVED"
+
+    worm_resp = await client.get("/api/v1/audit/verify", headers=admin_hdr)
+    assert worm_resp.status_code == 200
+    worm_data = worm_resp.json()
+    assert worm_data["valid"] is True
+    assert worm_data["checked_records"] >= 6
+
+
+async def test_postgres_full_api_patching_and_idempotency(
+    tmp_path: Path,
+    ed25519_keys: tuple[str, str],
+) -> None:
+    """Verify full API, CVE scan, idempotency, Maker-Checker, and WORM on PostgreSQL 17."""
+    pg_url = _require_pg_url()
+    priv_b64, pub_b64 = ed25519_keys
+    bundles_dir = tmp_path / "bundles"
+    bundles_dir.mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        DATABASE_URL=pg_url,
+        HOSTGRID_BUNDLES_DIR=str(bundles_dir),
+        HOSTGRID_BUNDLE_SIGNING_PRIVKEY_B64=priv_b64,
+        HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64=pub_b64,
+    )
+    app = create_app(settings)
+    passwords = {
+        "pg_admin": f"fake-PgAdmin-{secrets.token_hex(8)}",
+        "pg_operator": f"fake-PgOper-{secrets.token_hex(8)}",
+        "pg_approver": f"fake-PgAppr-{secrets.token_hex(8)}",
+    }
+    try:
+        await init_schema(app.state.engine)
+        await _truncate_all_tables(app.state.engine)
+        await _seed_pg_users(app.state.session_factory, passwords)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://pgtest") as client:
+            admin_tok = await login_as(client, "pg_admin", passwords["pg_admin"])
+            op_tok = await login_as(client, "pg_operator", passwords["pg_operator"])
+            appr_tok = await login_as(client, "pg_approver", passwords["pg_approver"])
+            admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+            host_id = await _enroll_host_and_ingest(client, admin_hdr)
+            await _verify_cve_and_patching_flow(
+                client,
+                admin_hdr=admin_hdr,
+                op_hdr={"Authorization": f"Bearer {op_tok}"},
+                approver_hdr={"Authorization": f"Bearer {appr_tok}"},
+                host_id=host_id,
+            )
+    finally:
+        await app.state.engine.dispose()

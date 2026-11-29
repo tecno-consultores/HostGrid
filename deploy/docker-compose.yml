@@ -113,6 +113,12 @@ services:
         condition: service_healthy
     networks:
       - hostgrid_edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   relay:
     profiles:

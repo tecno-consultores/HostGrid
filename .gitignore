@@ -35,6 +35,7 @@ web/.vite/
 .env.local
 .env.*.local
 deploy/.env
+deploy/certs/
 tools-packaging/keys/
 
 # Bases de datos locales y artefactos/bundles generados
@@ -42,6 +43,7 @@ tools-packaging/keys/
 *.sqlite3
 *.db
 *.bundle
+.tmp-e2e-*/
 tools-packaging/out/
 
 # Sistema operativo e IDE

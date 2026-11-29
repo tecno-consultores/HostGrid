@@ -46,7 +46,7 @@ Documentación de referencia:
 ### Prerrequisitos
 
 - Docker Engine y Docker Compose v2 (`docker compose`).
-- GNU `make` y `openssl`.
+- No requiere `make`, `openssl`, Go, Python ni Node en el host: usa `./scripts/make-in-docker.sh <target>` (o `make <target>` si GNU `make` está disponible).
 
 ### 1. Configurar variables de entorno (despliegue)
 
@@ -59,24 +59,49 @@ openssl rand -hex 32   # Usar para POSTGRES_PASSWORD
 openssl rand -hex 32   # Usar para HOSTGRID_JWT_SECRET
 ```
 
-### 2. Comandos disponibles (`Makefile`)
+### 2. Comandos disponibles (`Makefile` ejecutado en Docker)
 
-Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores Docker efímeros sin requerir toolchains locales:
+Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores Docker efímeros (incluido GNU `make` vía `./scripts/make-in-docker.sh`):
 
 ```bash
-make help               # Lista todos los targets disponibles
-make validate-compose   # Valida sintaxis de deploy/docker-compose.yml sin exponer secretos reales
-make build-agent        # Compila hostgrid-agent estático (CGO_ENABLED=0) para amd64, arm64 y 386 en dist/agent/
-make build-relay        # Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y arm64 en dist/relay/
-make lint-agent         # Ejecuta gofmt check y go vet sobre agent/
-make lint-relay         # Ejecuta gofmt check y go vet sobre relay/
-make lint-server        # Ejecuta ruff y mypy --strict sobre server/
-make lint-web           # Ejecuta typecheck y eslint sobre web/
-make lint-shell         # Valida scripts POSIX con shellcheck -s sh
-make test               # Ejecuta todas las suites de pruebas (server, agent, relay y web)
-make up                 # Levanta PostgreSQL + Control Plane + Frontend Web
-make down               # Detiene el stack
+./scripts/make-in-docker.sh help               # Lista todos los targets disponibles
+./scripts/make-in-docker.sh validate-compose   # Valida sintaxis de docker-compose.yml y docker-compose.integration.yml
+./scripts/make-in-docker.sh generate-pki       # Genera CA interna, certificados TLS 1.3/mTLS y par Ed25519 en deploy/certs/
+./scripts/make-in-docker.sh build-agent        # Compila hostgrid-agent estático (CGO_ENABLED=0) para amd64, arm64 y 386
+./scripts/make-in-docker.sh build-relay        # Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y arm64
+./scripts/make-in-docker.sh lint-agent         # Ejecuta gofmt check y go vet sobre agent/
+./scripts/make-in-docker.sh lint-relay         # Ejecuta gofmt check y go vet sobre relay/
+./scripts/make-in-docker.sh lint-server        # Ejecuta ruff y mypy --strict sobre server/
+./scripts/make-in-docker.sh lint-web           # Ejecuta typecheck y eslint sobre web/
+./scripts/make-in-docker.sh lint-shell         # Valida scripts POSIX con shellcheck -s sh
+./scripts/make-in-docker.sh test               # Ejecuta suites unitarias (server, agent, relay y web)
+./scripts/make-in-docker.sh test-pg            # Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
+./scripts/make-in-docker.sh test-e2e-stack     # Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
+./scripts/make-in-docker.sh scan-trivy         # Ejecuta Trivy config + fs (0 hallazgos HIGH/CRITICAL)
+./scripts/make-in-docker.sh bundle-lynis LYNIS_SOURCE_DIR=/ruta/lynis LYNIS_VERSION=3.1.4  # Empaqueta y firma Lynis portable
+./scripts/make-in-docker.sh up                 # Levanta PostgreSQL + Control Plane + Frontend Web
+./scripts/make-in-docker.sh down               # Detiene el stack
 ```
+
+### 3. Generación de PKI TLS 1.3/mTLS e instalación en servidores Linux
+
+Para generar una CA interna, certificados mTLS (`server`, `web`, `relay`, `agent`) y el par Ed25519 en `deploy/certs/` (excluido en `.gitignore`) dentro de Docker:
+
+```bash
+./scripts/make-in-docker.sh generate-pki PKI_ARGS="--server-san DNS:controlplane.internal --relay-san DNS:relay.dmz"
+```
+
+Para instalar los binarios estáticos y sus servicios `systemd` o `SysVinit` en los nodos monitoreados o Relay DMZ:
+
+```bash
+# En cada servidor Linux monitoreado (soporta systemd y SysVinit automáticamente)
+sudo ./deploy/install-host.sh --role agent --binary ./dist/agent/hostgrid-agent-linux-amd64
+
+# En el nodo Relay DMZ (crea usuario hostgrid, /var/cache/hostgrid-relay y unidad systemd)
+sudo ./deploy/install-host.sh --role relay --binary ./dist/relay/hostgrid-relay-linux-amd64
+```
+
+La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy.
 
 ---
 

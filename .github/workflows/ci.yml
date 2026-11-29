@@ -1,0 +1,72 @@
+name: HostGrid CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Static Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run linters and compose validation via containerized make
+        run: |
+          ./scripts/make-in-docker.sh lint-agent
+          ./scripts/make-in-docker.sh lint-relay
+          ./scripts/make-in-docker.sh lint-server
+          ./scripts/make-in-docker.sh lint-web
+          ./scripts/make-in-docker.sh lint-shell
+          ./scripts/make-in-docker.sh validate-compose
+
+  unit-tests:
+    name: Unit & Component Suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run unit tests and frontend build via containerized make
+        run: |
+          ./scripts/make-in-docker.sh test-agent
+          ./scripts/make-in-docker.sh test-relay
+          ./scripts/make-in-docker.sh test-server
+          ./scripts/make-in-docker.sh test-web
+          ./scripts/make-in-docker.sh build-web
+
+  postgres-integration:
+    name: PostgreSQL 17 Integration
+    runs-on: ubuntu-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run PostgreSQL 17 integration suite via containerized make
+        run: ./scripts/make-in-docker.sh test-pg
+
+  e2e-stack-mtls:
+    name: Full-Stack Docker TLS 1.3 + mTLS E2E
+    runs-on: ubuntu-latest
+    needs: [lint, unit-tests]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build static binaries and run full-stack mTLS E2E via containerized make
+        run: |
+          ./scripts/make-in-docker.sh build-agent
+          ./scripts/make-in-docker.sh build-relay
+          ./scripts/make-in-docker.sh test-e2e-stack
+
+  security-trivy:
+    name: Trivy IaC, Secret & Vulnerability Scan
+    runs-on: ubuntu-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run Trivy security scan via containerized make
+        run: ./scripts/make-in-docker.sh scan-trivy

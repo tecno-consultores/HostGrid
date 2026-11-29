@@ -4,9 +4,12 @@ VERSION ?= 0.1.0
 GO_IMAGE ?= golang:1.22-alpine
 PY_IMAGE ?= python:3.12-slim
 NODE_IMAGE ?= node:22-alpine
+PG_IMAGE ?= postgres:17-alpine
 SHELLCHECK_IMAGE ?= koalaman/shellcheck-alpine:v0.10.0
+TRIVY_IMAGE ?= aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 
 COMPOSE_FILE := $(CURDIR)/deploy/docker-compose.yml
+INTEGRATION_COMPOSE_FILE := $(CURDIR)/deploy/docker-compose.integration.yml
 ENV_FILE := $(CURDIR)/deploy/.env
 AGENT_DIR := $(CURDIR)/agent
 RELAY_DIR := $(CURDIR)/relay
@@ -14,14 +17,17 @@ SERVER_DIR := $(CURDIR)/server
 WEB_DIR := $(CURDIR)/web
 DIST_AGENT_DIR := $(CURDIR)/dist/agent
 DIST_RELAY_DIR := $(CURDIR)/dist/relay
+LYNIS_OUT_DIR ?= $(CURDIR)/tools-packaging/out
 
 DOCKER_USER := -u $$(id -u):$$(id -g)
+DOCKER_HARDEN := --rm --restart=no --init --security-opt=no-new-privileges:true
 
 .PHONY: help build-agent lint-agent test-agent \
         build-relay lint-relay test-relay \
         lint-server test-server lint-shell \
         lint-web test-web build-web \
-        test bundle-lynis validate-compose \
+        test test-pg test-e2e-stack scan-trivy \
+        generate-pki bundle-lynis validate-compose \
         up down logs clean
 
 help: ## Muestra los comandos disponibles de HostGrid
@@ -31,7 +37,7 @@ help: ## Muestra los comandos disponibles de HostGrid
 
 build-agent: ## Compila hostgrid-agent estático (CGO_ENABLED=0) para amd64, arm64 y 386
 	@mkdir -p "$(DIST_AGENT_DIR)"
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
@@ -49,7 +55,7 @@ build-agent: ## Compila hostgrid-agent estático (CGO_ENABLED=0) para amd64, arm
 			cd /workspace/dist/agent && sha256sum hostgrid-agent-linux-* > SHA256SUMS'
 
 lint-agent: ## Ejecuta gofmt check y go vet sobre el agente Go
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
@@ -62,7 +68,7 @@ lint-agent: ## Ejecuta gofmt check y go vet sobre el agente Go
 			go vet ./...'
 
 test-agent: ## Ejecuta pruebas unitarias del agente Go en contenedor efímero
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
@@ -73,7 +79,7 @@ test-agent: ## Ejecuta pruebas unitarias del agente Go en contenedor efímero
 
 build-relay: ## Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y arm64
 	@mkdir -p "$(DIST_RELAY_DIR)"
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
@@ -91,7 +97,7 @@ build-relay: ## Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y ar
 			cd /workspace/dist/relay && sha256sum hostgrid-relay-linux-* > SHA256SUMS'
 
 lint-relay: ## Ejecuta gofmt check y go vet sobre el nodo Relay DMZ
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
@@ -104,7 +110,7 @@ lint-relay: ## Ejecuta gofmt check y go vet sobre el nodo Relay DMZ
 			go vet ./...'
 
 test-relay: ## Ejecuta pruebas unitarias del nodo Relay DMZ en contenedor efímero
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
@@ -114,7 +120,7 @@ test-relay: ## Ejecuta pruebas unitarias del nodo Relay DMZ en contenedor efíme
 		"$(GO_IMAGE)" go test -v ./...
 
 lint-server: ## Ejecuta ruff y mypy --strict sobre el backend Python
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e PIP_CACHE_DIR=/tmp/pip-cache \
 		-v "$(SERVER_DIR):/src:ro" \
@@ -129,7 +135,7 @@ lint-server: ## Ejecuta ruff y mypy --strict sobre el backend Python
 			PYTHONPATH=/src /tmp/venv/bin/mypy --strict --cache-dir=/tmp/mypy app tests'
 
 test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e PIP_CACHE_DIR=/tmp/pip-cache \
 		-e COVERAGE_FILE=/tmp/.coverage \
@@ -143,19 +149,31 @@ test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
 			/tmp/venv/bin/pip uninstall -y --quiet hostgrid-server; \
 			PYTHONPATH=/src /tmp/venv/bin/pytest -o cache_dir=/tmp/pytest-cache'
 
-lint-shell: ## Valida scripts POSIX/Bash con shellcheck (cuando existan)
+lint-shell: ## Valida scripts POSIX con shellcheck -s sh
 	@scripts=""; \
-	for f in "$(CURDIR)/agentless/collect_posix.sh" "$(CURDIR)/tools-packaging/build_lynis_bundle.sh" "$(CURDIR)/server/docker-entrypoint.sh" "$(CURDIR)/web/docker-entrypoint.sh"; do \
+	for f in \
+		"$(CURDIR)/agentless/collect_posix.sh" \
+		"$(CURDIR)/tools-packaging/build_lynis_bundle.sh" \
+		"$(CURDIR)/server/docker-entrypoint.sh" \
+		"$(CURDIR)/web/docker-entrypoint.sh" \
+		"$(CURDIR)/deploy/generate-pki.sh" \
+		"$(CURDIR)/deploy/install-host.sh" \
+		"$(CURDIR)/deploy/sysvinit/hostgrid-agent" \
+		"$(CURDIR)/scripts/make-in-docker.sh" \
+		"$(CURDIR)/scripts/test-postgres.sh" \
+		"$(CURDIR)/scripts/integration-e2e.sh"; do \
 		if [ -f "$$f" ]; then scripts="$$scripts /workspace/$${f#$(CURDIR)/}"; fi; \
 	done; \
 	if [ -z "$$scripts" ]; then \
-		echo "Sin scripts shell implementados aún (esperado en Fase 0)."; \
+		echo "Sin scripts shell implementados."; \
 	else \
-		docker run --rm $(DOCKER_USER) -v "$(CURDIR):/workspace:ro" "$(SHELLCHECK_IMAGE)" shellcheck -s sh $$scripts; \
+		docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+			-v "$(CURDIR):/workspace:ro" \
+			"$(SHELLCHECK_IMAGE)" shellcheck -s sh $$scripts; \
 	fi
 
 lint-web: ## Ejecuta typecheck y eslint del frontend en contenedor Node efímero
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e npm_config_cache=/tmp/npm-cache \
 		-v "$(WEB_DIR):/src" \
@@ -163,7 +181,7 @@ lint-web: ## Ejecuta typecheck y eslint del frontend en contenedor Node efímero
 		"$(NODE_IMAGE)" sh -c 'npm ci --ignore-scripts && npm run typecheck && npm run lint'
 
 test-web: ## Ejecuta pruebas unitarias del frontend con Vitest en contenedor Node efímero
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e npm_config_cache=/tmp/npm-cache \
 		-v "$(WEB_DIR):/src" \
@@ -171,7 +189,7 @@ test-web: ## Ejecuta pruebas unitarias del frontend con Vitest en contenedor Nod
 		"$(NODE_IMAGE)" sh -c 'npm ci --ignore-scripts && npm test'
 
 build-web: ## Compila bundle de producción del frontend en contenedor Node efímero
-	docker run --rm $(DOCKER_USER) \
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e npm_config_cache=/tmp/npm-cache \
 		-v "$(WEB_DIR):/src" \
@@ -180,17 +198,78 @@ build-web: ## Compila bundle de producción del frontend en contenedor Node efí
 
 test: test-server test-agent test-relay test-web ## Ejecuta todas las suites de pruebas (server, agent, relay, web)
 
-bundle-lynis: ## Empaqueta y firma el bundle portable de Lynis (Fase 1)
-	@test -x "$(CURDIR)/tools-packaging/build_lynis_bundle.sh" || { \
-		echo "tools-packaging/build_lynis_bundle.sh aún no está implementado (Fase 1)."; exit 1; \
-	}
-	"$(CURDIR)/tools-packaging/build_lynis_bundle.sh"
+test-pg: ## Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
+	PG_IMAGE="$(PG_IMAGE)" PY_IMAGE="$(PY_IMAGE)" "$(CURDIR)/scripts/test-postgres.sh"
 
-validate-compose: ## Valida la sintaxis de deploy/docker-compose.yml (incluyendo perfil relay) sin exponer secretos reales
+test-e2e-stack: ## Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
+	PY_IMAGE="$(PY_IMAGE)" "$(CURDIR)/scripts/integration-e2e.sh"
+
+scan-trivy: ## Escanea Dockerfiles, Compose y dependencias con Trivy (0 HIGH/CRITICAL)
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e TRIVY_CACHE_DIR=/tmp/trivy-cache \
+		-v "$(CURDIR):/workspace:ro" \
+		-w /workspace \
+		"$(TRIVY_IMAGE)" config --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e TRIVY_CACHE_DIR=/tmp/trivy-cache \
+		-v "$(CURDIR):/workspace:ro" \
+		-w /workspace \
+		"$(TRIVY_IMAGE)" fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
+
+generate-pki: ## Genera PKI TLS 1.3/mTLS y par Ed25519 en deploy/certs/ en contenedor Docker (admite PKI_ARGS="...")
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-v "$(CURDIR):$(CURDIR)" \
+		-w "$(CURDIR)" \
+		"$(PY_IMAGE)" sh "$(CURDIR)/deploy/generate-pki.sh" $(PKI_ARGS)
+
+bundle-lynis: ## Empaqueta y firma Lynis portable en contenedor Docker (requiere LYNIS_SOURCE_DIR y LYNIS_VERSION)
+	@test -n "$(LYNIS_SOURCE_DIR)" && test -n "$(LYNIS_VERSION)" || { \
+		echo "Uso: make bundle-lynis LYNIS_SOURCE_DIR=/ruta/lynis LYNIS_VERSION=3.1.4 [LYNIS_PRIVKEY=/ruta/key.pem]"; \
+		exit 2; \
+	}
+	@mkdir -p "$(LYNIS_OUT_DIR)"
+	@if [ -n "$(LYNIS_PRIVKEY)" ]; then \
+		docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+			-e HOME=/tmp \
+			-v "$(CURDIR):$(CURDIR)" \
+			-v "$(LYNIS_SOURCE_DIR):/lynis-src:ro" \
+			-v "$(LYNIS_OUT_DIR):/lynis-out" \
+			-v "$(LYNIS_PRIVKEY):/lynis-priv.key:ro" \
+			-w "$(CURDIR)" \
+			"$(PY_IMAGE)" sh "$(CURDIR)/tools-packaging/build_lynis_bundle.sh" \
+				--source-dir /lynis-src \
+				--version "$(LYNIS_VERSION)" \
+				--out-dir /lynis-out \
+				--privkey /lynis-priv.key; \
+	else \
+		docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+			-e HOME=/tmp \
+			-v "$(CURDIR):$(CURDIR)" \
+			-v "$(LYNIS_SOURCE_DIR):/lynis-src:ro" \
+			-v "$(LYNIS_OUT_DIR):/lynis-out" \
+			-w "$(CURDIR)" \
+			"$(PY_IMAGE)" sh "$(CURDIR)/tools-packaging/build_lynis_bundle.sh" \
+				--source-dir /lynis-src \
+				--version "$(LYNIS_VERSION)" \
+				--out-dir /lynis-out \
+				--generate-key; \
+	fi
+
+validate-compose: ## Valida sintaxis de docker-compose.yml y docker-compose.integration.yml
 	POSTGRES_PASSWORD=ephemeral_compose_validation_only \
 	HOSTGRID_JWT_SECRET=ephemeral_compose_validation_secret_only \
 	docker compose --profile relay -f "$(COMPOSE_FILE)" config --quiet
-	@echo "docker-compose.yml válido."
+	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
+	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
+	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
+	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+	HOSTGRID_E2E_PKI_DIR=/tmp/ephemeral-pki \
+	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" config --quiet
+	@echo "docker-compose.yml y docker-compose.integration.yml válidos."
 
 up: ## Levanta el stack de Control Plane + DB + Frontend con Docker Compose
 	@test -f "$(ENV_FILE)" || { echo "Falta $(ENV_FILE). Copie deploy/.env.example y configure secretos."; exit 1; }
