@@ -11,7 +11,9 @@ from app.api.v1 import (
     bundles,
     cves,
     enrollments,
+    eol,
     hosts,
+    mcp,
     patching,
     reports,
     snapshots,
@@ -26,7 +28,9 @@ api_v1_router.include_router(agents.router)
 api_v1_router.include_router(hosts.router)
 api_v1_router.include_router(snapshots.router)
 api_v1_router.include_router(cves.router)
+api_v1_router.include_router(eol.router)
 api_v1_router.include_router(bundles.router)
 api_v1_router.include_router(reports.router)
 api_v1_router.include_router(audit.router)
 api_v1_router.include_router(patching.router)
+api_v1_router.include_router(mcp.router)

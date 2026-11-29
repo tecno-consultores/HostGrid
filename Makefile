@@ -26,6 +26,7 @@ DOCKER_HARDEN := --rm --restart=no --init --security-opt=no-new-privileges:true
         build-relay lint-relay test-relay \
         lint-server test-server lint-shell \
         lint-web test-web build-web \
+        package-linux \
         test test-pg test-e2e-stack scan-trivy \
         generate-pki bundle-lynis validate-compose \
         up down logs clean
@@ -154,6 +155,7 @@ lint-shell: ## Valida scripts POSIX con shellcheck -s sh
 	for f in \
 		"$(CURDIR)/agentless/collect_posix.sh" \
 		"$(CURDIR)/tools-packaging/build_lynis_bundle.sh" \
+		"$(CURDIR)/tools-packaging/build_linux_packages.sh" \
 		"$(CURDIR)/server/docker-entrypoint.sh" \
 		"$(CURDIR)/web/docker-entrypoint.sh" \
 		"$(CURDIR)/deploy/generate-pki.sh" \
@@ -195,6 +197,16 @@ build-web: ## Compila bundle de producción del frontend en contenedor Node efí
 		-v "$(WEB_DIR):/src" \
 		-w /src \
 		"$(NODE_IMAGE)" sh -c 'npm ci --ignore-scripts && npm run build'
+
+package-linux: build-agent build-relay ## Empaqueta binarios estáticos como .deb y .rpm en contenedor Docker
+	@if ! docker image inspect hostgrid-packager:local >/dev/null 2>&1; then \
+		docker build -t hostgrid-packager:local -f "$(CURDIR)/deploy/Dockerfile.packager" "$(CURDIR)"; \
+	fi
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-v "$(CURDIR):$(CURDIR)" \
+		-w "$(CURDIR)" \
+		hostgrid-packager:local sh "$(CURDIR)/tools-packaging/build_linux_packages.sh" --version "$(VERSION)"
 
 test: test-server test-agent test-relay test-web ## Ejecuta todas las suites de pruebas (server, agent, relay, web)
 

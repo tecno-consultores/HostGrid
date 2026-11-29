@@ -391,6 +391,103 @@ async def _verify_cve_and_patching_flow(
     assert worm_data["checked_records"] >= 6
 
 
+async def _verify_pg_eol_and_mcp_flow(
+    client: httpx.AsyncClient,
+    *,
+    admin_hdr: dict[str, str],
+    op_hdr: dict[str, str],
+    approver_hdr: dict[str, str],
+    host_id: str,
+) -> None:
+    eol_list = await client.get("/api/v1/eol?os_family=debian", headers=op_hdr)
+    assert eol_list.status_code == 200
+    assert eol_list.json()["total"] >= 1
+
+    eol_import = await client.post(
+        "/api/v1/eol/import",
+        headers=admin_hdr,
+        json={
+            "entries": [
+                {
+                    "os_family": "debian",
+                    "os_version": "12",
+                    "codename": "bookworm",
+                    "standard_eol_date": "2028-06-10",
+                    "notes": "PG17 EOL sync check",
+                }
+            ],
+            "reevaluate_fleet": True,
+        },
+    )
+    assert eol_import.status_code == 200
+    assert eol_import.json()["hosts_reevaluated"] == 1
+
+    mcp_list = await client.post(
+        "/api/v1/mcp",
+        headers=op_hdr,
+        json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+    )
+    assert mcp_list.status_code == 200
+    assert len(mcp_list.json()["result"]["tools"]) == 10
+
+    mcp_hosts = await client.post(
+        "/api/v1/mcp",
+        headers=op_hdr,
+        json={
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "list_hosts", "arguments": {"limit": 10}},
+        },
+    )
+    assert mcp_hosts.status_code == 200
+    assert mcp_hosts.json()["result"]["structuredContent"]["total"] == 1
+
+    mcp_plan = await client.post(
+        "/api/v1/mcp",
+        headers=op_hdr,
+        json={
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_patch_plan",
+                "arguments": {
+                    "title": "PG17 MCP Patch Proposal",
+                    "target_host_ids": [host_id],
+                    "packages": ["openssh-server"],
+                    "canary_percent": 50,
+                    "max_wave_percent": 100,
+                },
+            },
+        },
+    )
+    assert mcp_plan.status_code == 200
+    assert mcp_plan.json()["result"]["structuredContent"]["status"] == "DRY_RUN_READY"
+
+    mcp_forbidden = await client.post(
+        "/api/v1/mcp",
+        headers=approver_hdr,
+        json={
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_patch_plan",
+                "arguments": {
+                    "title": "Unauthorized Approver Proposal",
+                    "target_host_ids": [host_id],
+                    "packages": ["openssh-server"],
+                    "canary_percent": 50,
+                    "max_wave_percent": 100,
+                },
+            },
+        },
+    )
+    assert mcp_forbidden.status_code == 200
+    assert mcp_forbidden.json()["error"]["code"] == -32003
+
+
 async def _verify_pg_session_and_agent_lifecycle(
     client: httpx.AsyncClient,
     *,
@@ -448,6 +545,13 @@ async def test_postgres_full_api_patching_and_idempotency(
             op_hdr = {"Authorization": f"Bearer {op_tok}"}
             host_id = await _enroll_host_and_ingest(client, admin_hdr)
             await _verify_cve_and_patching_flow(
+                client,
+                admin_hdr=admin_hdr,
+                op_hdr=op_hdr,
+                approver_hdr={"Authorization": f"Bearer {appr_tok}"},
+                host_id=host_id,
+            )
+            await _verify_pg_eol_and_mcp_flow(
                 client,
                 admin_hdr=admin_hdr,
                 op_hdr=op_hdr,

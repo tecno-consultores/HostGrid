@@ -370,3 +370,43 @@ export interface ToolBundleManifestResponse {
   readonly signature_b64: string;
   readonly download_url: string;
 }
+
+export interface EolCatalogItem {
+  readonly id: string;
+  readonly os_family: string;
+  readonly os_version: string;
+  readonly codename: string | null;
+  readonly release_date: string | null;
+  readonly standard_eol_date: string;
+  readonly extended_eol_date: string | null;
+  readonly notes: string | null;
+  readonly computed_status: "supported" | "approaching_eol" | "eol";
+}
+
+export interface EolCatalogEntryInput {
+  readonly os_family: "debian" | "ubuntu" | "rhel" | "centos" | "alpine" | "suse" | "other";
+  readonly os_version: string;
+  readonly codename?: string | null;
+  readonly release_date?: string | null;
+  readonly standard_eol_date: string;
+  readonly extended_eol_date?: string | null;
+  readonly notes?: string | null;
+}
+
+export interface EolCatalogImportRequest {
+  readonly entries: readonly EolCatalogEntryInput[];
+  readonly reevaluate_fleet: boolean;
+}
+
+export interface EolCatalogImportResponse {
+  readonly upserted: number;
+  readonly hosts_reevaluated: number;
+  readonly eol_hosts_count: number;
+  readonly approaching_eol_count: number;
+}
+
+export interface EolFleetReevaluateResponse {
+  readonly hosts_reevaluated: number;
+  readonly eol_hosts_count: number;
+  readonly approaching_eol_count: number;
+}

@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useCallback, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { Database, RefreshCw, Search } from "lucide-react";
+import { CalendarClock, Database, RefreshCw, Search } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
 import { EolBadge, SeverityBadge } from "../components/Badges";
 import { useAuth } from "../context/AuthContext";
@@ -8,6 +8,10 @@ import type {
   CveFeedFormat,
   CveFeedImportResponse,
   CveSearchResponse,
+  EolCatalogEntryInput,
+  EolCatalogImportResponse,
+  EolCatalogItem,
+  EolFleetReevaluateResponse,
   FleetRescanResponse,
 } from "../types/api";
 
@@ -27,6 +31,83 @@ export function CveSearchPage() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<CveFeedImportResponse | null>(null);
   const [rescanResult, setRescanResult] = useState<FleetRescanResponse | null>(null);
+
+  const [eolLoaded, setEolLoaded] = useState(false);
+  const [eolLoading, setEolLoading] = useState(false);
+  const [eolError, setEolError] = useState<string | null>(null);
+  const [eolFamilyFilter, setEolFamilyFilter] = useState("");
+  const [eolItems, setEolItems] = useState<readonly EolCatalogItem[]>([]);
+  const [eolJsonPayload, setEolJsonPayload] = useState("");
+  const [eolReevaluate, setEolReevaluate] = useState(true);
+  const [eolSaving, setEolSaving] = useState(false);
+  const [eolImportResult, setEolImportResult] = useState<EolCatalogImportResponse | null>(null);
+  const [eolReevalResult, setEolReevalResult] = useState<EolFleetReevaluateResponse | null>(null);
+
+  const loadEolCatalog = useCallback(async (familyFilter: string) => {
+    setEolLoading(true);
+    setEolError(null);
+    try {
+      const res = await hostGridApi.listEolCatalog(familyFilter);
+      setEolItems(res.items);
+      setEolLoaded(true);
+    } catch (err) {
+      setEolError(err instanceof ApiError ? err.detail : "Error cargando catálogo EOL offline.");
+    } finally {
+      setEolLoading(false);
+    }
+  }, []);
+
+  const handleEolImport = async (evt: FormEvent<HTMLFormElement>) => {
+    evt.preventDefault();
+    if (!eolJsonPayload.trim()) return;
+    setEolSaving(true);
+    setEolError(null);
+    setEolImportResult(null);
+    try {
+      const parsed: unknown = JSON.parse(eolJsonPayload);
+      const entries = (
+        Array.isArray(parsed)
+          ? parsed
+          : (parsed as { entries?: unknown }).entries
+      ) as EolCatalogEntryInput[];
+      if (!Array.isArray(entries) || entries.length === 0) {
+        setEolError("El JSON debe ser un arreglo de entradas EOL o un objeto con clave entries.");
+        setEolSaving(false);
+        return;
+      }
+      const res = await hostGridApi.importEolCatalog({
+        entries,
+        reevaluate_fleet: eolReevaluate,
+      });
+      setEolImportResult(res);
+      setEolJsonPayload("");
+      await loadEolCatalog(eolFamilyFilter);
+    } catch (err) {
+      setEolError(
+        err instanceof ApiError
+          ? err.detail
+          : "JSON inválido o error importando catálogo EOL offline."
+      );
+    } finally {
+      setEolSaving(false);
+    }
+  };
+
+  const handleReevaluateEol = async () => {
+    setEolSaving(true);
+    setEolError(null);
+    setEolReevalResult(null);
+    try {
+      const res = await hostGridApi.reevaluateFleetEol();
+      setEolReevalResult(res);
+    } catch (err) {
+      setEolError(
+        err instanceof ApiError ? err.detail : "Error re-evaluando estado EOL de la flota."
+      );
+    } finally {
+      setEolSaving(false);
+    }
+  };
 
   const handleSearch = async (evt: FormEvent<HTMLFormElement>) => {
     evt.preventDefault();
@@ -244,6 +325,196 @@ export function CveSearchPage() {
           </div>
         </details>
       )}
+
+      <details
+        className="hg-disclosure rounded-md border border-slate-800 bg-[#0f172a] p-4"
+        onToggle={(e) => {
+          if (e.currentTarget.open && !eolLoaded && !eolLoading) {
+            void loadEolCatalog(eolFamilyFilter);
+          }
+        }}
+      >
+        <summary className="text-sm font-semibold text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">
+          <CalendarClock className="h-4 w-4 text-sky-400" aria-hidden="true" />
+          <span>Catálogo EOL Offline de Distribuciones Linux</span>
+        </summary>
+
+        <div className="mt-4 space-y-4 border-t border-slate-800 pt-4">
+          {eolError && (
+            <div
+              role="alert"
+              className="rounded-md border border-red-800 bg-red-950 p-3 text-xs text-red-200"
+            >
+              {eolError}
+            </div>
+          )}
+
+          {eolImportResult && (
+            <div
+              role="status"
+              className="rounded-md border border-emerald-700 bg-emerald-950 p-3 text-xs text-emerald-100 tabular-nums"
+            >
+              Catálogo EOL actualizado: {eolImportResult.upserted} entradas guardadas,{" "}
+              {eolImportResult.hosts_reevaluated} servidores re-evaluados ({eolImportResult.eol_hosts_count}{" "}
+              EOL / {eolImportResult.approaching_eol_count} próximos a EOL).
+            </div>
+          )}
+
+          {eolReevalResult && (
+            <div
+              role="status"
+              className="rounded-md border border-sky-700 bg-sky-950 p-3 text-xs text-sky-100 tabular-nums"
+            >
+              Re-evaluación EOL completada: {eolReevalResult.hosts_reevaluated} servidores,{" "}
+              {eolReevalResult.eol_hosts_count} en EOL / {eolReevalResult.approaching_eol_count}{" "}
+              próximos a EOL.
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <label
+                htmlFor="eol-family-filter"
+                className="mb-1 block text-xs font-medium text-slate-300"
+              >
+                Filtrar por familia de sistema operativo
+              </label>
+              <select
+                id="eol-family-filter"
+                value={eolFamilyFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setEolFamilyFilter(val);
+                  void loadEolCatalog(val);
+                }}
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value="">Todas las distribuciones</option>
+                <option value="debian">Debian</option>
+                <option value="ubuntu">Ubuntu</option>
+                <option value="rhel">RHEL</option>
+                <option value="centos">CentOS</option>
+                <option value="alpine">Alpine</option>
+                <option value="suse">SUSE</option>
+              </select>
+            </div>
+
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={eolSaving}
+                onClick={() => void handleReevaluateEol()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Re-evaluar EOL de Flota</span>
+              </button>
+            )}
+          </div>
+
+          <div
+            tabIndex={0}
+            role="region"
+            aria-labelledby="eol-catalog-caption"
+            className="hg-table-wrapper hg-scroller rounded-md border border-slate-800 bg-[#0b1120]"
+          >
+            <table className="hg-data-table text-left text-xs">
+              <caption id="eol-catalog-caption" className="sr-only">
+                Catálogo offline de fechas End-of-Life de distribuciones Linux
+              </caption>
+              <thead>
+                <tr className="border-b border-slate-700 text-[11px] uppercase text-slate-300">
+                  <th scope="col" className="px-3 py-2">Distribución / Versión</th>
+                  <th scope="col" className="px-3 py-2">Codename</th>
+                  <th scope="col" className="px-3 py-2">EOL Estándar</th>
+                  <th scope="col" className="px-3 py-2">EOL Extendido</th>
+                  <th scope="col" className="px-3 py-2">Estado</th>
+                  <th scope="col" className="px-3 py-2">Notas</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800">
+                {eolLoading ? (
+                  <tr>
+                    <td colSpan={6} className="px-3 py-4 text-center text-slate-400">
+                      Cargando catálogo EOL...
+                    </td>
+                  </tr>
+                ) : eolItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-3 py-4 text-center text-slate-400">
+                      Sin registros EOL para el filtro seleccionado.
+                    </td>
+                  </tr>
+                ) : (
+                  eolItems.map((item) => (
+                    <tr key={item.id} className="hover:bg-slate-900/70">
+                      <th scope="row" className="px-3 py-2 font-mono text-sky-300">
+                        {item.os_family} {item.os_version}
+                      </th>
+                      <td data-label="Codename" className="px-3 py-2 font-mono text-slate-300">
+                        {item.codename ?? "—"}
+                      </td>
+                      <td data-label="EOL Estándar" className="px-3 py-2 font-mono tabular-nums text-slate-100">
+                        {item.standard_eol_date}
+                      </td>
+                      <td data-label="EOL Extendido" className="px-3 py-2 font-mono tabular-nums text-slate-300">
+                        {item.extended_eol_date ?? "—"}
+                      </td>
+                      <td data-label="Estado" className="px-3 py-2">
+                        <EolBadge status={item.computed_status} />
+                      </td>
+                      <td data-label="Notas" className="px-3 py-2 text-slate-400">
+                        {item.notes ?? "—"}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {isAdmin && (
+            <form onSubmit={(e) => void handleEolImport(e)} className="space-y-3 border-t border-slate-800 pt-3">
+              <div>
+                <label
+                  htmlFor="eol-import-payload"
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                >
+                  Importar / actualizar catálogo EOL offline (JSON)
+                </label>
+                <textarea
+                  id="eol-import-payload"
+                  rows={4}
+                  value={eolJsonPayload}
+                  onChange={(e) => setEolJsonPayload(e.target.value)}
+                  placeholder='[{"os_family":"debian","os_version":"12","codename":"bookworm","standard_eol_date":"2026-06-10","notes":"LTS"}]'
+                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={eolReevaluate}
+                    onChange={(e) => setEolReevaluate(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950"
+                  />
+                  <span>Re-evaluar automáticamente el estado EOL de toda la flota</span>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={!eolJsonPayload.trim() || eolSaving}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                >
+                  <span>{eolSaving ? "Importando..." : "Importar Catálogo EOL"}</span>
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </details>
 
       {error && (
         <div role="alert" className="rounded-md border border-red-800 bg-red-950 p-3 text-sm text-red-200">

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import DomainError
-from app.core.rbac import ActorContext
+from app.core.rbac import ActorContext, Role
 from app.core.security import (
     create_access_token,
     decode_access_token,
@@ -29,6 +31,69 @@ from app.services.worm import append_audit_log
 
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_MINUTES = 15
+
+
+async def _ensure_token_active(
+    session: AsyncSession,
+    claims: dict[str, Any],
+    user: User,
+) -> None:
+    raw_tv = claims.get("tv")
+    if raw_tv is not None and int(raw_tv) != user.token_version:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Authentication session has been revoked.",
+            error_type="urn:hostgrid:error:auth",
+        )
+    jti = str(claims.get("jti", ""))
+    if not jti:
+        return
+    revoked = (
+        await session.execute(select(RevokedToken.jti).where(RevokedToken.jti == jti))
+    ).scalar_one_or_none()
+    if revoked is not None:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Authentication session has been revoked.",
+            error_type="urn:hostgrid:error:auth",
+        )
+
+
+async def resolve_user_from_jwt(
+    token: str,
+    session: AsyncSession,
+    settings: Settings,
+) -> tuple[User, ActorContext]:
+    """Validate JWT signature/version/revocation and resolve active human actor context."""
+    claims = decode_access_token(token, settings.hostgrid_jwt_secret)
+    try:
+        user_id = UUID(str(claims["sub"]))
+    except (KeyError, ValueError) as exc:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Malformed authentication subject.",
+            error_type="urn:hostgrid:error:auth",
+        ) from exc
+
+    user = (await session.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="User account is inactive or does not exist.",
+            error_type="urn:hostgrid:error:auth",
+        )
+    await _ensure_token_active(session, claims, user)
+    actor = ActorContext(
+        actor_id=user.id,
+        username=user.username,
+        role=Role(user.role),
+        is_agent=False,
+    )
+    return user, actor
 
 
 def to_user_profile(user: User) -> UserProfile:

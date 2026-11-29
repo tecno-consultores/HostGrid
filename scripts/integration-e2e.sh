@@ -288,6 +288,19 @@ r_snaps = httpx.get(f"http://web:8080/api/v1/hosts/{host_id}/snapshots", headers
 assert r_snaps.status_code == 200, r_snaps.text
 assert r_snaps.json()["total"] == 2
 
+r_eol = httpx.get("http://web:8080/api/v1/eol?os_family=debian", headers=admin_hdr, timeout=10.0)
+assert r_eol.status_code == 200, r_eol.text
+assert r_eol.json()["total"] >= 1
+
+r_mcp = httpx.post(
+    "http://web:8080/api/v1/mcp",
+    headers=admin_hdr,
+    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_hosts", "arguments": {"limit": 10}}},
+    timeout=10.0,
+)
+assert r_mcp.status_code == 200, r_mcp.text
+assert r_mcp.json()["result"]["structuredContent"]["total"] >= 1
+
 r_worm = httpx.get("http://web:8080/api/v1/audit/verify", headers=admin_hdr, timeout=10.0)
 assert r_worm.status_code == 200, r_worm.text
 worm = r_worm.json()

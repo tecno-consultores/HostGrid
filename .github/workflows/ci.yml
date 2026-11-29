@@ -56,10 +56,9 @@ jobs:
     needs: [lint, unit-tests]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Build static binaries and run full-stack mTLS E2E via containerized make
+      - name: Build static binaries, Linux packages, and run full-stack mTLS E2E via containerized make
         run: |
-          ./scripts/make-in-docker.sh build-agent
-          ./scripts/make-in-docker.sh build-relay
+          ./scripts/make-in-docker.sh package-linux
           ./scripts/make-in-docker.sh test-e2e-stack
 
   security-trivy:

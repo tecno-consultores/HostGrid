@@ -282,7 +282,7 @@ async def test_session_check_covers_token_without_tv_or_jti(
     from fastapi import FastAPI
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from app.api.deps import _ensure_token_active
+    from app.services.auth_service import _ensure_token_active
 
     assert isinstance(app_instance, FastAPI)
     async with app_instance.state.session_factory() as session:

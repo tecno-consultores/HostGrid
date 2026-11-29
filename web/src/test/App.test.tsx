@@ -1261,4 +1261,99 @@ describe("HostGrid Web MVP", () => {
     });
     hostView.unmount();
   });
+
+  it("displays offline EOL catalog disclosure table and lets admin import updated EOL dates", async () => {
+    setStoredToken("test-admin-token");
+    const fetchCalls: string[] = [];
+    let eolRows = [
+      {
+        id: "eol-1",
+        os_family: "debian",
+        os_version: "12",
+        codename: "bookworm",
+        release_date: null,
+        standard_eol_date: "2028-06-10",
+        extended_eol_date: "2030-06-30",
+        notes: "Debian 12 LTS",
+        computed_status: "supported",
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      fetchCalls.push(`${method} ${url}`);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "u-admin",
+            username: "admin_u",
+            email: "admin@example.local",
+            role: "admin",
+            is_active: true,
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/eol?")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            items: eolRows,
+            total: eolRows.length,
+            limit: 100,
+            offset: 0,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/eol/import") && method === "POST") {
+        eolRows = [
+          {
+            id: "eol-1",
+            os_family: "debian",
+            os_version: "12",
+            codename: "bookworm",
+            release_date: null,
+            standard_eol_date: "2026-01-01",
+            extended_eol_date: "2028-06-30",
+            notes: "Updated offline",
+            computed_status: "eol",
+          },
+        ];
+        return Promise.resolve(
+          mockJsonResponse({
+            upserted: 1,
+            hosts_reevaluated: 2,
+            eol_hosts_count: 1,
+            approaching_eol_count: 0,
+          })
+        );
+      }
+      return Promise.resolve(mockJsonResponse({ items: [], total: 0, limit: 100, offset: 0 }));
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/cves"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    const summary = await screen.findByText(/Catálogo EOL Offline de Distribuciones Linux/i);
+    await user.click(summary);
+
+    expect(await screen.findByText("debian 12")).toBeInTheDocument();
+    expect(screen.getByText("Debian 12 LTS")).toBeInTheDocument();
+
+    const textarea = screen.getByLabelText(/Importar \/ actualizar catálogo EOL offline/i);
+    await user.click(textarea);
+    await user.paste(
+      '[{"os_family":"debian","os_version":"12","standard_eol_date":"2026-01-01","notes":"Updated offline"}]'
+    );
+    await user.click(screen.getByRole("button", { name: /Importar Catálogo EOL/i }));
+
+    expect(await screen.findByText(/Catálogo EOL actualizado: 1 entradas guardadas/i)).toBeInTheDocument();
+    expect(await screen.findByText("Updated offline")).toBeInTheDocument();
+    expect(fetchCalls.some((c) => c.startsWith("POST /api/v1/eol/import"))).toBe(true);
+  });
 });

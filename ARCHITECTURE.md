@@ -241,10 +241,10 @@ Invariantes de gobernanza:
 
 ---
 
-## 7. Preparación para Exposición MCP Futura
+## 7. Exposición Model Context Protocol (MCP)
 
-El Control Plane separa estrictamente los adaptadores de transporte (rutas HTTP en `server/app/api/v1/`) de los casos de uso (`server/app/services/`):
+El Control Plane separa estrictamente los adaptadores de transporte (`server/app/api/v1/` y `server/app/mcp/`) de los casos de uso (`server/app/services/`):
 
-1. **RBAC en capa de servicios**: La verificación de permisos (`admin`, `approver`, `operator`, `viewer`) se ejecuta en los servicios de dominio pasando el contexto de identidad autenticado, nunca confiando únicamente en dependencias HTTP (`Depends()`). Esto permite exponer herramientas de lectura (consulta de flota, búsqueda inversa de CVEs, reporte de drift) y solicitudes de aprobación vía **Model Context Protocol (MCP)** sin duplicar lógica ni abrir brechas de autorización.
-2. **OpenAPI 3.1 determinista**: Todos los endpoints declaran modelos Pydantic v2 estrictos (`request` y `response`), facilitando la generación o mapeo directo a esquemas de herramientas MCP (`readOnlyHint`, `destructiveHint`) en fases posteriores.
-3. **Compuerta de aprobación para mutaciones**: Cualquier futura herramienta MCP que proponga remediación creará un `PatchPlan` en estado `PENDING_APPROVAL`, requiriendo firma humana en la cola `GovernanceQueue`.
+1. **RBAC en capa de servicios (`ActorContext`)**: La verificación de permisos (`admin`, `approver`, `operator`, `viewer`) se ejecuta dentro de los servicios de dominio pasando el contexto de identidad autenticado, nunca confiando únicamente en `Depends()` de FastAPI. El dispatcher JSON-RPC 2.0 (`server/app/mcp/dispatcher.py`) expone **9 herramientas de solo lectura** (`list_hosts`, `get_host_detail`, `get_snapshot_drift`, `list_snapshot_findings`, `search_cves`, `export_host_report`, `list_eol_catalog`, `verify_worm_audit`, `list_patch_plans`) tanto vía HTTP (`POST /api/v1/mcp`) como por transporte CLI stdio autenticado (`python -m app.mcp --stdio` con `HOSTGRID_MCP_TOKEN`).
+2. **Esquemas estrictos y anotaciones MCP**: Cada herramienta declara un modelo Pydantic v2 heredado de `StrictBaseModel` (`extra="forbid"`, normalización NFKC) para generar su `inputSchema` JSON y sus hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`).
+3. **Compuerta de aprobación para mutaciones**: La única herramienta mutante expuesta vía MCP es `propose_patch_plan` (`operator`/`admin`), la cual únicamente crea un `PatchPlan` gobernado que sigue requiriendo simulación `Dry-Run` y aprobación humana `Maker-Checker` en la cola `GovernanceQueue`. Nunca expone aprobación ni ejecución automática de parches.

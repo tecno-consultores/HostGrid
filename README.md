@@ -75,6 +75,7 @@ Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores 
 ./scripts/make-in-docker.sh lint-web           # Ejecuta typecheck y eslint sobre web/
 ./scripts/make-in-docker.sh lint-shell         # Valida scripts POSIX con shellcheck -s sh
 ./scripts/make-in-docker.sh test               # Ejecuta suites unitarias (server, agent, relay y web)
+./scripts/make-in-docker.sh package-linux      # Construye paquetes .deb y .rpm en Docker para agent y relay
 ./scripts/make-in-docker.sh test-pg            # Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
 ./scripts/make-in-docker.sh test-e2e-stack     # Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
 ./scripts/make-in-docker.sh scan-trivy         # Ejecuta Trivy config + fs (0 hallazgos HIGH/CRITICAL)
@@ -260,6 +261,15 @@ curl -fsS -X POST http://127.0.0.1:8000/api/v1/cves/rescan-fleet \
   -H "Authorization: Bearer $ADMIN_JWT"
 ```
 
+### Catálogo EOL Offline y Servidor MCP (JSON-RPC 2.0 sobre RBAC)
+
+- **Catálogo EOL Offline (`/cves` -> *Catálogo EOL Offline* y `/api/v1/eol`)**:
+  - Consulta filtrable (`GET /api/v1/eol?os_family=debian`), importación masiva offline (`POST /api/v1/eol/import`) y re-evaluación inmediata de hallazgos `eol_engine` + drift en toda la flota (`POST /api/v1/eol/reevaluate-fleet`).
+- **Servidor MCP (`POST /api/v1/mcp` y `python -m app.mcp --stdio`)**:
+  - Expone 9 herramientas de solo lectura (`list_hosts`, `get_host_detail`, `get_snapshot_drift`, `list_snapshot_findings`, `search_cves`, `export_host_report`, `list_eol_catalog`, `verify_worm_audit`, `list_patch_plans`) y la compuerta gobernada `propose_patch_plan` (`operator`/`admin`, requiriendo siempre `dry-run` y firma humana `Maker-Checker`).
+- **Paquetes nativos `.deb` y `.rpm`**:
+  - `./scripts/make-in-docker.sh package-linux` construye dentro de `alpine:3.21` los `.deb` (`amd64`, `arm64`, `i386`) y `.rpm` (`x86_64`, `aarch64`, `i686`) para `hostgrid-agent` y `hostgrid-relay` en `dist/packages/` con `SHA256SUMS`.
+
 ### Exportación de Reportes por Servidor (JSON / SARIF / Markdown / HTML)
 
 Desde la vista de detalle de cada servidor (`/hosts/:hostId`) o directamente vía API (`viewer+`):
@@ -298,6 +308,9 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
   - **Parcheo Gobernado de extremo a extremo**: API REST `/api/v1/patching/plans` (precheck de repositorios, simulación `Dry-Run`, aprobación `Maker-Checker` con `approver != creator`, oleadas canario progresivas y rollback `Safe Mode`), administración de usuarios RBAC `/api/v1/users`, endpoints *pull* del agente (`/api/v1/agents/{host_id}/patch-jobs`), consola web de Gobernanza (`/governance`) y bitácora WORM encadenada por SHA-256.
   - **Agente Go (`hostgrid-agent patch`)**: verificador nativo de repositorios/GPG, simulador `Dry-Run` (`apt`/`dnf`/`yum`/`apk`), aplicador no interactivo (`--allow-mutation` explícito, solo lectura por defecto) y guardia `Safe Mode` con rollback de versiones.
   - **Nodo Relay DMZ (`relay/`)**: binario estático Go (`CGO_ENABLED=0`) sin claves privadas Ed25519, enrutado allow-list exclusivo para protocolo de agentes, caché local verificada por SHA-256 de bundles firmados y perfil endurecido `relay` en `deploy/docker-compose.yml`.
+- **Operación Avanzada y Empaquetado (Completada)**:
+  - **Ciclo de credenciales y sesiones JWT**: rotación autónoma (`hostgrid-agent rotate-credential`), revocación individual de host, `/auth/logout` con `revoked_tokens`, `/auth/change-password`, `/users/{id}/reset-password` y migraciones Alembic DDL explícitas (`0001`, `0002`).
+  - **Servidor MCP + Catálogo EOL Offline + Paquetes `.deb`/`.rpm`**: endpoint `POST /api/v1/mcp` y transporte `app.mcp --stdio` con RBAC por servicio, gestión offline de catálogo EOL (`/api/v1/eol*` + UI) y generación dockerizada `./scripts/make-in-docker.sh package-linux`.
 
 ---
 

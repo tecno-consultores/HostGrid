@@ -10,6 +10,10 @@ import type {
   DryRunOutcomeInput,
   EnrollmentTokenCreateRequest,
   EnrollmentTokenResponse,
+  EolCatalogImportRequest,
+  EolCatalogImportResponse,
+  EolCatalogItem,
+  EolFleetReevaluateResponse,
   FindingItem,
   FleetRescanResponse,
   HostCredentialRevokeResponse,
@@ -399,6 +403,25 @@ export const hostGridApi = {
     return apiRequest<ToolBundleManifestResponse>("/api/v1/bundles/register", {
       method: "POST",
       body: form,
+    });
+  },
+
+  listEolCatalog(osFamily?: string): Promise<PaginatedResponse<EolCatalogItem>> {
+    const params = new URLSearchParams({ limit: "100" });
+    if (osFamily && osFamily.trim()) params.set("os_family", osFamily.trim().toLowerCase());
+    return apiRequest<PaginatedResponse<EolCatalogItem>>(`/api/v1/eol?${params.toString()}`);
+  },
+
+  importEolCatalog(payload: EolCatalogImportRequest): Promise<EolCatalogImportResponse> {
+    return apiRequest<EolCatalogImportResponse>("/api/v1/eol/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reevaluateFleetEol(): Promise<EolFleetReevaluateResponse> {
+    return apiRequest<EolFleetReevaluateResponse>("/api/v1/eol/reevaluate-fleet", {
+      method: "POST",
     });
   },
 };

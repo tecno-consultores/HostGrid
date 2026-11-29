@@ -392,6 +392,10 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **CVEs** | `POST` | `/api/v1/cves/sync-feed` | `admin` | Carga offline de avisos CVE normalizados en la base local. |
 | **CVEs** | `POST` | `/api/v1/cves/import-feed` | `admin` | Importa feeds crudos offline OSV JSON, Trivy JSON u OVAL XML (anti-XXE). |
 | **CVEs** | `POST` | `/api/v1/cves/rescan-fleet` | `admin` | Re-evalúa los últimos snapshots de la flota contra el catálogo CVE local. |
+| **EOL** | `GET` | `/api/v1/eol` | `viewer+` | Lista el catálogo offline de fechas End-of-Life (`?os_family=`). |
+| **EOL** | `POST` | `/api/v1/eol/import` | `admin` | Importa/actualiza fechas EOL offline y re-evalúa la flota opcionalmente. |
+| **EOL** | `POST` | `/api/v1/eol/reevaluate-fleet` | `admin` | Re-evalúa estado EOL y hallazgos `eol_engine` de todos los hosts. |
+| **MCP** | `POST` | `/api/v1/mcp` | Autenticado | Servidor JSON-RPC 2.0 MCP con RBAC por servicio y compuerta `propose_patch_plan`. |
 | **Bundles** | `POST` | `/api/v1/bundles/register` | `operator+` | Registra y firma Ed25519 un tarball portable de herramienta. |
 | **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/manifest` | Agente / `viewer+` | Manifiesto firmado Ed25519 del bundle de herramienta (`?arch=`). |
 | **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/download` | Agente / `operator+` | Descarga binaria del tarball firmado (`?arch=`). |
