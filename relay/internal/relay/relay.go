@@ -291,7 +291,7 @@ func isAllowedForwardRoute(method, path string) bool {
 	if len(parts) < 2 || !hostIDRe.MatchString(parts[0]) {
 		return false
 	}
-	if len(parts) == 2 && method == http.MethodPost && parts[1] == "heartbeat" {
+	if len(parts) == 2 && method == http.MethodPost && (parts[1] == "heartbeat" || parts[1] == "rotate-credential") {
 		return true
 	}
 	if len(parts) == 2 && method == http.MethodGet && parts[1] == "patch-jobs" {
@@ -508,7 +508,11 @@ func (h *Handler) forwardRequest(w http.ResponseWriter, r *http.Request) {
 
 	if tok, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			h.markAuthVerified(tok)
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/rotate-credential") {
+				h.revokeAuth(tok)
+			} else {
+				h.markAuthVerified(tok)
+			}
 		} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			h.revokeAuth(tok)
 		}

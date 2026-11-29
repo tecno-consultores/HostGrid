@@ -78,6 +78,7 @@ def create_access_token(
     role: str,
     secret: str,
     expire_minutes: int,
+    token_version: int = 1,
 ) -> tuple[str, datetime]:
     """Create a signed HS256 JWT access token and return (token, expires_at)."""
     now = utc_now()
@@ -86,6 +87,7 @@ def create_access_token(
         "sub": str(user_id),
         "username": username,
         "role": role,
+        "tv": token_version,
         "iat": int(now.timestamp()),
         "exp": int(expires_at.timestamp()),
         "jti": str(uuid4()),

@@ -8,9 +8,14 @@ from uuid import UUID
 from fastapi import APIRouter, Query, status
 
 from app.api.deps import DbSession, UserActor
-from app.schemas.auth import UserCreateRequest, UserProfile, UserUpdateRequest
+from app.schemas.auth import (
+    AdminResetPasswordRequest,
+    UserCreateRequest,
+    UserProfile,
+    UserUpdateRequest,
+)
 from app.schemas.common import PaginatedResponse
-from app.services.user_service import create_user, list_users, update_user
+from app.services.user_service import create_user, list_users, reset_user_password, update_user
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -45,3 +50,14 @@ async def modify_user(
 ) -> UserProfile:
     """Update a user's RBAC role, active state, or unlock lockout (admin only)."""
     return await update_user(session, actor=actor, user_id=user_id, payload=payload)
+
+
+@router.post("/{user_id}/reset-password", response_model=UserProfile)
+async def admin_reset_password(
+    user_id: UUID,
+    payload: AdminResetPasswordRequest,
+    actor: UserActor,
+    session: DbSession,
+) -> UserProfile:
+    """Reset a user's password, clear lockout, and invalidate existing sessions (admin only)."""
+    return await reset_user_password(session, actor=actor, user_id=user_id, payload=payload)

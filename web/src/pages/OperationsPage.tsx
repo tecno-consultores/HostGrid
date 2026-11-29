@@ -9,6 +9,8 @@ import {
 import {
   Check,
   Copy,
+  Eye,
+  EyeOff,
   KeyRound,
   PackageCheck,
   RefreshCw,
@@ -213,6 +215,12 @@ export function OperationsPage() {
   const [usersError, setUsersError] = useState<string | null>(null);
   const [usersNotice, setUsersNotice] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const resetDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [resetTarget, setResetTarget] = useState<UserProfile | null>(null);
+  const [resetPasswordVal, setResetPasswordVal] = useState("");
+  const [showResetPw, setShowResetPw] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetSaving, setResetSaving] = useState(false);
 
   const [newUsername, setNewUsername] = useState("");
   const [newUsernameTouched, setNewUsernameTouched] = useState(false);
@@ -460,6 +468,55 @@ export function OperationsPage() {
       setUsersError(err instanceof ApiError ? err.detail : "Error desbloqueando cuenta.");
     } finally {
       setBusyUserId(null);
+    }
+  };
+
+  const openResetPasswordModal = (target: UserProfile) => {
+    setResetTarget(target);
+    setResetPasswordVal("");
+    setShowResetPw(false);
+    setResetError(null);
+    const dlg = resetDialogRef.current;
+    if (dlg) {
+      if (typeof dlg.showModal === "function") {
+        if (!dlg.open) dlg.showModal();
+      } else {
+        dlg.setAttribute("open", "");
+      }
+    }
+  };
+
+  const closeResetPasswordModal = () => {
+    const dlg = resetDialogRef.current;
+    if (dlg) {
+      if (typeof dlg.close === "function" && dlg.open) {
+        dlg.close();
+      } else {
+        dlg.removeAttribute("open");
+      }
+    }
+  };
+
+  const handleConfirmResetPassword = async (evt: FormEvent<HTMLFormElement>) => {
+    evt.preventDefault();
+    if (!resetTarget) return;
+    setResetError(null);
+    if (resetPasswordVal.length < 12) {
+      setResetError("La nueva contraseña debe tener al menos 12 caracteres.");
+      return;
+    }
+    setResetSaving(true);
+    try {
+      const updated = await hostGridApi.resetUserPassword(resetTarget.id, resetPasswordVal);
+      setUsersNotice(
+        `Contraseña de "${updated.username}" restablecida y sesiones previas revocadas.`
+      );
+      closeResetPasswordModal();
+      await loadUsers();
+    } catch (err) {
+      setResetError(err instanceof ApiError ? err.detail : "Error restableciendo contraseña.");
+    } finally {
+      setResetSaving(false);
     }
   };
 
@@ -1189,6 +1246,16 @@ export function OperationsPage() {
                                   <Unlock className="h-3 w-3" aria-hidden="true" />
                                   <span>Desbloquear</span>
                                 </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Restablecer clave de ${u.username}`}
+                                  disabled={isBusy}
+                                  onClick={() => openResetPasswordModal(u)}
+                                  className="inline-flex items-center gap-1 rounded border border-sky-700 bg-sky-950 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-40"
+                                >
+                                  <KeyRound className="h-3 w-3" aria-hidden="true" />
+                                  <span>Restablecer clave</span>
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -1202,6 +1269,81 @@ export function OperationsPage() {
           </div>
         )}
       </section>
+
+      <dialog
+        ref={resetDialogRef}
+        aria-labelledby="admin-reset-pw-title"
+        className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
+      >
+        <h1 id="admin-reset-pw-title" className="text-base font-semibold text-slate-50">
+          Restablecer contraseña de {resetTarget?.username ?? "usuario"}
+        </h1>
+        <p className="mt-1 text-xs text-slate-400">
+          Desbloquea la cuenta e invalida cualquier sesión JWT activa de este usuario.
+        </p>
+
+        <form
+          method="post"
+          onSubmit={(e) => void handleConfirmResetPassword(e)}
+          className="mt-4 space-y-3"
+        >
+          {resetError && (
+            <div role="alert" className="rounded border border-red-800 bg-red-950 p-2.5 text-xs text-red-200">
+              {resetError}
+            </div>
+          )}
+
+          <div>
+            <div className="mb-1 flex items-center justify-between">
+              <label htmlFor="admin-reset-pw-input" className="block text-xs font-medium text-slate-300">
+                Nueva contraseña (mín. 12 caracteres)
+              </label>
+              <button
+                type="button"
+                aria-pressed={showResetPw}
+                onClick={() => setShowResetPw((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-sky-300 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              >
+                {showResetPw ? (
+                  <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{showResetPw ? "Ocultar" : "Mostrar"}</span>
+              </button>
+            </div>
+            <input
+              id="admin-reset-pw-input"
+              name="new_password"
+              type={showResetPw ? "text" : "password"}
+              autoComplete="new-password"
+              minLength={12}
+              required
+              autoFocus
+              value={resetPasswordVal}
+              onChange={(e) => setResetPasswordVal(e.target.value)}
+              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={closeResetPasswordModal}
+              className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={resetSaving}
+              className="rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            >
+              {resetSaving ? "Restableciendo..." : "Confirmar restablecimiento"}
+            </button>
+          </div>
+        </form>
+      </dialog>
     </div>
   );
 }

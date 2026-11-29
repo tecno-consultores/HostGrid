@@ -42,6 +42,7 @@ class HostDetailResponse(HostListItem):
     latest_snapshot_id: UUID | None
     latest_snapshot_at: str | None
     total_snapshots: int
+    has_active_credential: bool = False
 
 
 class FindingResponse(StrictBaseModel):

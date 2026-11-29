@@ -206,3 +206,14 @@ body {
     transition: opacity 0.01ms linear;
   }
 }
+
+/* Native modal dialog scroll containment and backdrop (modern-web-guidance: dialog) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background-color: rgb(2 6 23 / 0.72);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

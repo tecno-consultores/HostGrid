@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Body, Query
 
 from app.api.deps import DbSession, UserActor
 from app.schemas.common import PaginatedResponse
+from app.schemas.enrollment import HostCredentialRevokeRequest, HostCredentialRevokeResponse
 from app.schemas.host import HostDetailResponse, HostListItem
 from app.schemas.snapshot import PackageRecordResponse, SnapshotSummaryResponse
+from app.services.enrollment_service import revoke_host_credential
 from app.services.host_service import (
     HostFilterParams,
     get_host_detail,
@@ -98,4 +100,20 @@ async def host_latest_packages(
         search=search,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.post("/{host_id}/revoke-credential", response_model=HostCredentialRevokeResponse)
+async def revoke_credential(
+    host_id: UUID,
+    actor: UserActor,
+    session: DbSession,
+    payload: Annotated[HostCredentialRevokeRequest | None, Body()] = None,
+) -> HostCredentialRevokeResponse:
+    """Revoke an enrolled host's active agent credential immediately (operator/admin)."""
+    return await revoke_host_credential(
+        session,
+        actor=actor,
+        host_id=host_id,
+        payload=payload or HostCredentialRevokeRequest(),
     )

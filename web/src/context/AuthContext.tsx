@@ -12,13 +12,14 @@ import {
   registerUnauthorizedHandler,
   setStoredToken,
 } from "../api/client";
-import type { UserProfile } from "../types/api";
+import type { TokenResponse, UserProfile } from "../types/api";
 
 interface AuthContextValue {
   readonly user: UserProfile | null;
   readonly loading: boolean;
   readonly login: (username: string, password: string) => Promise<void>;
   readonly logout: () => void;
+  readonly applySession: (resp: TokenResponse) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -49,18 +50,31 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     setUser(resp.user);
   }, []);
 
-  const logout = useCallback(() => {
+  const clearSession = useCallback(() => {
     setStoredToken(null);
     setUser(null);
   }, []);
 
+  const logout = useCallback(() => {
+    const token = getStoredToken();
+    if (token) {
+      void hostGridApi.logout().catch(() => undefined);
+    }
+    clearSession();
+  }, [clearSession]);
+
+  const applySession = useCallback((resp: TokenResponse) => {
+    setStoredToken(resp.access_token);
+    setUser(resp.user);
+  }, []);
+
   useEffect(() => {
-    registerUnauthorizedHandler(logout);
+    registerUnauthorizedHandler(clearSession);
     return () => registerUnauthorizedHandler(null);
-  }, [logout]);
+  }, [clearSession]);
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, logout, applySession }}>
       {children}
     </AuthContext.Provider>
   );

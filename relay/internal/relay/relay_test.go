@@ -299,3 +299,75 @@ func TestRelayBundleCacheSeparatesByArchQuery(t *testing.T) {
 		_ = badResp.Body.Close()
 	}
 }
+
+func TestRelayForwardsRotateCredentialAndRevokesOldAuthCache(t *testing.T) {
+	const hostID = "550e8400-e29b-41d4-a716-446655440099"
+	const oldTok = "hg_agent_old_secret"
+	const newTok = "hg_agent_new_secret"
+
+	var currentTok atomic.Value
+	currentTok.Store(oldTok)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expected := "Bearer " + currentTok.Load().(string)
+		if r.Header.Get("Authorization") != expected {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/bundles/lynis/3.1.4/manifest":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"3.1.4"}`))
+		case "/api/v1/agents/" + hostID + "/rotate-credential":
+			currentTok.Store(newTok)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"host_id":"` + hostID + `","agent_credential":"` + newTok + `","rotated_at":"2026-11-28T00:00:00.000Z"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	handler, err := relay.NewHandler(relay.Options{UpstreamURL: upstream.URL, CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySrv := httptest.NewServer(handler)
+	defer relaySrv.Close()
+
+	// Warm bundle + auth cache with oldTok
+	warmReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+	warmReq.Header.Set("Authorization", "Bearer "+oldTok)
+	warmResp, err := http.DefaultClient.Do(warmReq)
+	if err != nil || warmResp.StatusCode != http.StatusOK {
+		t.Fatalf("warm bundle failed: resp=%+v err=%v", warmResp, err)
+	}
+	_ = warmResp.Body.Close()
+
+	// Rotate credential through relay
+	rotReq, _ := http.NewRequest(http.MethodPost, relaySrv.URL+"/api/v1/agents/"+hostID+"/rotate-credential", nil)
+	rotReq.Header.Set("Authorization", "Bearer "+oldTok)
+	rotResp, err := http.DefaultClient.Do(rotReq)
+	if err != nil || rotResp.StatusCode != http.StatusOK {
+		t.Fatalf("rotate-credential through relay failed: resp=%+v err=%v", rotResp, err)
+	}
+	_ = rotResp.Body.Close()
+
+	// Old token MUST immediately be evicted from relay auth cache and get 401 from upstream
+	staleReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+	staleReq.Header.Set("Authorization", "Bearer "+oldTok)
+	staleResp, err := http.DefaultClient.Do(staleReq)
+	if err != nil || staleResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for rotated-away token on cached bundle, got resp=%+v err=%v", staleResp, err)
+	}
+	_ = staleResp.Body.Close()
+
+	// New token succeeds and hits cached manifest after first validation
+	newReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+	newReq.Header.Set("Authorization", "Bearer "+newTok)
+	newResp, err := http.DefaultClient.Do(newReq)
+	if err != nil || newResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with rotated token, got resp=%+v err=%v", newResp, err)
+	}
+	_ = newResp.Body.Close()
+}

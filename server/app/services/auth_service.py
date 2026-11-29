@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import DomainError
+from app.core.rbac import ActorContext
 from app.core.security import (
     create_access_token,
+    decode_access_token,
     format_rfc3339,
     hash_password,
     utc_now,
     verify_password,
 )
-from app.db.models import User
-from app.schemas.auth import TokenResponse, UserProfile
+from app.db.models import RevokedToken, User
+from app.schemas.auth import (
+    ChangePasswordRequest,
+    LogoutResponse,
+    TokenResponse,
+    UserProfile,
+)
 from app.services.worm import append_audit_log
 
 MAX_FAILED_ATTEMPTS = 5
@@ -95,6 +102,7 @@ async def authenticate_user(
         role=user.role,
         secret=settings.hostgrid_jwt_secret,
         expire_minutes=settings.hostgrid_jwt_expire_minutes,
+        token_version=user.token_version,
     )
     await append_audit_log(
         session,
@@ -147,3 +155,94 @@ async def ensure_bootstrap_admin(session: AsyncSession, settings: Settings) -> b
     )
     await session.commit()
     return True
+
+
+async def logout_user(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+    raw_token: str,
+) -> LogoutResponse:
+    """Revoke current JWT JTI in persistent store and record WORM logout event."""
+    claims = decode_access_token(raw_token, settings.hostgrid_jwt_secret)
+    jti = str(claims.get("jti", ""))
+    exp_ts = int(claims.get("exp", int(utc_now().timestamp())))
+    exp_dt = datetime.fromtimestamp(exp_ts, tz=UTC)
+    now = utc_now()
+    if jti:
+        existing = (
+            await session.execute(select(RevokedToken).where(RevokedToken.jti == jti))
+        ).scalar_one_or_none()
+        if existing is None:
+            session.add(
+                RevokedToken(
+                    jti=jti,
+                    user_id=user.id,
+                    expires_at=exp_dt,
+                    revoked_at=now,
+                    reason="logout",
+                )
+            )
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.logout",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"jti": jti},
+    )
+    await session.commit()
+    return LogoutResponse(revoked_at=format_rfc3339(now))
+
+
+async def change_own_password(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+    payload: ChangePasswordRequest,
+) -> TokenResponse:
+    """Rotate authenticated user's password, revoke prior JWTs, and issue a fresh token."""
+    if not verify_password(payload.current_password, user.password_hash):
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Current password is incorrect.",
+            error_type="urn:hostgrid:error:auth",
+        )
+    if payload.new_password == payload.current_password:
+        raise DomainError(
+            status_code=422,
+            title="Invalid Password",
+            detail="New password must differ from current password.",
+            error_type="urn:hostgrid:error:password_reuse",
+        )
+    user.password_hash = hash_password(payload.new_password)
+    user.token_version += 1
+    token, expires_at = create_access_token(
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        secret=settings.hostgrid_jwt_secret,
+        expire_minutes=settings.hostgrid_jwt_expire_minutes,
+        token_version=user.token_version,
+    )
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.password_changed",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"token_version": user.token_version},
+    )
+    await session.commit()
+    return TokenResponse(
+        access_token=token,
+        expires_at=format_rfc3339(expires_at),
+        user=to_user_profile(user),
+    )

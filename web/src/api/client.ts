@@ -1,6 +1,8 @@
 import type {
+  AdminResetPasswordRequest,
   AuditLogItem,
   AuditVerifyResponse,
+  ChangePasswordRequest,
   CveFeedImportRequest,
   CveFeedImportResponse,
   CveSearchResponse,
@@ -10,8 +12,10 @@ import type {
   EnrollmentTokenResponse,
   FindingItem,
   FleetRescanResponse,
+  HostCredentialRevokeResponse,
   HostDetailResponse,
   HostListItem,
+  LogoutResponse,
   PackageRecord,
   PaginatedResponse,
   PatchPlanCreateRequest,
@@ -66,6 +70,12 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+const AUTH_NO_AUTO_LOGOUT_PATHS = new Set([
+  "/api/v1/auth/login",
+  "/api/v1/auth/logout",
+  "/api/v1/auth/change-password",
+]);
+
 async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getStoredToken();
   const headers = new Headers(init.headers);
@@ -78,7 +88,7 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const resp = await fetch(path, { ...init, headers });
   if (!resp.ok) {
-    if (resp.status === 401 && path !== "/api/v1/auth/login" && unauthorizedListener) {
+    if (resp.status === 401 && !AUTH_NO_AUTO_LOGOUT_PATHS.has(path) && unauthorizedListener) {
       unauthorizedListener();
     }
     let detail = `Error HTTP ${resp.status}`;
@@ -148,6 +158,17 @@ export const hostGridApi = {
 
   me(): Promise<UserProfile> {
     return apiRequest<UserProfile>("/api/v1/auth/me");
+  },
+
+  logout(): Promise<LogoutResponse> {
+    return apiRequest<LogoutResponse>("/api/v1/auth/logout", { method: "POST" });
+  },
+
+  changePassword(payload: ChangePasswordRequest): Promise<TokenResponse> {
+    return apiRequest<TokenResponse>("/api/v1/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
 
   listHosts(filters: HostFilters = {}): Promise<PaginatedResponse<HostListItem>> {
@@ -331,6 +352,30 @@ export const hostGridApi = {
       method: "PATCH",
       body: JSON.stringify(payload),
     });
+  },
+
+  resetUserPassword(userId: string, newPassword: string): Promise<UserProfile> {
+    const payload: AdminResetPasswordRequest = { new_password: newPassword };
+    return apiRequest<UserProfile>(
+      `/api/v1/users/${encodeURIComponent(userId)}/reset-password`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  revokeHostCredential(
+    hostId: string,
+    rationale: string
+  ): Promise<HostCredentialRevokeResponse> {
+    return apiRequest<HostCredentialRevokeResponse>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/revoke-credential`,
+      {
+        method: "POST",
+        body: JSON.stringify({ rationale }),
+      }
+    );
   },
 
   createEnrollmentToken(

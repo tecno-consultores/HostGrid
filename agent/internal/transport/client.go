@@ -72,6 +72,13 @@ type HeartbeatRequest struct {
 	RepoAccessOK *bool  `json:"repo_access_ok,omitempty"`
 }
 
+// RotateCredentialResponse represents a rotated agent secret returned by the Control Plane.
+type RotateCredentialResponse struct {
+	HostID          string `json:"host_id"`
+	AgentCredential string `json:"agent_credential"`
+	RotatedAt       string `json:"rotated_at"`
+}
+
 // PatchJob represents a pull-based dry-run or wave apply job returned by the Control Plane (Phase 3).
 type PatchJob struct {
 	PlanID            string   `json:"plan_id"`
@@ -288,6 +295,16 @@ func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (*EnrollResponse
 // Heartbeat reports agent liveness to the Control Plane.
 func (c *Client) Heartbeat(ctx context.Context, hostID string, req HeartbeatRequest) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/agents/"+url.PathEscape(hostID)+"/heartbeat", req, nil, true, "")
+}
+
+// RotateCredential requests a new Bearer credential for this enrolled host and invalidates the old one.
+func (c *Client) RotateCredential(ctx context.Context, hostID string) (*RotateCredentialResponse, error) {
+	var out RotateCredentialResponse
+	path := "/api/v1/agents/" + url.PathEscape(hostID) + "/rotate-credential"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, &out, true, ""); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // FetchPatchJobs pulls pending governed dry-run or active-wave apply jobs for this host.

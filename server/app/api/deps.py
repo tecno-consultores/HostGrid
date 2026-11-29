@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Depends, Request
@@ -15,7 +15,7 @@ from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.rbac import ActorContext, Role
 from app.core.security import decode_access_token, sha256_hex
-from app.db.models import Host, User
+from app.db.models import Host, RevokedToken, User
 
 _BEARER = HTTPBearer(auto_error=False)
 BearerCreds = Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER)]
@@ -49,6 +49,34 @@ def _extract_bearer(credentials: HTTPAuthorizationCredentials | None) -> str:
     return credentials.credentials
 
 
+async def _ensure_token_active(
+    session: AsyncSession,
+    claims: dict[str, Any],
+    user: User,
+) -> None:
+    raw_tv = claims.get("tv")
+    if raw_tv is not None and int(raw_tv) != user.token_version:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Authentication session has been revoked.",
+            error_type="urn:hostgrid:error:auth",
+        )
+    jti = str(claims.get("jti", ""))
+    if not jti:
+        return
+    revoked = (
+        await session.execute(select(RevokedToken.jti).where(RevokedToken.jti == jti))
+    ).scalar_one_or_none()
+    if revoked is not None:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Authentication session has been revoked.",
+            error_type="urn:hostgrid:error:auth",
+        )
+
+
 async def _resolve_user_from_jwt(
     token: str,
     session: AsyncSession,
@@ -73,6 +101,7 @@ async def _resolve_user_from_jwt(
             detail="User account is inactive or does not exist.",
             error_type="urn:hostgrid:error:auth",
         )
+    await _ensure_token_active(session, claims, user)
     actor = ActorContext(
         actor_id=user.id,
         username=user.username,
@@ -143,6 +172,12 @@ async def get_user_or_agent_actor(
     return actor
 
 
+def get_bearer_token(credentials: BearerCreds) -> str:
+    """Extract raw Bearer token for explicit session revocation."""
+    return _extract_bearer(credentials)
+
+
+BearerTokenStr = Annotated[str, Depends(get_bearer_token)]
 UserActor = Annotated[ActorContext, Depends(get_user_actor)]
 AgentActor = Annotated[ActorContext, Depends(get_agent_actor)]
 UserOrAgentActor = Annotated[ActorContext, Depends(get_user_or_agent_actor)]

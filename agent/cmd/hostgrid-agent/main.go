@@ -40,6 +40,8 @@ func main() {
 		err = runDaemon(os.Args[2:])
 	case "patch":
 		err = runPatch(os.Args[2:])
+	case "rotate-credential":
+		err = runRotateCredential(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(2)
@@ -51,7 +53,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: hostgrid-agent <version|enroll|scan|run|patch> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: hostgrid-agent <version|enroll|scan|run|patch|rotate-credential> [flags]")
 }
 
 func runEnroll(args []string) error {
@@ -470,6 +472,38 @@ func runPatch(args []string) error {
 
 	exec := newPatchExecutor(client, cfg.HostID, *allowMutation)
 	return processPendingPatchJobs(ctx, client, cfg.HostID, exec)
+}
+
+func runRotateCredential(args []string) error {
+	fs := flag.NewFlagSet("rotate-credential", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultConfigPath, "Path to agent.json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	client, err := newClientFromConfig(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	resp, err := client.RotateCredential(ctx, cfg.HostID)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(resp.AgentCredential) == "" {
+		return errors.New("server returned empty agent_credential")
+	}
+	cfg.AgentCredential = resp.AgentCredential
+	if err := config.Save(*cfgPath, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Rotated credential for host %s (rotated_at=%s)\n", cfg.HostID, resp.RotatedAt)
+	return nil
 }
 
 func processPendingPatchJobs(

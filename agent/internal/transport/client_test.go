@@ -368,3 +368,38 @@ func generateTestMTLSBundle(t *testing.T, dir string) ([]byte, tls.Certificate, 
 	}
 	return caPEM, srvCert, cliCertPath, cliKeyPath
 }
+
+func TestClientRotateCredential(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/agents/550e8400-e29b-41d4-a716-446655440000/rotate-credential" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer hg_agent_old" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(transport.RotateCredentialResponse{
+			HostID:          "550e8400-e29b-41d4-a716-446655440000",
+			AgentCredential: "hg_agent_rotated_new",
+			RotatedAt:       "2026-11-28T00:00:00.000Z",
+		})
+	}))
+	defer srv.Close()
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    srv.URL,
+		Credential:   "hg_agent_old",
+		AgentVersion: "0.1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.RotateCredential(context.Background(), "550e8400-e29b-41d4-a716-446655440000")
+	if err != nil {
+		t.Fatalf("RotateCredential failed: %v", err)
+	}
+	if resp.AgentCredential != "hg_agent_rotated_new" {
+		t.Fatalf("unexpected rotated credential: %+v", resp)
+	}
+}

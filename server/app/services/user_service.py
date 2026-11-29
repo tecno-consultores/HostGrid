@@ -11,7 +11,12 @@ from app.core.errors import DomainError
 from app.core.rbac import ADMIN_ONLY, ActorContext, require_roles
 from app.core.security import hash_password
 from app.db.models import User
-from app.schemas.auth import UserCreateRequest, UserProfile, UserUpdateRequest
+from app.schemas.auth import (
+    AdminResetPasswordRequest,
+    UserCreateRequest,
+    UserProfile,
+    UserUpdateRequest,
+)
 from app.schemas.common import PaginatedResponse
 from app.services.auth_service import to_user_profile
 from app.services.worm import append_audit_log
@@ -96,6 +101,20 @@ def _guard_self_lockout(actor: ActorContext, target: User, payload: UserUpdateRe
         )
 
 
+def _apply_user_updates(user: User, payload: UserUpdateRequest) -> None:
+    role_changed = payload.role is not None and payload.role != user.role
+    deactivated = payload.is_active is False and user.is_active
+    if payload.role is not None:
+        user.role = payload.role
+    if payload.is_active is not None:
+        user.is_active = payload.is_active
+    if payload.unlock:
+        user.failed_attempts = 0
+        user.locked_until = None
+    if role_changed or deactivated:
+        user.token_version += 1
+
+
 async def update_user(
     session: AsyncSession,
     *,
@@ -114,13 +133,7 @@ async def update_user(
             error_type="urn:hostgrid:error:not_found",
         )
     _guard_self_lockout(actor, user, payload)
-    if payload.role is not None:
-        user.role = payload.role
-    if payload.is_active is not None:
-        user.is_active = payload.is_active
-    if payload.unlock:
-        user.failed_attempts = 0
-        user.locked_until = None
+    _apply_user_updates(user, payload)
     await append_audit_log(
         session,
         actor_id=actor.actor_id,
@@ -133,6 +146,40 @@ async def update_user(
             "is_active": user.is_active,
             "unlocked": payload.unlock,
         },
+    )
+    await session.commit()
+    return to_user_profile(user)
+
+
+async def reset_user_password(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    user_id: UUID,
+    payload: AdminResetPasswordRequest,
+) -> UserProfile:
+    """Admin-only password reset that unlocks account and revokes active JWT sessions."""
+    require_roles(actor, ADMIN_ONLY)
+    user = (await session.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if user is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="User not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    user.password_hash = hash_password(payload.new_password)
+    user.failed_attempts = 0
+    user.locked_until = None
+    user.token_version += 1
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="user.password_reset",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"username": user.username, "token_version": user.token_version},
     )
     await session.commit()
     return to_user_profile(user)

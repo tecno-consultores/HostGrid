@@ -7,13 +7,17 @@ from uuid import UUID
 from fastapi import APIRouter
 
 from app.api.deps import AgentActor, DbSession
-from app.schemas.enrollment import HeartbeatRequest, HeartbeatResponse
+from app.schemas.enrollment import (
+    AgentRotateCredentialResponse,
+    HeartbeatRequest,
+    HeartbeatResponse,
+)
 from app.schemas.patching import (
     AgentPatchJobResponse,
     AgentPatchJobResultRequest,
     PatchPlanResponse,
 )
-from app.services.enrollment_service import record_heartbeat
+from app.services.enrollment_service import record_heartbeat, rotate_agent_credential
 from app.services.patching.service import get_agent_patch_jobs, report_agent_patch_job_result
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -28,6 +32,16 @@ async def heartbeat(
 ) -> HeartbeatResponse:
     """Record periodic liveness heartbeat from an enrolled agent."""
     return await record_heartbeat(session, actor=actor, host_id=host_id, payload=payload)
+
+
+@router.post("/{host_id}/rotate-credential", response_model=AgentRotateCredentialResponse)
+async def rotate_credential(
+    host_id: UUID,
+    actor: AgentActor,
+    session: DbSession,
+) -> AgentRotateCredentialResponse:
+    """Rotate active agent Bearer credential and invalidate the previous secret."""
+    return await rotate_agent_credential(session, actor=actor, host_id=host_id)
 
 
 @router.get("/{host_id}/patch-jobs", response_model=list[AgentPatchJobResponse])

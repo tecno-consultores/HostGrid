@@ -1095,4 +1095,170 @@ describe("HostGrid Web MVP", () => {
       view.unmount();
     }
   });
+
+  it("supports self-service password change, server-side logout, admin reset, and host credential revocation", async () => {
+    setStoredToken("jwt-initial-token");
+    const fetchCalls: string[] = [];
+    let hasActiveCred = true;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      fetchCalls.push(`${method} ${url}`);
+
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "u-admin",
+            username: "admin_u",
+            email: "admin@example.local",
+            role: "admin",
+            is_active: true,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/auth/change-password") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            access_token: "jwt-rotated-token",
+            token_type: "bearer",
+            expires_at: "2026-11-29T00:00:00.000Z",
+            user: {
+              id: "u-admin",
+              username: "admin_u",
+              email: "admin@example.local",
+              role: "admin",
+              is_active: true,
+            },
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/auth/logout") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({ status: "logged_out", revoked_at: "2026-11-28T22:00:00.000Z" })
+        );
+      }
+      if (url.startsWith("/api/v1/users?")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            items: [
+              {
+                id: "u-op",
+                username: "operator_u",
+                email: "operator@example.local",
+                role: "operator",
+                is_active: true,
+              },
+            ],
+            total: 1,
+            limit: 100,
+            offset: 0,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/users/u-op/reset-password") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "u-op",
+            username: "operator_u",
+            email: "operator@example.local",
+            role: "operator",
+            is_active: true,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/hosts/h1")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "h1",
+            hostname: "srv-prod-01.internal",
+            machine_id_hash: "a".repeat(64),
+            os_family: "debian",
+            os_name: "Debian GNU/Linux",
+            os_version: "12",
+            kernel_version: "6.1.0",
+            arch: "amd64",
+            init_system: "systemd",
+            connectivity_mode: "lan",
+            environment: "prod",
+            eol_status: "supported",
+            eol_date: "2028-06-30",
+            repo_access_ok: true,
+            last_hardening_index: 82,
+            last_hardening_delta: 0,
+            last_lynis_version: "3.1.4",
+            critical_cves_count: 0,
+            high_cves_count: 0,
+            last_seen_at: "2026-11-28T20:00:00.000Z",
+            capabilities: {},
+            latest_snapshot_id: null,
+            latest_snapshot_at: null,
+            total_snapshots: 0,
+            has_active_credential: hasActiveCred,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/hosts/h1/revoke-credential") && method === "POST") {
+        hasActiveCred = false;
+        return Promise.resolve(
+          mockJsonResponse({
+            host_id: "h1",
+            hostname: "srv-prod-01.internal",
+            credential_revoked: true,
+            revoked_at: "2026-11-28T22:00:00.000Z",
+          })
+        );
+      }
+      return Promise.resolve(mockJsonResponse({ items: [], total: 0, limit: 100, offset: 0 }));
+    });
+
+    const user = userEvent.setup();
+
+    // 1. OperationsPage: admin password reset modal + Layout self password change + logout
+    const opsView = render(
+      <MemoryRouter initialEntries={["/operations"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    const resetBtn = await screen.findByRole("button", { name: /Restablecer clave de operator_u/i });
+    await user.click(resetBtn);
+    const resetInput = screen.getByLabelText(/Nueva contraseña \(mín\. 12 caracteres\)/i, {
+      selector: "#admin-reset-pw-input",
+    });
+    await user.type(resetInput, "fake-AdminResetPass!1");
+    await user.click(screen.getByRole("button", { name: /Confirmar restablecimiento/i }));
+    expect(await screen.findByText(/restablecida y sesiones previas revocadas/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Cambiar contraseña/i }));
+    await user.type(screen.getByLabelText(/Contraseña actual/i), "fake-OldAdminPass!1");
+    const selfNewInput = screen.getByLabelText(/Nueva contraseña \(mín\. 12 caracteres\)/i, {
+      selector: "#self-new-password",
+    });
+    await user.type(selfNewInput, "fake-NewAdminPass!2");
+    await user.click(screen.getByRole("button", { name: /Actualizar contraseña/i }));
+    expect(await screen.findByText(/Contraseña actualizada y sesiones previas revocadas/i)).toBeInTheDocument();
+    opsView.unmount();
+
+    // 2. HostDetailPage: revoke credential dialog
+    const hostView = render(
+      <MemoryRouter initialEntries={["/hosts/h1"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    await user.click(await screen.findByRole("button", { name: /Revocar credencial/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar revocación/i }));
+    expect(await screen.findByText(/Credencial revocada/i)).toBeInTheDocument();
+
+    // 3. Logout triggers POST /api/v1/auth/logout
+    await user.click(screen.getByRole("button", { name: /Cerrar sesión/i }));
+    await waitFor(() => {
+      expect(fetchCalls).toContain("POST /api/v1/auth/logout");
+    });
+    hostView.unmount();
+  });
 });

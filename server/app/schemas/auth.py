@@ -61,3 +61,23 @@ class UserUpdateRequest(StrictBaseModel):
     role: Literal["admin", "approver", "operator", "viewer"] | None = None
     is_active: bool | None = None
     unlock: bool = False
+
+
+class LogoutResponse(StrictBaseModel):
+    """Session revocation confirmation payload."""
+
+    status: Literal["logged_out"] = "logged_out"
+    revoked_at: str
+
+
+class ChangePasswordRequest(StrictBaseModel):
+    """Authenticated user self-service password rotation payload."""
+
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
+
+
+class AdminResetPasswordRequest(StrictBaseModel):
+    """Admin-only password reset payload."""
+
+    new_password: str = Field(min_length=12, max_length=256)

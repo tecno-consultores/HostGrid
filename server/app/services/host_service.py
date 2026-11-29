@@ -166,6 +166,7 @@ async def get_host_detail(
         latest_snapshot_id=latest.id if latest is not None else None,
         latest_snapshot_at=format_rfc3339(latest.collected_at) if latest is not None else None,
         total_snapshots=snap_count,
+        has_active_credential=(host.credential_hash is not None),
     )
 
 

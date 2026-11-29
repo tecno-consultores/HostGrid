@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ArrowLeft, Download } from "lucide-react";
+import { ArrowLeft, Download, ShieldOff } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import {
   CapabilityBadge,
   EolBadge,
@@ -27,6 +28,8 @@ const TAB_ORDER: readonly { id: DetailTab; label: string }[] = [
 ];
 
 export function HostDetailPage() {
+  const { user } = useAuth();
+  const canOperate = user?.role === "operator" || user?.role === "admin";
   const { hostId = "" } = useParams();
   const [host, setHost] = useState<HostDetailResponse | null>(null);
   const [snapshots, setSnapshots] = useState<readonly SnapshotSummary[]>([]);
@@ -42,6 +45,12 @@ export function HostDetailPage() {
   const [exportError, setExportError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const tabRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
+
+  const revokeDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [revokeRationale, setRevokeRationale] = useState("Credencial comprometida o nodo retirado");
+  const [revoking, setRevoking] = useState(false);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [revokeNotice, setRevokeNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!hostId) return;
@@ -163,6 +172,51 @@ export function HostDetailPage() {
     }
   };
 
+  const openRevokeDialog = () => {
+    setRevokeError(null);
+    setRevokeRationale("Credencial comprometida o nodo retirado");
+    const dlg = revokeDialogRef.current;
+    if (dlg) {
+      if (typeof dlg.showModal === "function") {
+        if (!dlg.open) dlg.showModal();
+      } else {
+        dlg.setAttribute("open", "");
+      }
+    }
+  };
+
+  const closeRevokeDialog = () => {
+    const dlg = revokeDialogRef.current;
+    if (dlg) {
+      if (typeof dlg.close === "function" && dlg.open) {
+        dlg.close();
+      } else {
+        dlg.removeAttribute("open");
+      }
+    }
+  };
+
+  const handleConfirmRevoke = async (evt: FormEvent<HTMLFormElement>) => {
+    evt.preventDefault();
+    if (!host) return;
+    setRevokeError(null);
+    if (revokeRationale.trim().length < 3) {
+      setRevokeError("Ingresa una justificación auditable de al menos 3 caracteres.");
+      return;
+    }
+    setRevoking(true);
+    try {
+      await hostGridApi.revokeHostCredential(host.id, revokeRationale.trim());
+      setHost({ ...host, has_active_credential: false });
+      setRevokeNotice(`Credencial del agente en ${host.hostname} revocada.`);
+      closeRevokeDialog();
+    } catch (err) {
+      setRevokeError(err instanceof ApiError ? err.detail : "Error revocando credencial.");
+    } finally {
+      setRevoking(false);
+    }
+  };
+
   if (loading) {
     return <p className="py-8 text-sm text-slate-400">Cargando detalle del servidor...</p>;
   }
@@ -193,6 +247,11 @@ export function HostDetailPage() {
             <EolBadge status={host.eol_status} />
             <ModeBadge mode={host.connectivity_mode} />
             <RepoBadge ok={host.repo_access_ok} />
+            {host.has_active_credential === false && (
+              <span className="inline-flex items-center rounded border border-red-700 bg-red-950 px-2 py-0.5 font-mono text-[11px] font-semibold text-red-200">
+                Credencial revocada
+              </span>
+            )}
           </div>
           <p className="font-mono text-xs text-slate-400">
             {host.os_name} {host.os_version} · Kernel {host.kernel_version} · {host.arch} · Init:{" "}
@@ -244,14 +303,88 @@ export function HostDetailPage() {
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Reporte Ejecutivo HTML/PDF</span>
           </button>
+          {canOperate && (
+            <button
+              type="button"
+              onClick={openRevokeDialog}
+              disabled={host.has_active_credential === false}
+              className="inline-flex items-center gap-1.5 rounded-md border border-red-700 bg-red-950 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            >
+              <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Revocar credencial</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {revokeNotice && (
+        <div role="status" className="rounded-md border border-emerald-800 bg-emerald-950 p-3 text-xs text-emerald-200">
+          {revokeNotice}
+        </div>
+      )}
 
       {exportError && (
         <div role="alert" className="rounded-md border border-red-800 bg-red-950 p-3 text-xs text-red-200">
           {exportError}
         </div>
       )}
+
+      <dialog
+        ref={revokeDialogRef}
+        aria-labelledby="revoke-cred-title"
+        className="w-full max-w-md rounded-lg border border-red-800 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
+      >
+        <h1 id="revoke-cred-title" className="text-base font-semibold text-slate-50">
+          Revocar credencial del agente en {host.hostname}
+        </h1>
+        <p className="mt-1 text-xs text-slate-300">
+          Esta acción invalida inmediatamente el token Bearer del agente. Para reconectar el nodo
+          deberás emitir un nuevo token de enrolamiento.
+        </p>
+
+        <form method="post" onSubmit={(e) => void handleConfirmRevoke(e)} className="mt-4 space-y-3">
+          {revokeError && (
+            <div role="alert" className="rounded border border-red-800 bg-red-950 p-2.5 text-xs text-red-200">
+              {revokeError}
+            </div>
+          )}
+
+          <div>
+            <label htmlFor="revoke-rationale" className="mb-1 block text-xs font-medium text-slate-300">
+              Justificación para bitácora WORM
+            </label>
+            <input
+              id="revoke-rationale"
+              name="rationale"
+              type="text"
+              minLength={3}
+              maxLength={500}
+              required
+              value={revokeRationale}
+              onChange={(e) => setRevokeRationale(e.target.value)}
+              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              autoFocus
+              onClick={closeRevokeDialog}
+              className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={revoking}
+              className="rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            >
+              {revoking ? "Revocando..." : "Confirmar revocación"}
+            </button>
+          </div>
+        </form>
+      </dialog>
 
       <div>
         <div

@@ -229,6 +229,8 @@ docker run --rm \
             --client-key /etc/hostgrid/certs/agent-client.key \
             --config /etc/hostgrid/agent.json; \
         /usr/local/bin/hostgrid-agent scan --config /etc/hostgrid/agent.json; \
+        sed -n "s/.*\"agent_credential\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" /etc/hostgrid/agent.json > /etc/hostgrid/old_cred.txt; \
+        /usr/local/bin/hostgrid-agent rotate-credential --config /etc/hostgrid/agent.json; \
         /usr/local/bin/hostgrid-agent scan --config /etc/hostgrid/agent.json'
 
 # Phase C: Verify Relay cache MISS->HIT, fleet posture, 2 snapshots, and WORM chain integrity
@@ -253,10 +255,15 @@ jwt_tok = pathlib.Path("/state/admin_jwt").read_text(encoding="utf-8").strip()
 agent_cfg = json.loads(pathlib.Path("/agent-cfg/agent.json").read_text(encoding="utf-8"))
 host_id = agent_cfg["host_id"]
 agent_cred = agent_cfg["agent_credential"]
+old_cred = pathlib.Path("/agent-cfg/old_cred.txt").read_text(encoding="utf-8").strip()
+assert old_cred and old_cred != agent_cred, "agent credential did not rotate"
 
 ctx_mtls = ssl.create_default_context(cafile="/certs/ca.pem")
 ctx_mtls.minimum_version = ssl.TLSVersion.TLSv1_3
 ctx_mtls.load_cert_chain(certfile="/certs/agent-client.crt", keyfile="/certs/agent-client.key")
+
+r_stale = httpx.get("https://relay:8443/api/v1/bundles/lynis/3.1.4/manifest", headers={"Authorization": f"Bearer {old_cred}"}, verify=ctx_mtls, timeout=10.0)
+assert r_stale.status_code == 401, f"expected 401 for rotated-out credential, got {r_stale.status_code}"
 
 agent_hdr = {"Authorization": f"Bearer {agent_cred}"}
 r_miss = httpx.get("https://relay:8443/api/v1/bundles/lynis/3.1.4/manifest", headers=agent_hdr, verify=ctx_mtls, timeout=10.0)

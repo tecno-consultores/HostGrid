@@ -45,7 +45,9 @@ EXPECTED_TABLES = {
     "patch_plans",
     "patch_approvals",
     "idempotency_records",
+    "revoked_tokens",
 }
+BASE_TABLES = EXPECTED_TABLES - {"revoked_tokens"}
 
 
 def _require_pg_url() -> str:
@@ -80,15 +82,24 @@ async def _truncate_all_tables(engine: AsyncEngine) -> None:
 
 
 def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify full Alembic downgrade/upgrade/downgrade/upgrade cycle against PostgreSQL 17."""
+    """Verify incremental Alembic 0001 -> 0002 -> 0001 -> base -> head cycle on PostgreSQL 17."""
     pg_url = _require_pg_url()
     monkeypatch.setenv("DATABASE_URL", pg_url)
     cfg = _alembic_config()
 
     command.downgrade(cfg, "base")
+    command.upgrade(cfg, "0001_initial_schema")
+    tables_0001 = asyncio.run(_fetch_public_tables(pg_url))
+    assert BASE_TABLES.issubset(tables_0001)
+    assert "revoked_tokens" not in tables_0001
+
     command.upgrade(cfg, "head")
-    tables_after_up = asyncio.run(_fetch_public_tables(pg_url))
-    assert EXPECTED_TABLES.issubset(tables_after_up)
+    tables_head = asyncio.run(_fetch_public_tables(pg_url))
+    assert EXPECTED_TABLES.issubset(tables_head)
+
+    command.downgrade(cfg, "0001_initial_schema")
+    tables_back = asyncio.run(_fetch_public_tables(pg_url))
+    assert "revoked_tokens" not in tables_back
 
     command.downgrade(cfg, "base")
     tables_after_down = asyncio.run(_fetch_public_tables(pg_url))
@@ -380,6 +391,27 @@ async def _verify_cve_and_patching_flow(
     assert worm_data["checked_records"] >= 6
 
 
+async def _verify_pg_session_and_agent_lifecycle(
+    client: httpx.AsyncClient,
+    *,
+    op_hdr: dict[str, str],
+    host_id: str,
+) -> None:
+    revoke = await client.post(
+        f"/api/v1/hosts/{host_id}/revoke-credential",
+        headers=op_hdr,
+        json={"rationale": "PG17 credential revocation check"},
+    )
+    assert revoke.status_code == 200
+    detail = await client.get(f"/api/v1/hosts/{host_id}", headers=op_hdr)
+    assert detail.json()["has_active_credential"] is False
+
+    logout = await client.post("/api/v1/auth/logout", headers=op_hdr)
+    assert logout.status_code == 200
+    stale_op = await client.get("/api/v1/auth/me", headers=op_hdr)
+    assert stale_op.status_code == 401
+
+
 async def test_postgres_full_api_patching_and_idempotency(
     tmp_path: Path,
     ed25519_keys: tuple[str, str],
@@ -413,12 +445,18 @@ async def test_postgres_full_api_patching_and_idempotency(
             op_tok = await login_as(client, "pg_operator", passwords["pg_operator"])
             appr_tok = await login_as(client, "pg_approver", passwords["pg_approver"])
             admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+            op_hdr = {"Authorization": f"Bearer {op_tok}"}
             host_id = await _enroll_host_and_ingest(client, admin_hdr)
             await _verify_cve_and_patching_flow(
                 client,
                 admin_hdr=admin_hdr,
-                op_hdr={"Authorization": f"Bearer {op_tok}"},
+                op_hdr=op_hdr,
                 approver_hdr={"Authorization": f"Bearer {appr_tok}"},
+                host_id=host_id,
+            )
+            await _verify_pg_session_and_agent_lifecycle(
+                client,
+                op_hdr=op_hdr,
                 host_id=host_id,
             )
     finally:

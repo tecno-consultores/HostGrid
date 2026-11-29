@@ -20,6 +20,27 @@ export interface TokenResponse {
   readonly user: UserProfile;
 }
 
+export interface LogoutResponse {
+  readonly status: "logged_out";
+  readonly revoked_at: string;
+}
+
+export interface ChangePasswordRequest {
+  readonly current_password: string;
+  readonly new_password: string;
+}
+
+export interface AdminResetPasswordRequest {
+  readonly new_password: string;
+}
+
+export interface HostCredentialRevokeResponse {
+  readonly host_id: string;
+  readonly hostname: string;
+  readonly credential_revoked: true;
+  readonly revoked_at: string;
+}
+
 export interface PaginatedResponse<T> {
   readonly items: readonly T[];
   readonly total: number;
@@ -62,6 +83,7 @@ export interface HostDetailResponse extends HostListItem {
   readonly latest_snapshot_id: string | null;
   readonly latest_snapshot_at: string | null;
   readonly total_snapshots: number;
+  readonly has_active_credential?: boolean;
 }
 
 export interface SnapshotSummary {

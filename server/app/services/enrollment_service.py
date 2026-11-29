@@ -25,12 +25,15 @@ from app.core.security import (
 )
 from app.db.models import EnrollmentToken, Host
 from app.schemas.enrollment import (
+    AgentRotateCredentialResponse,
     EnrollmentRegisterRequest,
     EnrollmentRegisterResponse,
     EnrollmentTokenCreateRequest,
     EnrollmentTokenResponse,
     HeartbeatRequest,
     HeartbeatResponse,
+    HostCredentialRevokeRequest,
+    HostCredentialRevokeResponse,
 )
 from app.services.eol.detector import evaluate_host_eol
 from app.services.worm import append_audit_log
@@ -245,3 +248,83 @@ async def record_heartbeat(
         host.last_lynis_version = payload.lynis_version
     await session.commit()
     return HeartbeatResponse(host_id=host.id, server_time=format_rfc3339(now))
+
+
+async def rotate_agent_credential(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    host_id: UUID,
+) -> AgentRotateCredentialResponse:
+    """Issue a new secret credential for the authenticated agent and invalidate the old one."""
+    require_agent_host(actor, host_id)
+    host = (await session.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
+    if host is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Host not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+
+    now = utc_now()
+    new_cred = generate_prefixed_token("hg_agent_")
+    host.credential_hash = sha256_hex(new_cred)
+    host.last_seen_at = now
+    await append_audit_log(
+        session,
+        actor_id=None,
+        actor_username=actor.username,
+        action="agent.credential_rotated",
+        resource_type="host",
+        resource_id=str(host.id),
+        details={"hostname": host.hostname},
+    )
+    await session.commit()
+    return AgentRotateCredentialResponse(
+        host_id=host.id,
+        agent_credential=new_cred,
+        rotated_at=format_rfc3339(now),
+    )
+
+
+async def revoke_host_credential(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    host_id: UUID,
+    payload: HostCredentialRevokeRequest,
+) -> HostCredentialRevokeResponse:
+    """Revoke an enrolled host's active agent credential immediately (operator/admin)."""
+    require_roles(actor, OPERATOR_OR_ADMIN)
+    host = (await session.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
+    if host is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Host not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+
+    now = utc_now()
+    had_credential = host.credential_hash is not None
+    host.credential_hash = None
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="agent.credential_revoked",
+        resource_type="host",
+        resource_id=str(host.id),
+        details={
+            "hostname": host.hostname,
+            "had_active_credential": had_credential,
+            "rationale": payload.rationale,
+        },
+    )
+    await session.commit()
+    return HostCredentialRevokeResponse(
+        host_id=host.id,
+        hostname=host.hostname,
+        revoked_at=format_rfc3339(now),
+    )

@@ -198,3 +198,81 @@ func generateSelfSignedLoopbackTLS(t *testing.T) ([]byte, tls.Certificate) {
 	}
 	return certPEM, cert
 }
+
+func TestCLIRotateCredentialUpdatesConfigAtomically(t *testing.T) {
+	tmpDir := t.TempDir()
+	caPEM, serverCert := generateSelfSignedLoopbackTLS(t)
+	caPath := filepath.Join(tmpDir, "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const hostID = "550e8400-e29b-41d4-a716-446655440002"
+	var failRotation atomic.Bool
+	cpSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agents/"+hostID+"/rotate-credential" {
+			http.NotFound(w, r)
+			return
+		}
+		if failRotation.Load() {
+			http.Error(w, "denied", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer hg_agent_initial" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(transport.RotateCredentialResponse{
+			HostID:          hostID,
+			AgentCredential: "hg_agent_rotated_secret",
+			RotatedAt:       "2026-11-28T00:00:00.000Z",
+		})
+	}))
+	cpSrv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{serverCert},
+	}
+	cpSrv.StartTLS()
+	defer cpSrv.Close()
+
+	cfgPath := filepath.Join(tmpDir, "agent.json")
+	if err := config.Save(cfgPath, &config.AgentConfig{
+		ServerURL:       cpSrv.URL,
+		HostID:          hostID,
+		AgentCredential: "hg_agent_initial",
+		CACertPath:      caPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	failRotation.Store(true)
+	if err := runRotateCredential([]string{"--config", cfgPath}); err == nil {
+		t.Fatal("expected error when server rejects rotation")
+	}
+	cfgAfterErr, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgAfterErr.AgentCredential != "hg_agent_initial" {
+		t.Fatalf("expected credential unchanged on error, got %q", cfgAfterErr.AgentCredential)
+	}
+
+	failRotation.Store(false)
+	if err := runRotateCredential([]string{"--config", cfgPath}); err != nil {
+		t.Fatalf("runRotateCredential failed: %v", err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 permissions after rotation, got %#o", perm)
+	}
+	cfgUpdated, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgUpdated.AgentCredential != "hg_agent_rotated_secret" {
+		t.Fatalf("expected rotated credential in agent.json, got %q", cfgUpdated.AgentCredential)
+	}
+}

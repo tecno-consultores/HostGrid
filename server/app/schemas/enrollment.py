@@ -91,3 +91,31 @@ class HeartbeatResponse(StrictBaseModel):
     host_id: UUID
     status: Literal["ok"] = "ok"
     server_time: str
+
+
+class AgentRotateCredentialResponse(StrictBaseModel):
+    """Newly issued agent credential after self-rotation."""
+
+    host_id: UUID
+    agent_credential: str
+    rotated_at: str
+
+
+class HostCredentialRevokeRequest(StrictBaseModel):
+    """Operator/admin rationale for revoking a host's active agent credential."""
+
+    rationale: str = Field(default="Revoked by operator", min_length=3, max_length=500)
+
+    @field_validator("rationale")
+    @classmethod
+    def _clean_rationale(cls, value: str) -> str:
+        return sanitize_single_line(value).strip()
+
+
+class HostCredentialRevokeResponse(StrictBaseModel):
+    """Confirmation that an enrolled host's agent credential has been revoked."""
+
+    host_id: UUID
+    hostname: str
+    credential_revoked: Literal[True] = True
+    revoked_at: str

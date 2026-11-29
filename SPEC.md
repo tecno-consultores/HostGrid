@@ -57,11 +57,11 @@ erDiagram
 ### 2.2. Especificación de Tablas
 
 1. **`users`**:
-   - `id` (UUID PK), `username` (VARCHAR 64 UNIQUE), `email` (VARCHAR 255 UNIQUE), `password_hash` (TEXT, Argon2id), `role` (`admin|approver|operator|viewer`), `is_active` (BOOLEAN), `failed_attempts` (INT), `locked_until` (TIMESTAMP NULL), `created_at`, `updated_at`.
+   - `id` (UUID PK), `username` (VARCHAR 64 UNIQUE), `email` (VARCHAR 255 UNIQUE), `password_hash` (TEXT, Argon2id), `role` (`admin|approver|operator|viewer`), `is_active` (BOOLEAN), `token_version` (INT DEFAULT 1), `failed_attempts` (INT), `locked_until` (TIMESTAMP NULL), `created_at`, `updated_at`.
 2. **`enrollment_tokens`**:
    - `id` (UUID PK), `token_hash` (CHAR 64 UNIQUE, SHA-256 del token), `label` (VARCHAR 128), `environment` (`prod|staging|dev|dmz`), `created_by` (UUID FK -> `users.id`), `expires_at` (TIMESTAMP), `used_at` (TIMESTAMP NULL), `used_by_host_id` (UUID NULL), `created_at`.
 3. **`hosts`**:
-   - `id` (UUID PK), `hostname` (VARCHAR 255), `machine_id_hash` (CHAR 64 UNIQUE), `os_family` (VARCHAR 32: `debian|ubuntu|rhel|centos|alpine|suse|other`), `os_name` (VARCHAR 128), `os_version` (VARCHAR 64), `kernel_version` (VARCHAR 128), `arch` (VARCHAR 16: `amd64|arm64|386`), `init_system` (VARCHAR 32: `systemd|sysvinit|upstart|openrc|unknown`), `connectivity_mode` (`lan|relay|airgapped|agentless`), `environment` (`prod|staging|dev|dmz`), `eol_status` (`supported|approaching_eol|eol|unknown`), `eol_date` (DATE NULL), `repo_access_ok` (BOOLEAN NULL), `last_hardening_index` (INT NULL), `credential_hash` (CHAR 64 NULL), `capabilities_json` (JSON), `last_seen_at` (TIMESTAMP NULL), `created_at`, `updated_at`.
+   - `id` (UUID PK), `hostname` (VARCHAR 255), `machine_id_hash` (CHAR 64 UNIQUE), `os_family` (VARCHAR 32: `debian|ubuntu|rhel|centos|alpine|suse|other`), `os_name` (VARCHAR 128), `os_version` (VARCHAR 64), `kernel_version` (VARCHAR 128), `arch` (VARCHAR 16: `amd64|arm64|386`), `init_system` (VARCHAR 32: `systemd|sysvinit|upstart|openrc|unknown`), `connectivity_mode` (`lan|relay|airgapped|agentless`), `environment` (`prod|staging|dev|dmz`), `eol_status` (`supported|approaching_eol|eol|unknown`), `eol_date` (DATE NULL), `repo_access_ok` (BOOLEAN NULL), `last_hardening_index` (INT NULL), `last_hardening_delta` (INT NULL), `last_lynis_version` (VARCHAR 32 NULL), `critical_cves_count` (INT), `high_cves_count` (INT), `credential_hash` (CHAR 64 NULL), `capabilities_json` (JSON), `last_seen_at` (TIMESTAMP NULL), `created_at`, `updated_at`.
 4. **`snapshots`**:
    - `id` (UUID PK), `host_id` (UUID FK -> `hosts.id`, INDEX), `previous_snapshot_id` (UUID NULL FK -> `snapshots.id`), `ingestion_source` (`agent_push|relay_push|offline_bundle|agentless_ssh`), `agent_version` (VARCHAR 32), `collected_at` (TIMESTAMP), `ingested_at` (TIMESTAMP), `hardening_index` (INT NULL), `lynis_version` (VARCHAR 32 NULL), `tests_executed` (INT), `tests_skipped` (INT), `warnings_count` (INT), `suggestions_count` (INT), `critical_cves_count` (INT), `high_cves_count` (INT), `raw_probe_json` (JSON), `raw_network_json` (JSON), `raw_services_json` (JSON), `raw_sysctl_json` (JSON), `raw_repos_json` (JSON), `bundle_sha256` (CHAR 64 NULL).
 5. **`snapshot_packages`**:
@@ -90,6 +90,11 @@ erDiagram
 14. **`patch_approvals` (Fase 3)**:
     - `id` (UUID PK), `patch_plan_id` (UUID FK -> `patch_plans.id`), `approver_id` (UUID FK -> `users.id`), `decision` (`approved|rejected`), `rationale` (TEXT), `decided_at`.
     - Regla de negocio obligatoria: `approver_id != patch_plans.created_by`.
+15. **`idempotency_records`**:
+    - `id` (UUID PK), `idempotency_key` (VARCHAR 64, INDEX), `endpoint` (VARCHAR 64), `actor_scope` (VARCHAR 128), `status_code` (INT), `response_json` (JSON), `created_at`.
+    - Restricción `UNIQUE (idempotency_key, endpoint, actor_scope)`.
+16. **`revoked_tokens`**:
+    - `jti` (VARCHAR 64 PK), `user_id` (UUID FK -> `users.id`, INDEX), `expires_at` (TIMESTAMP, INDEX), `revoked_at` (TIMESTAMP), `reason` (VARCHAR 64).
 
 ---
 
@@ -361,11 +366,22 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Health** | `GET` | `/healthz` | Público | Estado de servicio y conexión BD (`200` / `503`). |
 | **Auth** | `POST` | `/api/v1/auth/login` | Público | Autenticación usuario -> JWT acceso + expiración. |
 | **Auth** | `GET` | `/api/v1/auth/me` | Autenticado | Perfil y rol del usuario actual. |
+| **Auth** | `POST` | `/api/v1/auth/logout` | Autenticado | Revoca el JWT actual en `revoked_tokens` (WORM). |
+| **Auth** | `POST` | `/api/v1/auth/change-password` | Autenticado | Rota contraseña propia, incrementa `token_version` y emite nuevo JWT. |
+| **Users** | `GET` | `/api/v1/users` | `admin` | Lista cuentas RBAC registradas. |
+| **Users** | `POST` | `/api/v1/users` | `admin` | Crea nueva cuenta RBAC con hash Argon2id. |
+| **Users** | `PATCH` | `/api/v1/users/{user_id}` | `admin` | Actualiza rol, estado activo (revocando JWTs) o desbloquea lockout. |
+| **Users** | `POST` | `/api/v1/users/{user_id}/reset-password` | `admin` | Restablece contraseña, desbloquea cuenta y revoca sesiones JWT previas. |
 | **Enrollments** | `POST` | `/api/v1/enrollments/tokens` | `operator+` | Emite token de enrolamiento de un solo uso con TTL. |
 | **Enrollments** | `POST` | `/api/v1/enrollments/register` | Token enrolamiento | Registra host y entrega credencial del agente + pubkey. |
 | **Agents** | `POST` | `/api/v1/agents/{host_id}/heartbeat` | Agente | Actualiza conectividad, estado de repos y versión Lynis. |
+| **Agents** | `POST` | `/api/v1/agents/{host_id}/rotate-credential` | Agente | Rota la credencial Bearer del agente e invalida la anterior. |
+| **Agents** | `GET` | `/api/v1/agents/{host_id}/patch-jobs` | Agente | Obtiene tareas *pull* (`dry_run` o `apply`) asignadas al host. |
+| **Agents** | `POST` | `/api/v1/agents/{host_id}/patch-jobs/{plan_id}/result` | Agente | Reporta resultado de `dry_run` o ejecución `Safe Mode` de oleada. |
 | **Hosts** | `GET` | `/api/v1/hosts` | `viewer+` | Lista filtrable de flota (SO, EOL, modo, repo_ok, score, CVEs). |
-| **Hosts** | `GET` | `/api/v1/hosts/{host_id}` | `viewer+` | Detalle de host, Capability Probe y resumen del último snapshot. |
+| **Hosts** | `GET` | `/api/v1/hosts/{host_id}` | `viewer+` | Detalle de host, Capability Probe, estado de credencial y resumen del último snapshot. |
+| **Hosts** | `GET` | `/api/v1/hosts/{host_id}/packages` | `viewer+` | Paquetes SBOM del último snapshot del host. |
+| **Hosts** | `POST` | `/api/v1/hosts/{host_id}/revoke-credential` | `operator+` | Revoca inmediatamente la credencial activa del agente del host (WORM). |
 | **Snapshots** | `POST` | `/api/v1/snapshots` | Agente | Ingesta directa de snapshot desde agente (LAN / Relay). |
 | **Snapshots** | `POST` | `/api/v1/snapshots/import-bundle` | `operator+` | Carga e ingesta validada de `.bundle` air-gapped. |
 | **Snapshots** | `POST` | `/api/v1/snapshots/import-agentless` | `operator+` | Ingesta JSON generada por `agentless/collect_posix.sh`. |
@@ -373,14 +389,22 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Snapshots** | `GET` | `/api/v1/snapshots/{snapshot_id}/drift` | `viewer+` | Diff frente al snapshot anterior (`new`, `resolved`, `persisted`). |
 | **Findings** | `GET` | `/api/v1/snapshots/{snapshot_id}/findings` | `viewer+` | Hallazgos deduplicados filtrables por severidad y categoría. |
 | **CVEs** | `GET` | `/api/v1/cves/search` | `viewer+` | Búsqueda inversa global por `cve_id` o `package_name` en toda la flota. |
-| **CVEs** | `POST` | `/api/v1/cves/sync-feed` | `admin` | Carga offline de feeds OSV/OVAL/Trivy exportados hacia el servidor. |
-| **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/manifest` | Agente / `viewer+` | Manifiesto firmado Ed25519 del bundle de herramienta. |
-| **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/download` | Agente / `operator+` | Descarga binaria del tarball firmado. |
+| **CVEs** | `POST` | `/api/v1/cves/sync-feed` | `admin` | Carga offline de avisos CVE normalizados en la base local. |
+| **CVEs** | `POST` | `/api/v1/cves/import-feed` | `admin` | Importa feeds crudos offline OSV JSON, Trivy JSON u OVAL XML (anti-XXE). |
+| **CVEs** | `POST` | `/api/v1/cves/rescan-fleet` | `admin` | Re-evalúa los últimos snapshots de la flota contra el catálogo CVE local. |
+| **Bundles** | `POST` | `/api/v1/bundles/register` | `operator+` | Registra y firma Ed25519 un tarball portable de herramienta. |
+| **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/manifest` | Agente / `viewer+` | Manifiesto firmado Ed25519 del bundle de herramienta (`?arch=`). |
+| **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/download` | Agente / `operator+` | Descarga binaria del tarball firmado (`?arch=`). |
 | **Reports** | `GET` | `/api/v1/reports/hosts/{host_id}` | `viewer+` | Exportación en `format=json|sarif|markdown|html` (Fase 2). |
 | **Audit** | `GET` | `/api/v1/audit/logs` | `viewer+` | Consulta paginada de eventos WORM. |
 | **Audit** | `GET` | `/api/v1/audit/verify` | `viewer+` | Verificación íntegra de toda la cadena hash SHA-256 WORM. |
-| **Patching** | `POST` | `/api/v1/patching/plans` | `operator+` | Crea plan de parcheo y solicita `Dry-Run` (Fase 3). |
+| **Patching** | `GET` | `/api/v1/patching/plans` | `viewer+` | Lista planes de parcheo gobernados (filtrable por estado). |
+| **Patching** | `GET` | `/api/v1/patching/plans/{plan_id}` | `viewer+` | Detalle de plan de parcheo, oleadas canario, dry-run y aprobaciones. |
+| **Patching** | `POST` | `/api/v1/patching/plans` | `operator+` | Crea plan de parcheo y ejecuta precheck de repositorios (Fase 3). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/dry-run` | `operator+` | Registra resultados de simulación `Dry-Run` (`DRY_RUN_READY -> PENDING_APPROVAL`). |
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/decision` | `approver+` | Aprueba o rechaza plan (`Maker-Checker`, Fase 3). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/execute` | `operator+` | Inicia ejecución progresiva por oleadas canario (`APPROVED -> CANARY_WAVE`). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/wave-report` | `operator+` | Registra salud de oleada o activa rollback `Safe Mode`. |
 
 ### 6.2. Ejemplos de Respuestas Clave
 
