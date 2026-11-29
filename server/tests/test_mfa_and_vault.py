@@ -339,12 +339,24 @@ async def test_vault_keyring_status_and_key_rotation(tmp_path: Path) -> None:
         assert st_before.json()["protected_secrets_count"] == 1
         assert st_before.json()["needs_rotation_count"] == 1
 
-        rot = await client2.post("/api/v1/vault/rotate-secrets", headers=hdr2)
+        rot_missing = await client2.post("/api/v1/vault/rotate-secrets", headers=hdr2)
+        assert rot_missing.status_code == 403
+        assert rot_missing.json()["type"] == "urn:hostgrid:error:step_up_mfa_required"
+
+        rc1 = conf.json()["recovery_codes"][1]
+        rot = await client2.post(
+            "/api/v1/vault/rotate-secrets",
+            headers={**hdr2, "X-HostGrid-StepUp-Code": rc1},
+        )
         assert rot.status_code == 200
         assert rot.json()["rotated_count"] == 1
         assert rot.json()["already_current_count"] == 0
 
-        rot_again = await client2.post("/api/v1/vault/rotate-secrets", headers=hdr2)
+        rc2 = conf.json()["recovery_codes"][2]
+        rot_again = await client2.post(
+            "/api/v1/vault/rotate-secrets",
+            headers={**hdr2, "X-HostGrid-StepUp-Code": rc2},
+        )
         assert rot_again.status_code == 200
         assert rot_again.json()["rotated_count"] == 0
         assert rot_again.json()["already_current_count"] == 1

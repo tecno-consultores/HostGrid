@@ -42,6 +42,7 @@ from app.services.worm import append_audit_log
 MFA_CHALLENGE_TTL_SECONDS = 300
 MAX_MFA_CHALLENGE_ATTEMPTS = 5
 MFA_VAULT_PURPOSE = "mfa_totp_secret"
+STEP_UP_HEADER = "X-HostGrid-StepUp-Code"
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -362,3 +363,76 @@ def clear_user_mfa_state(user: User) -> None:
     user.mfa_pending_secret_encrypted = None
     user.mfa_recovery_hashes_json = []
     user.mfa_last_totp_step = None
+
+
+def _apply_step_up_consumption(
+    user: User,
+    step_used: int | None,
+    recovery_used: str | None,
+) -> None:
+    if step_used is not None:
+        user.mfa_last_totp_step = step_used
+    if recovery_used is not None:
+        user.mfa_recovery_hashes_json = [
+            item for item in user.mfa_recovery_hashes_json if item != recovery_used
+        ]
+
+
+async def require_step_up_mfa(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    settings: Settings,
+    step_up_code: str | None,
+    action_name: str,
+    resource_type: str,
+    resource_id: str,
+) -> None:
+    """Enforce fresh Step-Up TOTP/recovery code on critical mutations when actor uses MFA."""
+    if actor.actor_id is None:
+        return
+    user = (
+        await session.execute(select(User).where(User.id == actor.actor_id))
+    ).scalar_one_or_none()
+    if user is None or not user.mfa_enabled or not user.mfa_secret_encrypted:
+        return
+
+    cleaned_code = (step_up_code or "").strip()
+    if not cleaned_code:
+        raise DomainError(
+            status_code=403,
+            title="Step-Up MFA Required",
+            detail=(
+                "Sensitive operation requires a fresh MFA code in header "
+                f"{STEP_UP_HEADER}."
+            ),
+            error_type="urn:hostgrid:error:step_up_mfa_required",
+        )
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    ok, step_used, recovery_used = _verify_factor_against_envelope(
+        vault=vault,
+        user=user,
+        encrypted_secret=user.mfa_secret_encrypted,
+        code=cleaned_code,
+        allow_recovery=True,
+    )
+    if not ok:
+        raise DomainError(
+            status_code=403,
+            title="Step-Up MFA Invalid",
+            detail="Invalid or already-used Step-Up MFA verification code.",
+            error_type="urn:hostgrid:error:step_up_mfa_invalid",
+        )
+    _apply_step_up_consumption(user, step_used, recovery_used)
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.step_up_mfa_verified",
+        resource_type=resource_type,
+        resource_id=resource_id,
+        details={
+            "protected_action": action_name,
+            "method": "recovery_code" if recovery_used else "totp",
+        },
+    )

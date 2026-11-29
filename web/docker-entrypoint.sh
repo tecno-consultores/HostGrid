@@ -55,7 +55,7 @@ fi
 write_ssl_directives() {
   if [ "$is_https" -eq 1 ]; then
     printf '        proxy_ssl_server_name on;\n'
-    printf '        proxy_ssl_protocols TLSv1.2 TLSv1.3;\n'
+    printf '        proxy_ssl_protocols TLSv1.3;\n'
     if [ -n "$ca" ]; then
       printf '        proxy_ssl_verify on;\n'
       printf '        proxy_ssl_verify_depth 2;\n'
@@ -79,15 +79,12 @@ scgi_temp_path /tmp/scgi_temp;
 server {
     listen 8080;
     server_name _;
+    server_tokens off;
 
     root /usr/share/nginx/html;
     index index.html;
 
     client_max_body_size 55m;
-
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header X-Frame-Options "DENY" always;
-    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
     location /api/ {
 EOF
@@ -111,6 +108,11 @@ EOF
     }
 
     location / {
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'" always;
         try_files $uri $uri/ /index.html;
     }
 }

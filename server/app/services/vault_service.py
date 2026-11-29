@@ -10,7 +10,7 @@ from app.core.rbac import ADMIN_ONLY, ActorContext, require_roles
 from app.core.vault import VaultCryptoEnvelope
 from app.db.models import User
 from app.schemas.vault import VaultRotateResponse, VaultStatusResponse
-from app.services.mfa_service import MFA_VAULT_PURPOSE
+from app.services.mfa_service import MFA_VAULT_PURPOSE, require_step_up_mfa
 from app.services.worm import append_audit_log
 
 
@@ -72,10 +72,20 @@ async def rotate_vault_secrets(
     *,
     actor: ActorContext,
     settings: Settings,
+    step_up_code: str | None = None,
 ) -> VaultRotateResponse:
-    """Re-encrypt all stale Vault ciphertexts onto the active key identifier (admin only)."""
+    """Re-encrypt stale Vault ciphertexts onto the active key identifier (admin + Step-Up)."""
     require_roles(actor, ADMIN_ONLY)
     vault = VaultCryptoEnvelope.from_settings(settings)
+    await require_step_up_mfa(
+        session,
+        actor=actor,
+        settings=settings,
+        step_up_code=step_up_code,
+        action_name="vault.rotate_secrets",
+        resource_type="vault",
+        resource_id=vault.active_kid,
+    )
     users = list((await session.execute(select(User))).scalars().all())
     rotated_total = 0
     current_total = 0

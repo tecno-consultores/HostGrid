@@ -57,7 +57,7 @@ erDiagram
 ### 2.2. Especificación de Tablas
 
 1. **`users`**:
-   - `id` (UUID PK), `username` (VARCHAR 64 UNIQUE), `email` (VARCHAR 255 UNIQUE), `password_hash` (TEXT, Argon2id), `role` (`admin|approver|operator|viewer`), `is_active` (BOOLEAN), `token_version` (INT DEFAULT 1), `mfa_enabled` (BOOLEAN DEFAULT FALSE), `mfa_secret_encrypted` (TEXT NULL, AES-256-GCM Vault), `mfa_pending_secret_encrypted` (TEXT NULL), `mfa_recovery_hashes_json` (JSON), `mfa_last_totp_step` (BIGINT NULL), `failed_attempts` (INT), `locked_until` (TIMESTAMP NULL), `created_at`, `updated_at`.
+   - `id` (UUID PK), `username` (VARCHAR 64 UNIQUE), `email` (VARCHAR 255 UNIQUE), `password_hash` (TEXT, Argon2id), `role` (`admin|approver|operator|viewer`), `is_active` (BOOLEAN), `token_version` (INT DEFAULT 1), `mfa_enabled` (BOOLEAN DEFAULT FALSE), `mfa_secret_encrypted` (TEXT NULL, AES-256-GCM Vault), `mfa_pending_secret_encrypted` (TEXT NULL), `mfa_recovery_hashes_json` (JSON), `mfa_last_totp_step` (BIGINT NULL), `password_history_json` (JSON, historial de últimos N hashes Argon2id), `failed_attempts` (INT), `locked_until` (TIMESTAMP NULL), `created_at`, `updated_at`.
 2. **`enrollment_tokens`**:
    - `id` (UUID PK), `token_hash` (CHAR 64 UNIQUE, SHA-256 del token), `label` (VARCHAR 128), `environment` (`prod|staging|dev|dmz`), `created_by` (UUID FK -> `users.id`), `expires_at` (TIMESTAMP), `used_at` (TIMESTAMP NULL), `used_by_host_id` (UUID NULL), `created_at`.
 3. **`hosts`**:
@@ -380,7 +380,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Users** | `POST` | `/api/v1/users/{user_id}/reset-password` | `admin` | Restablece contraseña, desbloquea cuenta y revoca sesiones JWT previas. |
 | **Users** | `POST` | `/api/v1/users/{user_id}/reset-mfa` | `admin` | Limpia MFA TOTP del usuario objetivo y revoca sus sesiones JWT previas. |
 | **Vault** | `GET` | `/api/v1/vault/status` | `admin` | Estado del keyring AES-256-GCM y secretos pendientes de rotación. |
-| **Vault** | `POST` | `/api/v1/vault/rotate-secrets` | `admin` | Re-cifra sobres AES-256-GCM antiguos al `kid` activo (WORM). |
+| **Vault** | `POST` | `/api/v1/vault/rotate-secrets` | `admin` + Step-Up | Re-cifra sobres AES-256-GCM antiguos al `kid` activo (exige `X-HostGrid-StepUp-Code` si MFA está activo; WORM). |
 | **Enrollments** | `POST` | `/api/v1/enrollments/tokens` | `operator+` | Emite token de enrolamiento de un solo uso con TTL. |
 | **Enrollments** | `POST` | `/api/v1/enrollments/register` | Token enrolamiento | Registra host y entrega credencial del agente + pubkey. |
 | **Agents** | `POST` | `/api/v1/agents/{host_id}/heartbeat` | Agente | Actualiza conectividad, estado de repos y versión Lynis. |
@@ -415,8 +415,8 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Patching** | `GET` | `/api/v1/patching/plans/{plan_id}` | `viewer+` | Detalle de plan de parcheo, oleadas canario, dry-run y aprobaciones. |
 | **Patching** | `POST` | `/api/v1/patching/plans` | `operator+` | Crea plan de parcheo y ejecuta precheck de repositorios (Fase 3). |
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/dry-run` | `operator+` | Registra resultados de simulación `Dry-Run` (`DRY_RUN_READY -> PENDING_APPROVAL`). |
-| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/decision` | `approver+` | Aprueba o rechaza plan (`Maker-Checker`, Fase 3). |
-| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/execute` | `operator+` | Inicia ejecución progresiva por oleadas canario (`APPROVED -> CANARY_WAVE`). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/decision` | `approver+` (+ Step-Up) | Aprueba o rechaza plan (`Maker-Checker`, exige `X-HostGrid-StepUp-Code` si MFA está activo, Fase 3). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/execute` | `operator+` (+ Step-Up) | Inicia ejecución progresiva por oleadas canario (`APPROVED -> CANARY_WAVE`, Step-Up si MFA activo). |
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/wave-report` | `operator+` | Registra salud de oleada o activa rollback `Safe Mode`. |
 
 ### 6.2. Ejemplos de Respuestas Clave

@@ -51,6 +51,9 @@ class User(Base):
         JSON, nullable=False, default=list
     )
     mfa_last_totp_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    password_history_json: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
     failed_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

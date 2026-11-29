@@ -43,6 +43,11 @@ import type {
 const TOKEN_STORAGE_KEY = "hostgrid_access_token";
 let unauthorizedListener: (() => void) | null = null;
 
+function stepUpHeaders(stepUpCode?: string): Record<string, string> {
+  const cleaned = stepUpCode?.trim();
+  return cleaned ? { "X-HostGrid-StepUp-Code": cleaned } : {};
+}
+
 export function registerUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedListener = handler;
 }
@@ -342,21 +347,26 @@ export const hostGridApi = {
   decidePatchPlan(
     planId: string,
     decision: "approved" | "rejected",
-    rationale: string
+    rationale: string,
+    stepUpCode?: string
   ): Promise<PatchPlanItem> {
     return apiRequest<PatchPlanItem>(
       `/api/v1/patching/plans/${encodeURIComponent(planId)}/decision`,
       {
         method: "POST",
+        headers: stepUpHeaders(stepUpCode),
         body: JSON.stringify({ decision, rationale }),
       }
     );
   },
 
-  startCanaryExecution(planId: string): Promise<PatchPlanItem> {
+  startCanaryExecution(planId: string, stepUpCode?: string): Promise<PatchPlanItem> {
     return apiRequest<PatchPlanItem>(
       `/api/v1/patching/plans/${encodeURIComponent(planId)}/execute`,
-      { method: "POST" }
+      {
+        method: "POST",
+        headers: stepUpHeaders(stepUpCode),
+      }
     );
   },
 
@@ -411,8 +421,11 @@ export const hostGridApi = {
     return apiRequest<VaultStatusResponse>("/api/v1/vault/status");
   },
 
-  rotateVaultSecrets(): Promise<VaultRotateResponse> {
-    return apiRequest<VaultRotateResponse>("/api/v1/vault/rotate-secrets", { method: "POST" });
+  rotateVaultSecrets(stepUpCode?: string): Promise<VaultRotateResponse> {
+    return apiRequest<VaultRotateResponse>("/api/v1/vault/rotate-secrets", {
+      method: "POST",
+      headers: stepUpHeaders(stepUpCode),
+    });
   },
 
   revokeHostCredential(

@@ -1,0 +1,68 @@
+name: HostGrid Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Build, Packages, CycloneDX SBOM & Security Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run quality and Trivy security checks
+        run: |
+          ./scripts/make-in-docker.sh lint-shell
+          ./scripts/make-in-docker.sh validate-compose
+          ./scripts/make-in-docker.sh lint-agent
+          ./scripts/make-in-docker.sh test-agent
+          ./scripts/make-in-docker.sh lint-relay
+          ./scripts/make-in-docker.sh test-relay
+          ./scripts/make-in-docker.sh lint-server
+          ./scripts/make-in-docker.sh test-server
+          ./scripts/make-in-docker.sh lint-web
+          ./scripts/make-in-docker.sh test-web
+          ./scripts/make-in-docker.sh scan-trivy
+
+      - name: Build static binaries, .deb/.rpm packages, and CycloneDX 1.5 SBOM
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION="0.1.0"
+          case "$REF_NAME" in
+            v*) VERSION="${REF_NAME#v}" ;;
+          esac
+          ./scripts/make-in-docker.sh package-linux VERSION="$VERSION"
+          ./scripts/make-in-docker.sh sbom VERSION="$VERSION"
+          mkdir -p dist/release
+          cp dist/agent/hostgrid-agent-linux-* dist/release/
+          cp dist/relay/hostgrid-relay-linux-* dist/release/
+          cp dist/packages/*.deb dist/release/
+          cp dist/packages/*.rpm dist/release/
+          cp dist/sbom/hostgrid-sbom.cdx.json dist/release/
+          if [ -f dist/sbom/hostgrid-sbom.cdx.json.sig ]; then
+            cp dist/sbom/hostgrid-sbom.cdx.json.sig dist/release/
+          fi
+          (cd dist/release && sha256sum ./* > SHA256SUMS)
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" dist/release/* \
+            --title "HostGrid $TAG_NAME" \
+            --notes-file CHANGELOG.md

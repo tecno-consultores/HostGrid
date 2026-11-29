@@ -206,7 +206,10 @@ flowchart LR
   - Validación de manifiesto y descarga atómica en directorio temporal con limpieza garantizada ante fallo.
 - **Control Plane Python**:
   - Todos los esquemas Pydantic de entrada aplican `ConfigDict(extra="forbid")`, normalización Unicode `NFKC` y rechazo de caracteres de control `\x00-\x1F`.
-  - MFA TOTP RFC 6238 (con guard anti-replay `mfa_last_totp_step`, desafíos pre-auth CSPRNG de 300s / máx. 5 intentos y códigos de recuperación de un solo uso) respaldado por `VaultCryptoEnvelope` AES-256-GCM con keyring versionado (`kid`) y zeroización en memoria (`ephemeral_secret_buffer`).
+  - Parseo OVAL XML mediante `defusedxml` (`forbid_dtd`, `forbid_entities`, `forbid_external`), verificación Argon2id en tiempo constante contra enumeración por temporización, historial de contraseñas (profundidad configurable `5`) y bloqueo configurable.
+  - Cabeceras HTTP OWASP (OSHP): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy` diferenciada para SPA/API/HTML report, `Cache-Control: no-store` en `/api/*`, `Strict-Transport-Security` condicional bajo HTTPS, `server_tokens off`, `proxy_ssl_protocols TLSv1.3;` en Nginx y deshabilitación de `/docs` y `/openapi.json` en `HOSTGRID_ENV=production`.
+  - MFA TOTP RFC 6238 (con guard anti-replay `mfa_last_totp_step`, desafíos pre-auth CSPRNG de 300s / máx. 5 intentos, códigos de recuperación de un solo uso y validación **Step-Up MFA** vía cabecera `X-HostGrid-StepUp-Code` en aprobaciones/ejecución de parcheo y rotación Vault) respaldado por `VaultCryptoEnvelope` AES-256-GCM con keyring versionado (`kid`) y zeroización en memoria (`ephemeral_secret_buffer`).
+  - Generación offline de SBOM **CycloneDX 1.5** (`make sbom` / `tools-packaging/build_sbom.sh`) con firma Ed25519 opcional y pipeline de lanzamiento reproducible `.github/workflows/release.yml` fijado por SHA-40.
   - Contenedores en `deploy/docker-compose.yml` con `read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]` y red interna aislada para PostgreSQL.
 
 ---

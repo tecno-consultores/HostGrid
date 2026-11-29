@@ -63,6 +63,7 @@ export function GovernancePage() {
   const [rollbackOnUnreachable, setRollbackOnUnreachable] = useState(true);
   const [fieldAnnouncement, setFieldAnnouncement] = useState("");
   const [rationales, setRationales] = useState<Record<string, string>>({});
+  const [stepUpCodes, setStepUpCodes] = useState<Record<string, string>>({});
 
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const pkgInputRef = useRef<HTMLInputElement | null>(null);
@@ -224,11 +225,22 @@ export function GovernancePage() {
       setError("Ingresa una justificación auditable (mínimo 3 caracteres) para decidir el plan.");
       return;
     }
+    const stepUpCode = (stepUpCodes[plan.id] ?? "").trim();
+    if (user?.mfa_enabled && !stepUpCode) {
+      setError("Tu cuenta tiene MFA activo: ingresa el código Step-Up TOTP para confirmar la decisión.");
+      return;
+    }
     setBusyPlanId(plan.id);
     setError(null);
     setNotice(null);
     try {
-      const updated = await hostGridApi.decidePatchPlan(plan.id, decision, rationale);
+      const updated = await hostGridApi.decidePatchPlan(
+        plan.id,
+        decision,
+        rationale,
+        user?.mfa_enabled ? stepUpCode : undefined
+      );
+      setStepUpCodes((prev) => ({ ...prev, [plan.id]: "" }));
       setNotice(`Decisión Maker-Checker registrada: ${updated.status}.`);
       await loadAll();
     } catch (err) {
@@ -239,11 +251,20 @@ export function GovernancePage() {
   };
 
   const handleStartCanary = async (planId: string) => {
+    const stepUpCode = (stepUpCodes[planId] ?? "").trim();
+    if (user?.mfa_enabled && !stepUpCode) {
+      setError("Tu cuenta tiene MFA activo: ingresa el código Step-Up TOTP para iniciar la oleada canario.");
+      return;
+    }
     setBusyPlanId(planId);
     setError(null);
     setNotice(null);
     try {
-      const updated = await hostGridApi.startCanaryExecution(planId);
+      const updated = await hostGridApi.startCanaryExecution(
+        planId,
+        user?.mfa_enabled ? stepUpCode : undefined
+      );
+      setStepUpCodes((prev) => ({ ...prev, [planId]: "" }));
       setNotice(`Oleada canario iniciada (${updated.status}).`);
       await loadAll();
     } catch (err) {
@@ -681,7 +702,7 @@ export function GovernancePage() {
                           </span>
                         </div>
                       ) : (
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-end gap-2">
                           <label htmlFor={`rationale-${plan.id}`} className="sr-only">
                             Justificación de aprobación o rechazo
                           </label>
@@ -695,6 +716,32 @@ export function GovernancePage() {
                             placeholder="Justificación auditable para WORM..."
                             className="min-w-[220px] flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500"
                           />
+                          {user?.mfa_enabled && (
+                            <div>
+                              <label
+                                htmlFor={`stepup-decision-${plan.id}`}
+                                className="mb-1 block text-[11px] font-medium text-sky-200"
+                              >
+                                Código Step-Up MFA (TOTP 6 dígitos o recuperación)
+                              </label>
+                              <input
+                                id={`stepup-decision-${plan.id}`}
+                                type="text"
+                                inputMode="numeric"
+                                autoComplete="one-time-code"
+                                spellCheck={false}
+                                maxLength={16}
+                                value={stepUpCodes[plan.id] ?? ""}
+                                onChange={(e) =>
+                                  setStepUpCodes((prev) => ({
+                                    ...prev,
+                                    [plan.id]: e.target.value,
+                                  }))
+                                }
+                                className="w-40 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                              />
+                            </div>
+                          )}
                           <button
                             type="button"
                             disabled={busyPlanId === plan.id}
@@ -719,7 +766,33 @@ export function GovernancePage() {
                   )}
 
                   {plan.status === "APPROVED" && canOperate && (
-                    <div className="border-t border-slate-800 pt-3">
+                    <div className="flex flex-wrap items-end gap-2 border-t border-slate-800 pt-3">
+                      {user?.mfa_enabled && (
+                        <div>
+                          <label
+                            htmlFor={`stepup-exec-${plan.id}`}
+                            className="mb-1 block text-[11px] font-medium text-sky-200"
+                          >
+                            Código Step-Up MFA (TOTP 6 dígitos o recuperación)
+                          </label>
+                          <input
+                            id={`stepup-exec-${plan.id}`}
+                            type="text"
+                            inputMode="numeric"
+                            autoComplete="one-time-code"
+                            spellCheck={false}
+                            maxLength={16}
+                            value={stepUpCodes[plan.id] ?? ""}
+                            onChange={(e) =>
+                              setStepUpCodes((prev) => ({
+                                ...prev,
+                                [plan.id]: e.target.value,
+                              }))
+                            }
+                            className="w-40 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                          />
+                        </div>
+                      )}
                       <button
                         type="button"
                         disabled={busyPlanId === plan.id}

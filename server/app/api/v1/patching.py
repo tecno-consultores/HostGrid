@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, status
 
-from app.api.deps import DbSession, UserActor
+from app.api.deps import AppSettings, DbSession, UserActor
 from app.schemas.common import PaginatedResponse
 from app.schemas.patching import (
     PatchDecisionRequest,
@@ -90,9 +90,20 @@ async def plan_decision(
     payload: PatchDecisionRequest,
     actor: UserActor,
     session: DbSession,
+    settings: AppSettings,
+    step_up_code: Annotated[
+        str | None, Header(alias="X-HostGrid-StepUp-Code", max_length=32)
+    ] = None,
 ) -> PatchPlanResponse:
-    """Approve or reject a patch plan enforcing Maker-Checker (approver != creator)."""
-    return await decide_patch_plan(session, actor=actor, plan_id=plan_id, payload=payload)
+    """Approve or reject a patch plan enforcing Maker-Checker and Step-Up MFA."""
+    return await decide_patch_plan(
+        session,
+        actor=actor,
+        plan_id=plan_id,
+        payload=payload,
+        settings=settings,
+        step_up_code=step_up_code,
+    )
 
 
 @router.post("/plans/{plan_id}/execute", response_model=PatchPlanResponse)
@@ -100,9 +111,19 @@ async def execute_canary(
     plan_id: UUID,
     actor: UserActor,
     session: DbSession,
+    settings: AppSettings,
+    step_up_code: Annotated[
+        str | None, Header(alias="X-HostGrid-StepUp-Code", max_length=32)
+    ] = None,
 ) -> PatchPlanResponse:
-    """Start progressive canary rollout (APPROVED -> CANARY_WAVE)."""
-    return await start_canary_execution(session, actor=actor, plan_id=plan_id)
+    """Start progressive canary rollout (APPROVED -> CANARY_WAVE) with Step-Up MFA."""
+    return await start_canary_execution(
+        session,
+        actor=actor,
+        plan_id=plan_id,
+        settings=settings,
+        step_up_code=step_up_code,
+    )
 
 
 @router.post("/plans/{plan_id}/wave-report", response_model=PatchPlanResponse)

@@ -86,6 +86,24 @@ class Settings(BaseSettings):
         default="",
         alias="HOSTGRID_VAULT_KEYRING_JSON",
     )
+    hostgrid_max_failed_logins: int = Field(
+        default=5,
+        alias="HOSTGRID_MAX_FAILED_LOGINS",
+        ge=3,
+        le=20,
+    )
+    hostgrid_lockout_minutes: int = Field(
+        default=15,
+        alias="HOSTGRID_LOCKOUT_MINUTES",
+        ge=1,
+        le=1440,
+    )
+    hostgrid_password_history_depth: int = Field(
+        default=5,
+        alias="HOSTGRID_PASSWORD_HISTORY_DEPTH",
+        ge=1,
+        le=24,
+    )
 
     @model_validator(mode="after")
     def _validate_secrets(self) -> Settings:

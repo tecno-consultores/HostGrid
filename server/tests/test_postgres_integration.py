@@ -77,6 +77,21 @@ async def _fetch_public_tables(pg_url: str) -> set[str]:
         await engine.dispose()
 
 
+async def _fetch_user_columns(pg_url: str) -> set[str]:
+    engine, _ = create_engine_and_sessionmaker(pg_url)
+    try:
+        async with engine.connect() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'users'"
+                )
+            )
+            return {str(row[0]) for row in result.fetchall()}
+    finally:
+        await engine.dispose()
+
+
 async def _truncate_all_tables(engine: AsyncEngine) -> None:
     table_list = ", ".join(sorted(EXPECTED_TABLES))
     async with engine.begin() as conn:
@@ -84,7 +99,7 @@ async def _truncate_all_tables(engine: AsyncEngine) -> None:
 
 
 def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify incremental Alembic 0001 -> 0002 -> 0003 -> 0001 -> base -> head on PG 17."""
+    """Verify incremental Alembic 0001 -> 0002 -> 0003 -> 0004 -> base -> head on PG 17."""
     pg_url = _require_pg_url()
     monkeypatch.setenv("DATABASE_URL", pg_url)
     cfg = _alembic_config()
@@ -101,9 +116,20 @@ def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatc
     assert REVISION_0002_TABLES.issubset(tables_0002)
     assert "mfa_challenges" not in tables_0002
 
+    command.upgrade(cfg, "0003_mfa_totp_vault")
+    tables_0003 = asyncio.run(_fetch_public_tables(pg_url))
+    assert EXPECTED_TABLES.issubset(tables_0003)
+    assert "password_history_json" not in asyncio.run(_fetch_user_columns(pg_url))
+
     command.upgrade(cfg, "head")
     tables_head = asyncio.run(_fetch_public_tables(pg_url))
     assert EXPECTED_TABLES.issubset(tables_head)
+    assert "password_history_json" in asyncio.run(_fetch_user_columns(pg_url))
+
+    command.downgrade(cfg, "0003_mfa_totp_vault")
+    tables_back_3 = asyncio.run(_fetch_public_tables(pg_url))
+    assert EXPECTED_TABLES.issubset(tables_back_3)
+    assert "password_history_json" not in asyncio.run(_fetch_user_columns(pg_url))
 
     command.downgrade(cfg, "0002_session_revocation")
     tables_back_2 = asyncio.run(_fetch_public_tables(pg_url))

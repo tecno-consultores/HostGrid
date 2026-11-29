@@ -26,7 +26,7 @@ DOCKER_HARDEN := --rm --restart=no --init --security-opt=no-new-privileges:true
         build-relay lint-relay test-relay \
         lint-server test-server lint-shell \
         lint-web test-web build-web \
-        package-linux \
+        package-linux sbom \
         test test-pg test-e2e-stack scan-trivy \
         generate-pki bundle-lynis validate-compose \
         up down logs clean
@@ -156,6 +156,7 @@ lint-shell: ## Valida scripts POSIX con shellcheck -s sh
 		"$(CURDIR)/agentless/collect_posix.sh" \
 		"$(CURDIR)/tools-packaging/build_lynis_bundle.sh" \
 		"$(CURDIR)/tools-packaging/build_linux_packages.sh" \
+		"$(CURDIR)/tools-packaging/build_sbom.sh" \
 		"$(CURDIR)/server/docker-entrypoint.sh" \
 		"$(CURDIR)/web/docker-entrypoint.sh" \
 		"$(CURDIR)/deploy/generate-pki.sh" \
@@ -207,6 +208,28 @@ package-linux: build-agent build-relay ## Empaqueta binarios estáticos como .de
 		-v "$(CURDIR):$(CURDIR)" \
 		-w "$(CURDIR)" \
 		hostgrid-packager:local sh "$(CURDIR)/tools-packaging/build_linux_packages.sh" --version "$(VERSION)"
+
+sbom: ## Genera SBOM CycloneDX 1.5 JSON (y firma Ed25519 si SBOM_PRIVKEY está definida) en dist/sbom/
+	@mkdir -p "$(CURDIR)/dist/sbom"
+	@if [ -n "$(SBOM_PRIVKEY)" ]; then \
+		docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+			-e HOME=/tmp \
+			-v "$(CURDIR):$(CURDIR)" \
+			-v "$(SBOM_PRIVKEY):/tmp/sbom-priv.key:ro" \
+			-w "$(CURDIR)" \
+			"$(PY_IMAGE)" sh "$(CURDIR)/tools-packaging/build_sbom.sh" \
+				--version "$(VERSION)" \
+				--out-dir "$(CURDIR)/dist/sbom" \
+				--privkey /tmp/sbom-priv.key; \
+	else \
+		docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+			-e HOME=/tmp \
+			-v "$(CURDIR):$(CURDIR)" \
+			-w "$(CURDIR)" \
+			"$(PY_IMAGE)" sh "$(CURDIR)/tools-packaging/build_sbom.sh" \
+				--version "$(VERSION)" \
+				--out-dir "$(CURDIR)/dist/sbom"; \
+	fi
 
 test: test-server test-agent test-relay test-web ## Ejecuta todas las suites de pruebas (server, agent, relay, web)
 

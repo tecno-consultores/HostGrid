@@ -18,7 +18,7 @@ from app.schemas.auth import (
     UserUpdateRequest,
 )
 from app.schemas.common import PaginatedResponse
-from app.services.auth_service import to_user_profile
+from app.services.auth_service import push_password_history, to_user_profile
 from app.services.mfa_service import clear_user_mfa_state
 from app.services.worm import append_audit_log
 
@@ -68,10 +68,12 @@ async def create_user(
             detail="Username or email already exists.",
             error_type="urn:hostgrid:error:duplicate_user",
         )
+    pw_hash = hash_password(payload.password)
     user = User(
         username=payload.username,
         email=payload.email.lower(),
-        password_hash=hash_password(payload.password),
+        password_hash=pw_hash,
+        password_history_json=[pw_hash],
         role=payload.role,
         is_active=True,
     )
@@ -169,7 +171,12 @@ async def reset_user_password(
             detail="User not found.",
             error_type="urn:hostgrid:error:not_found",
         )
-    user.password_hash = hash_password(payload.new_password)
+    previous_hash = user.password_hash
+    new_hash = hash_password(payload.new_password)
+    user.password_hash = new_hash
+    user.password_history_json = push_password_history(
+        user.password_history_json, previous_hash, new_hash
+    )
     user.failed_attempts = 0
     user.locked_until = None
     user.token_version += 1

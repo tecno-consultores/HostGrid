@@ -76,6 +76,7 @@ Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores 
 ./scripts/make-in-docker.sh lint-shell         # Valida scripts POSIX con shellcheck -s sh
 ./scripts/make-in-docker.sh test               # Ejecuta suites unitarias (server, agent, relay y web)
 ./scripts/make-in-docker.sh package-linux      # Construye paquetes .deb y .rpm en Docker para agent y relay
+./scripts/make-in-docker.sh sbom               # Genera SBOM CycloneDX 1.5 JSON (y firma Ed25519 opcional) en dist/sbom/
 ./scripts/make-in-docker.sh test-pg            # Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
 ./scripts/make-in-docker.sh test-e2e-stack     # Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
 ./scripts/make-in-docker.sh scan-trivy         # Ejecuta Trivy config + fs (0 hallazgos HIGH/CRITICAL)
@@ -102,7 +103,7 @@ sudo ./deploy/install-host.sh --role agent --binary ./dist/agent/hostgrid-agent-
 sudo ./deploy/install-host.sh --role relay --binary ./dist/relay/hostgrid-relay-linux-amd64
 ```
 
-La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy.
+La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy; y `.github/workflows/release.yml` construye binarios estáticos, paquetes `.deb`/`.rpm`, SBOM CycloneDX 1.5 y sumas `SHA256SUMS` verificadas para tags `v*`.
 
 ---
 

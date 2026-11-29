@@ -1,0 +1,284 @@
+#!/bin/sh
+# HostGrid CycloneDX 1.5 SBOM Generator with optional Ed25519 signature (POSIX sh).
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+VERSION="0.1.0"
+OUT_DIR="$ROOT_DIR/dist/sbom"
+PRIVKEY=""
+
+usage() {
+    cat <<'EOF'
+Usage: build_sbom.sh [options]
+
+Options:
+  --version <ver>    Release version string (default: 0.1.0)
+  --out-dir <dir>    Output directory for SBOM and SHA256SUMS (default: dist/sbom)
+  --privkey <pem>    Optional Ed25519 PEM private key to sign hostgrid-sbom.cdx.json
+  -h, --help         Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version)
+            shift
+            VERSION="${1:-}"
+            ;;
+        --out-dir)
+            shift
+            OUT_DIR="${1:-}"
+            ;;
+        --privkey)
+            shift
+            PRIVKEY="${1:-}"
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+case "$VERSION" in
+    ''|*[!a-zA-Z0-9._-]*)
+        printf 'Invalid version string: %s\n' "$VERSION" >&2
+        exit 2
+        ;;
+esac
+
+if [ -n "$PRIVKEY" ] && [ ! -r "$PRIVKEY" ]; then
+    printf 'Private key not readable: %s\n' "$PRIVKEY" >&2
+    exit 2
+fi
+
+mkdir -p "$OUT_DIR"
+SBOM_FILE="$OUT_DIR/hostgrid-sbom.cdx.json"
+SIG_FILE="$SBOM_FILE.sig"
+
+python3 - "$ROOT_DIR" "$VERSION" "$SBOM_FILE" <<'PYEOF'
+import base64
+from datetime import UTC, datetime
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import tomllib
+from uuid import uuid4
+
+root_dir = Path(sys.argv[1])
+version = sys.argv[2]
+sbom_path = Path(sys.argv[3])
+
+components: list[dict[str, object]] = []
+seen_refs: set[str] = set()
+
+
+def add_component(comp: dict[str, object]) -> None:
+    ref = str(comp.get("bom-ref", ""))
+    if not ref or ref in seen_refs:
+        return
+    seen_refs.add(ref)
+    components.append(comp)
+
+
+def parse_go_mod(mod_path: Path, service_name: str) -> None:
+    if not mod_path.is_file():
+        return
+    module_name = ""
+    in_require = False
+    for raw_line in mod_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("module "):
+            module_name = line.split(None, 1)[1].strip()
+        elif line == "require (":
+            in_require = True
+        elif line == ")" and in_require:
+            in_require = False
+        elif line.startswith("require "):
+            parts = line.removeprefix("require ").strip().split()
+            if len(parts) >= 2:
+                add_component({
+                    "type": "library",
+                    "bom-ref": f"pkg:golang/{parts[0]}@{parts[1]}",
+                    "name": parts[0],
+                    "version": parts[1],
+                    "purl": f"pkg:golang/{parts[0]}@{parts[1]}",
+                    "scope": "required",
+                })
+        elif in_require:
+            parts = line.split()
+            if len(parts) >= 2:
+                add_component({
+                    "type": "library",
+                    "bom-ref": f"pkg:golang/{parts[0]}@{parts[1]}",
+                    "name": parts[0],
+                    "version": parts[1],
+                    "purl": f"pkg:golang/{parts[0]}@{parts[1]}",
+                    "scope": "required",
+                })
+    if module_name:
+        add_component({
+            "type": "application",
+            "bom-ref": f"pkg:golang/{module_name}@v{version}",
+            "name": service_name,
+            "version": version,
+            "purl": f"pkg:golang/{module_name}@v{version}",
+            "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+            "scope": "required",
+        })
+
+
+def parse_python_pyproject(pyproject_path: Path) -> None:
+    if not pyproject_path.is_file():
+        return
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    project = data.get("project", {})
+    proj_name = str(project.get("name", "hostgrid-server"))
+    add_component({
+        "type": "application",
+        "bom-ref": f"pkg:pypi/{proj_name}@{version}",
+        "name": proj_name,
+        "version": version,
+        "purl": f"pkg:pypi/{proj_name}@{version}",
+        "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+        "scope": "required",
+    })
+    for dep in project.get("dependencies", []):
+        dep_str = str(dep).strip()
+        match = re.match(r"^([A-Za-z0-9._-]+)(?:\[[^\]]+\])?(.*)$", dep_str)
+        if not match:
+            continue
+        pkg_name = match.group(1).lower()
+        spec = match.group(2).strip().replace(" ", "") or "unspecified"
+        purl = f"pkg:pypi/{pkg_name}" if spec == "unspecified" else f"pkg:pypi/{pkg_name}@{spec}"
+        add_component({
+            "type": "library",
+            "bom-ref": f"pkg:pypi/{pkg_name}@{spec}",
+            "name": pkg_name,
+            "version": spec,
+            "purl": purl,
+            "scope": "required",
+        })
+
+
+def _npm_integrity_hash(integrity: str) -> list[dict[str, str]]:
+    if not integrity.startswith("sha512-"):
+        return []
+    try:
+        digest = base64.b64decode(integrity.removeprefix("sha512-"), validate=True)
+        return [{"alg": "SHA-512", "content": digest.hex()}]
+    except Exception:
+        return []
+
+
+def parse_npm_lock(lock_path: Path) -> None:
+    if not lock_path.is_file():
+        return
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    add_component({
+        "type": "application",
+        "bom-ref": f"pkg:npm/hostgrid-web@{version}",
+        "name": str(data.get("name", "hostgrid-web")),
+        "version": version,
+        "purl": f"pkg:npm/hostgrid-web@{version}",
+        "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+        "scope": "required",
+    })
+    packages = data.get("packages", {})
+    if not isinstance(packages, dict):
+        return
+    for pkg_key, meta in packages.items():
+        if not pkg_key or not isinstance(meta, dict):
+            continue
+        if "node_modules/" not in pkg_key:
+            continue
+        pkg_name = pkg_key.rsplit("node_modules/", 1)[-1]
+        pkg_ver = str(meta.get("version", "")).strip()
+        if not pkg_name or not pkg_ver:
+            continue
+        encoded_name = pkg_name.replace("@", "%40", 1) if pkg_name.startswith("@") else pkg_name
+        entry: dict[str, object] = {
+            "type": "library",
+            "bom-ref": f"pkg:npm/{pkg_name}@{pkg_ver}",
+            "name": pkg_name,
+            "version": pkg_ver,
+            "purl": f"pkg:npm/{encoded_name}@{pkg_ver}",
+            "scope": "optional" if meta.get("dev") else "required",
+        }
+        hashes = _npm_integrity_hash(str(meta.get("integrity", "")))
+        if hashes:
+            entry["hashes"] = hashes
+        lic = str(meta.get("license", "")).strip()
+        if lic:
+            entry["licenses"] = [{"license": {"id": lic}}]
+        add_component(entry)
+
+
+parse_go_mod(root_dir / "agent" / "go.mod", "hostgrid-agent")
+parse_go_mod(root_dir / "relay" / "go.mod", "hostgrid-relay")
+parse_python_pyproject(root_dir / "server" / "pyproject.toml")
+parse_npm_lock(root_dir / "web" / "package-lock.json")
+
+components.sort(key=lambda item: str(item.get("bom-ref", "")))
+
+sbom = {
+    "bomFormat": "CycloneDX",
+    "specVersion": "1.5",
+    "serialNumber": f"urn:uuid:{uuid4()}",
+    "version": 1,
+    "metadata": {
+        "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "tools": {
+            "components": [
+                {
+                    "type": "application",
+                    "name": "hostgrid-sbom-generator",
+                    "version": version,
+                }
+            ]
+        },
+        "component": {
+            "type": "application",
+            "bom-ref": f"pkg:generic/hostgrid@{version}",
+            "name": "HostGrid",
+            "version": version,
+            "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+        },
+    },
+    "components": components,
+}
+
+sbom_path.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+digest = hashlib.sha256(sbom_path.read_bytes()).hexdigest()
+print(f"SBOM CycloneDX 1.5 generado: {sbom_path} ({len(components)} componentes, sha256={digest[:16]}...)")
+PYEOF
+
+rm -f "$SIG_FILE"
+if [ -n "$PRIVKEY" ]; then
+    if ! command -v openssl >/dev/null 2>&1; then
+        printf 'Error: openssl binary is required to sign SBOM with %s.\n' "$PRIVKEY" >&2
+        exit 1
+    fi
+    openssl pkeyutl -sign -inkey "$PRIVKEY" -rawin -in "$SBOM_FILE" | base64 | tr -d '\n' > "$SIG_FILE"
+    printf '\n' >> "$SIG_FILE"
+fi
+
+(
+    cd "$OUT_DIR"
+    if [ -f "hostgrid-sbom.cdx.json.sig" ]; then
+        sha256sum hostgrid-sbom.cdx.json hostgrid-sbom.cdx.json.sig > SHA256SUMS
+    else
+        sha256sum hostgrid-sbom.cdx.json > SHA256SUMS
+    fi
+)

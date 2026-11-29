@@ -19,6 +19,7 @@ from app.core.security import (
     hash_password,
     utc_now,
     verify_password,
+    verify_password_constant_time,
 )
 from app.db.models import RevokedToken, User
 from app.schemas.auth import (
@@ -33,6 +34,7 @@ from app.services.worm import append_audit_log
 
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_MINUTES = 15
+DEFAULT_PASSWORD_HISTORY_DEPTH = 5
 
 
 async def _ensure_token_active(
@@ -121,10 +123,44 @@ def _is_locked(user: User) -> bool:
     return locked_utc > utc_now()
 
 
-async def _record_failed_attempt(session: AsyncSession, user: User) -> None:
+def push_password_history(
+    existing: list[str] | None,
+    current_hash: str,
+    new_hash: str,
+    *,
+    depth: int = DEFAULT_PASSWORD_HISTORY_DEPTH,
+) -> list[str]:
+    """Append a password hash while retaining at most `depth` recent hashes."""
+    history = [item for item in (existing or []) if item]
+    if current_hash and current_hash not in history:
+        history.append(current_hash)
+    history.append(new_hash)
+    return history[-max(1, depth) :]
+
+
+def _ensure_password_not_reused(user: User, new_password: str, *, depth: int) -> None:
+    window = max(1, depth)
+    recent = list(dict.fromkeys([*user.password_history_json[-window:], user.password_hash]))
+    for prev_hash in recent:
+        if prev_hash and verify_password(new_password, prev_hash):
+            raise DomainError(
+                status_code=422,
+                title="Invalid Password",
+                detail=f"New password cannot reuse any of the last {window} passwords.",
+                error_type="urn:hostgrid:error:password_reuse",
+            )
+
+
+async def _record_failed_attempt(
+    session: AsyncSession,
+    user: User,
+    *,
+    max_attempts: int,
+    lockout_minutes: int,
+) -> None:
     user.failed_attempts += 1
-    if user.failed_attempts >= MAX_FAILED_ATTEMPTS:
-        user.locked_until = utc_now() + timedelta(minutes=LOCKOUT_MINUTES)
+    if user.failed_attempts >= max_attempts:
+        user.locked_until = utc_now() + timedelta(minutes=lockout_minutes)
     await session.commit()
 
 
@@ -135,11 +171,12 @@ async def authenticate_user(
     username: str,
     password: str,
 ) -> TokenResponse | MfaChallengeResponse:
-    """Authenticate human user via Argon2id and return JWT or pre-auth MFA challenge."""
+    """Authenticate human user via constant-time Argon2id and return JWT or MFA challenge."""
     user = (
         await session.execute(select(User).where(User.username == username))
     ).scalar_one_or_none()
     if user is None or not user.is_active:
+        verify_password_constant_time(password, None)
         raise DomainError(
             status_code=401,
             title="Unauthorized",
@@ -153,8 +190,13 @@ async def authenticate_user(
             detail="Account is temporarily locked due to repeated failed logins.",
             error_type="urn:hostgrid:error:account_locked",
         )
-    if not verify_password(password, user.password_hash):
-        await _record_failed_attempt(session, user)
+    if not verify_password_constant_time(password, user.password_hash):
+        await _record_failed_attempt(
+            session,
+            user,
+            max_attempts=settings.hostgrid_max_failed_logins,
+            lockout_minutes=settings.hostgrid_lockout_minutes,
+        )
         raise DomainError(
             status_code=401,
             title="Unauthorized",
@@ -206,10 +248,12 @@ async def ensure_bootstrap_admin(session: AsyncSession, settings: Settings) -> b
     if existing is not None:
         return False
 
+    pw_hash = hash_password(password)
     admin = User(
         username=username,
         email=email,
-        password_hash=hash_password(password),
+        password_hash=pw_hash,
+        password_history_json=[pw_hash],
         role="admin",
         is_active=True,
     )
@@ -277,7 +321,7 @@ async def change_own_password(
     actor: ActorContext,
     payload: ChangePasswordRequest,
 ) -> TokenResponse:
-    """Rotate authenticated user's password, revoke prior JWTs, and issue a fresh token."""
+    """Rotate authenticated user's password, enforce history, revoke prior JWTs, and re-issue."""
     if not verify_password(payload.current_password, user.password_hash):
         raise DomainError(
             status_code=401,
@@ -285,14 +329,17 @@ async def change_own_password(
             detail="Current password is incorrect.",
             error_type="urn:hostgrid:error:auth",
         )
-    if payload.new_password == payload.current_password:
-        raise DomainError(
-            status_code=422,
-            title="Invalid Password",
-            detail="New password must differ from current password.",
-            error_type="urn:hostgrid:error:password_reuse",
-        )
-    user.password_hash = hash_password(payload.new_password)
+    depth = settings.hostgrid_password_history_depth
+    _ensure_password_not_reused(user, payload.new_password, depth=depth)
+    previous_hash = user.password_hash
+    new_hash = hash_password(payload.new_password)
+    user.password_hash = new_hash
+    user.password_history_json = push_password_history(
+        user.password_history_json,
+        previous_hash,
+        new_hash,
+        depth=depth,
+    )
     user.token_version += 1
     token, expires_at = create_access_token(
         user_id=user.id,

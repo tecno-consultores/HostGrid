@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from app.core.errors import DomainError
 
 _PASSWORD_HASHER = PasswordHasher()
+_DUMMY_PASSWORD_HASH: str = _PASSWORD_HASHER.hash(secrets.token_hex(24))
 
 
 def utc_now() -> datetime:
@@ -69,6 +70,13 @@ def verify_password(password: str, password_hash: str) -> bool:
         return _PASSWORD_HASHER.verify(password_hash, password)
     except VerifyMismatchError:
         return False
+
+
+def verify_password_constant_time(password: str, password_hash: str | None) -> bool:
+    """Verify password executing real Argon2id even when account hash is absent."""
+    target = password_hash or _DUMMY_PASSWORD_HASH
+    matched = verify_password(password, target)
+    return bool(password_hash) and matched
 
 
 def create_access_token(

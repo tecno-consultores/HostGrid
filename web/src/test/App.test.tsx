@@ -1518,4 +1518,128 @@ describe("HostGrid Web MVP", () => {
 
     expect(await screen.findByText(/AAAA-BBBB-CCCC-DDDD/)).toBeInTheDocument();
   });
+
+  it("enforces Step-Up MFA TOTP header on Governance and Vault mutations when MFA is enabled", async () => {
+    setStoredToken("test-mfa-admin-token");
+    const sentHeaders: Record<string, string | null> = {};
+    let planStatus = "PENDING_APPROVAL";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const hdrs = new Headers(init?.headers);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "u-admin",
+            username: "admin_u",
+            email: "admin@example.local",
+            role: "admin",
+            is_active: true,
+            mfa_enabled: true,
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/patching/plans?") && method === "GET") {
+        return Promise.resolve(
+          mockJsonResponse({
+            items: [
+              {
+                id: "plan-stepup-1",
+                title: "Parcheo Crítico Step-Up",
+                target_host_ids: ["h1"],
+                packages: ["openssl"],
+                canary_percent: 50,
+                status: planStatus,
+                created_by: "u-operator",
+                created_by_username: "operator_u",
+                created_at: "2026-11-28T20:00:00.000Z",
+                updated_at: "2026-11-28T20:01:00.000Z",
+                precheck: { passed: true, eligible_host_ids: ["h1"], blocked_host_ids: [] },
+                policy: { canary_percent: 50, max_wave_percent: 50, safe_mode_enabled: true },
+                waves: [{ wave_number: 1, is_canary: true, host_ids: ["h1"] }],
+                active_wave_number: null,
+                dry_run_report: { ready_for_approval: true },
+                wave_reports: [],
+                approvals: [],
+              },
+            ],
+            total: 1,
+            limit: 50,
+            offset: 0,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/patching/plans/plan-stepup-1/decision") && method === "POST") {
+        sentHeaders.decision = hdrs.get("X-HostGrid-StepUp-Code");
+        planStatus = "APPROVED";
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "plan-stepup-1",
+            title: "Parcheo Crítico Step-Up",
+            target_host_ids: ["h1"],
+            packages: ["openssl"],
+            canary_percent: 50,
+            status: "APPROVED",
+            created_by: "u-operator",
+            created_by_username: "operator_u",
+            created_at: "2026-11-28T20:00:00.000Z",
+            updated_at: "2026-11-28T20:02:00.000Z",
+            precheck: { passed: true, eligible_host_ids: ["h1"], blocked_host_ids: [] },
+            policy: { canary_percent: 50, max_wave_percent: 50, safe_mode_enabled: true },
+            waves: [{ wave_number: 1, is_canary: true, host_ids: ["h1"] }],
+            active_wave_number: null,
+            dry_run_report: { ready_for_approval: true },
+            wave_reports: [],
+            approvals: [],
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/vault/status")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            active_kid: "k2",
+            keyring_kids: ["k1", "k2"],
+            key_source: "keyring",
+            protected_secrets_count: 1,
+            needs_rotation_count: 0,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/vault/rotate-secrets") && method === "POST") {
+        sentHeaders.vault = hdrs.get("X-HostGrid-StepUp-Code");
+        return Promise.resolve(
+          mockJsonResponse({ active_kid: "k2", rotated_count: 0, already_current_count: 1 })
+        );
+      }
+      return Promise.resolve(mockJsonResponse({ items: [], total: 0, limit: 100, offset: 0 }));
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/governance"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    const rationaleInput = await screen.findByPlaceholderText(/Justificación auditable/i);
+    await user.type(rationaleInput, "Aprobado tras validar Step-Up");
+    await user.click(screen.getByRole("button", { name: /Aprobar Plan/i }));
+    expect(await screen.findByText(/ingresa el código Step-Up TOTP/i)).toBeInTheDocument();
+
+    const stepUpInput = screen.getByLabelText(/Código Step-Up MFA/i);
+    await user.type(stepUpInput, "654321");
+    await user.click(screen.getByRole("button", { name: /Aprobar Plan/i }));
+    expect(await screen.findByText(/Decisión Maker-Checker registrada: APPROVED/i)).toBeInTheDocument();
+    expect(sentHeaders.decision).toBe("654321");
+
+    await user.click(screen.getByRole("link", { name: /^Operaciones$/i }));
+    const vaultOtp = await screen.findByLabelText(/Código Step-Up MFA/i);
+    await user.type(vaultOtp, "789012");
+    await user.click(screen.getByRole("button", { name: /Rotar secretos al kid activo/i }));
+    expect(await screen.findByText(/Rotación Vault \(k2\): 0 re-cifrados/i)).toBeInTheDocument();
+    expect(sentHeaders.vault).toBe("789012");
+  });
 });

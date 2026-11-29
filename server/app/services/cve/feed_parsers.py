@@ -5,17 +5,36 @@ from __future__ import annotations
 import json
 import math
 import re
-import xml.etree.ElementTree as ET  # noqa: S405
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, cast
+
+from defusedxml import DefusedXmlException
+from defusedxml import ElementTree as DefusedET
 
 from app.core.errors import DomainError
 from app.schemas.host import CveAdvisoryIn
 from app.services.cve.matcher import resolve_ecosystem
 
 _CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
-_DTD_GUARD_RE = re.compile(r"<!\s*(DOCTYPE|ENTITY)", re.IGNORECASE)
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+class _XmlNode(Protocol):
+    """Minimal XML element protocol decoupling OVAL parsing from stdlib ET types."""
+
+    @property
+    def tag(self) -> str: ...
+
+    @property
+    def text(self) -> str | None: ...
+
+    @property
+    def attrib(self) -> Mapping[str, str]: ...
+
+    def iter(self) -> Iterator[_XmlNode]: ...
+
+    def __iter__(self) -> Iterator[_XmlNode]: ...
 _OVAL_COMMENT_RE = re.compile(
     r"([a-zA-Z0-9.+_-]+)\s+(?:is earlier than|package is earlier than)\s+([^\s,]+)"
 )
@@ -382,14 +401,14 @@ def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def _find_child_text(elem: ET.Element, target: str) -> str:
+def _find_child_text(elem: _XmlNode, target: str) -> str:
     for node in elem.iter():
         if _local_tag(node.tag) == target and node.text:
             return _clean_feed_text(node.text, 2000)
     return ""
 
 
-def _index_oval_test(node: ET.Element) -> tuple[str, tuple[str, ...]] | None:
+def _index_oval_test(node: _XmlNode) -> tuple[str, tuple[str, ...]] | None:
     obj_ref = ""
     state_refs: list[str] = []
     for child in node:
@@ -401,7 +420,7 @@ def _index_oval_test(node: ET.Element) -> tuple[str, tuple[str, ...]] | None:
     return (obj_ref, tuple(state_refs)) if obj_ref else None
 
 
-def _extract_oval_state_evr(node: ET.Element) -> str | None:
+def _extract_oval_state_evr(node: _XmlNode) -> str | None:
     for child in node:
         if _local_tag(child.tag) not in {"evr", "version"}:
             continue
@@ -412,7 +431,7 @@ def _extract_oval_state_evr(node: ET.Element) -> str | None:
     return None
 
 
-def _index_oval_node(node: ET.Element, idx: _OvalIndex) -> None:
+def _index_oval_node(node: _XmlNode, idx: _OvalIndex) -> None:
     node_id = node.attrib.get("id", "").strip()
     tag = _local_tag(node.tag)
     if not node_id:
@@ -425,14 +444,14 @@ def _index_oval_node(node: ET.Element, idx: _OvalIndex) -> None:
         idx.states[node_id] = _extract_oval_state_evr(node)
 
 
-def _build_oval_index(root: ET.Element) -> _OvalIndex:
+def _build_oval_index(root: _XmlNode) -> _OvalIndex:
     idx = _OvalIndex(tests={}, objects={}, states={})
     for node in root.iter():
         _index_oval_node(node, idx)
     return idx
 
 
-def _extract_oval_cves(defn: ET.Element) -> list[str]:
+def _extract_oval_cves(defn: _XmlNode) -> list[str]:
     found: list[str] = []
     for node in defn.iter():
         tag = _local_tag(node.tag)
@@ -456,7 +475,7 @@ def _resolve_oval_test_ref(test_ref: str, oval_index: _OvalIndex) -> tuple[str, 
 
 
 def _resolve_oval_criterion(
-    node: ET.Element,
+    node: _XmlNode,
     oval_index: _OvalIndex,
 ) -> tuple[str, str | None] | None:
     if node.attrib.get("negate", "").strip().lower() == "true":
@@ -470,7 +489,7 @@ def _resolve_oval_criterion(
 
 
 def _extract_oval_packages(
-    defn: ET.Element,
+    defn: _XmlNode,
     oval_index: _OvalIndex,
 ) -> list[tuple[str, str | None]]:
     pairs: list[tuple[str, str | None]] = []
@@ -483,17 +502,23 @@ def _extract_oval_packages(
     return pairs
 
 
-def _parse_oval_xml_root(raw_text: str) -> ET.Element:
-    if _DTD_GUARD_RE.search(raw_text):
+def _parse_oval_xml_root(raw_text: str) -> _XmlNode:
+    try:
+        parsed: Any = DefusedET.fromstring(
+            raw_text,
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
+        return cast("_XmlNode", parsed)
+    except DefusedXmlException as exc:
         raise DomainError(
             status_code=422,
             title="Unsafe XML Payload",
-            detail="XML DOCTYPE and ENTITY declarations are forbidden for XXE safety.",
+            detail="XML DOCTYPE, ENTITY, and external references are forbidden for XXE safety.",
             error_type="urn:hostgrid:error:unsafe_xml",
-        )
-    try:
-        return ET.fromstring(raw_text)  # noqa: S314
-    except ET.ParseError as exc:
+        ) from exc
+    except DefusedET.ParseError as exc:
         raise DomainError(
             status_code=422,
             title="Invalid OVAL XML",
@@ -503,7 +528,7 @@ def _parse_oval_xml_root(raw_text: str) -> ET.Element:
 
 
 def _advisories_from_oval_definition(
-    defn: ET.Element,
+    defn: _XmlNode,
     ecosystem: str,
     oval_index: _OvalIndex,
 ) -> list[CveAdvisoryIn]:

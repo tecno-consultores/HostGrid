@@ -9,6 +9,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.rbac import (
     ALL_USER_ROLES,
@@ -32,6 +33,7 @@ from app.schemas.patching import (
     PatchPlanResponse,
     WaveHealthReportRequest,
 )
+from app.services.mfa_service import require_step_up_mfa
 from app.services.patching.governance import (
     build_canary_waves,
     evaluate_dry_run_gate,
@@ -509,8 +511,10 @@ async def decide_patch_plan(
     actor: ActorContext,
     plan_id: UUID,
     payload: PatchDecisionRequest,
+    settings: Settings | None = None,
+    step_up_code: str | None = None,
 ) -> PatchPlanResponse:
-    """Enforce Maker-Checker approval or rejection (approver_id != created_by) and audit WORM."""
+    """Enforce Maker-Checker, Step-Up MFA (if enrolled), and WORM audit trail."""
     require_roles(actor, APPROVER_OR_ADMIN)
     plan = await _load_plan_or_404(session, plan_id, for_update=True)
     next_status = validate_maker_checker_decision(
@@ -522,6 +526,16 @@ async def decide_patch_plan(
     )
     validate_status_transition(PatchPlanStatus(plan.status), next_status)
     approver_id = await _resolve_creator_id(actor)
+    if settings is not None:
+        await require_step_up_mfa(
+            session,
+            actor=actor,
+            settings=settings,
+            step_up_code=step_up_code,
+            action_name=f"patch_plan.{payload.decision}",
+            resource_type="patch_plan",
+            resource_id=str(plan.id),
+        )
 
     approval = PatchApproval(
         patch_plan_id=plan.id,
@@ -550,11 +564,23 @@ async def start_canary_execution(
     *,
     actor: ActorContext,
     plan_id: UUID,
+    settings: Settings | None = None,
+    step_up_code: str | None = None,
 ) -> PatchPlanResponse:
-    """Transition an APPROVED plan into CANARY_WAVE (Wave 1)."""
+    """Transition an APPROVED plan into CANARY_WAVE (Wave 1) with optional Step-Up MFA."""
     require_roles(actor, OPERATOR_OR_ADMIN)
     plan = await _load_plan_or_404(session, plan_id, for_update=True)
     validate_status_transition(PatchPlanStatus(plan.status), PatchPlanStatus.CANARY_WAVE)
+    if settings is not None:
+        await require_step_up_mfa(
+            session,
+            actor=actor,
+            settings=settings,
+            step_up_code=step_up_code,
+            action_name="patch_plan.canary_started",
+            resource_type="patch_plan",
+            resource_id=str(plan.id),
+        )
     meta = _parse_plan_meta(plan)
     meta["active_wave_number"] = 1
     plan.status = PatchPlanStatus.CANARY_WAVE.value
