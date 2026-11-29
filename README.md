@@ -311,6 +311,7 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
 - **Operación Avanzada y Empaquetado (Completada)**:
   - **Ciclo de credenciales y sesiones JWT**: rotación autónoma (`hostgrid-agent rotate-credential`), revocación individual de host, `/auth/logout` con `revoked_tokens`, `/auth/change-password`, `/users/{id}/reset-password` y migraciones Alembic DDL explícitas (`0001`, `0002`).
   - **Servidor MCP + Catálogo EOL Offline + Paquetes `.deb`/`.rpm`**: endpoint `POST /api/v1/mcp` y transporte `app.mcp --stdio` con RBAC por servicio, gestión offline de catálogo EOL (`/api/v1/eol*` + UI) y generación dockerizada `./scripts/make-in-docker.sh package-linux`.
+  - **MFA TOTP RFC 6238 y Vault de Secretos AES-256-GCM**: enrolamiento TOTP (`otpauth://` + 8 códigos de recuperación), desafío pre-auth de 2 pasos (`POST /api/v1/auth/mfa/*`), protección anti-replay y keyring AES-256-GCM rotativo (`/api/v1/vault/*`, ceroización en memoria y `HOSTGRID_VAULT_KEYRING_JSON`).
 
 ---
 

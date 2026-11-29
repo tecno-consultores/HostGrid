@@ -12,12 +12,13 @@ import {
   registerUnauthorizedHandler,
   setStoredToken,
 } from "../api/client";
-import type { TokenResponse, UserProfile } from "../types/api";
+import type { MfaChallengeResponse, TokenResponse, UserProfile } from "../types/api";
 
 interface AuthContextValue {
   readonly user: UserProfile | null;
   readonly loading: boolean;
-  readonly login: (username: string, password: string) => Promise<void>;
+  readonly login: (username: string, password: string) => Promise<MfaChallengeResponse | null>;
+  readonly verifyMfa: (challengeToken: string, code: string) => Promise<void>;
   readonly logout: () => void;
   readonly applySession: (resp: TokenResponse) => void;
 }
@@ -44,8 +45,21 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       .finally(() => setLoading(false));
   }, []);
 
-  const login = useCallback(async (username: string, password: string) => {
-    const resp = await hostGridApi.login(username, password);
+  const login = useCallback(
+    async (username: string, password: string): Promise<MfaChallengeResponse | null> => {
+      const resp = await hostGridApi.login(username, password);
+      if ("mfa_required" in resp && resp.mfa_required === true) {
+        return resp;
+      }
+      setStoredToken(resp.access_token);
+      setUser(resp.user);
+      return null;
+    },
+    []
+  );
+
+  const verifyMfa = useCallback(async (challengeToken: string, code: string) => {
+    const resp = await hostGridApi.verifyMfaLogin(challengeToken, code);
     setStoredToken(resp.access_token);
     setUser(resp.user);
   }, []);
@@ -74,7 +88,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   }, [clearSession]);
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, applySession }}>
+    <AuthContext.Provider value={{ user, loading, login, verifyMfa, logout, applySession }}>
       {children}
     </AuthContext.Provider>
   );

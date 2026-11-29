@@ -24,9 +24,11 @@ from app.db.models import RevokedToken, User
 from app.schemas.auth import (
     ChangePasswordRequest,
     LogoutResponse,
+    MfaChallengeResponse,
     TokenResponse,
     UserProfile,
 )
+from app.services.mfa_service import issue_mfa_challenge
 from app.services.worm import append_audit_log
 
 MAX_FAILED_ATTEMPTS = 5
@@ -104,6 +106,7 @@ def to_user_profile(user: User) -> UserProfile:
         email=user.email,
         role=user.role,  # type: ignore[arg-type]
         is_active=user.is_active,
+        mfa_enabled=user.mfa_enabled,
     )
 
 
@@ -131,8 +134,8 @@ async def authenticate_user(
     settings: Settings,
     username: str,
     password: str,
-) -> TokenResponse:
-    """Authenticate human user via Argon2id and issue JWT access token."""
+) -> TokenResponse | MfaChallengeResponse:
+    """Authenticate human user via Argon2id and return JWT or pre-auth MFA challenge."""
     user = (
         await session.execute(select(User).where(User.username == username))
     ).scalar_one_or_none()
@@ -161,6 +164,9 @@ async def authenticate_user(
 
     user.failed_attempts = 0
     user.locked_until = None
+    if user.mfa_enabled and user.mfa_secret_encrypted:
+        return await issue_mfa_challenge(session, user=user)
+
     token, expires_at = create_access_token(
         user_id=user.id,
         username=user.username,

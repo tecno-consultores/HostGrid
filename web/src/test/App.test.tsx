@@ -1356,4 +1356,166 @@ describe("HostGrid Web MVP", () => {
     expect(await screen.findByText("Updated offline")).toBeInTheDocument();
     expect(fetchCalls.some((c) => c.startsWith("POST /api/v1/eol/import"))).toBe(true);
   });
+
+  it("completes 2-step MFA TOTP login, enrolls MFA in Layout, and manages Vault rotation & MFA reset", async () => {
+    setStoredToken(null);
+    let mfaEnabledAdmin = false;
+    let opMfaEnabled = true;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/v1/auth/login") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            mfa_required: true,
+            challenge_token: "chal_tok_abcdef1234567890",
+            challenge_expires_at: "2026-11-29T00:00:00.000Z",
+            username: "admin_u",
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/auth/mfa/verify") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            mfa_required: false,
+            access_token: "jwt-after-mfa",
+            token_type: "bearer",
+            expires_at: "2026-11-29T06:00:00.000Z",
+            user: {
+              id: "u-admin",
+              username: "admin_u",
+              email: "admin@example.local",
+              role: "admin",
+              is_active: true,
+              mfa_enabled: mfaEnabledAdmin,
+            },
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/auth/mfa/enroll") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            secret_b32: "JBSWY3DPEHPK3PXP",
+            otpauth_uri: "otpauth://totp/HostGrid:admin_u?secret=JBSWY3DPEHPK3PXP&issuer=HostGrid",
+            issuer: "HostGrid",
+            digits: 6,
+            period_sec: 30,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/auth/mfa/confirm") && method === "POST") {
+        mfaEnabledAdmin = true;
+        return Promise.resolve(
+          mockJsonResponse({
+            mfa_enabled: true,
+            recovery_codes: ["AAAA-BBBB-CCCC-DDDD", "1111-2222-3333-4444"],
+            session: {
+              mfa_required: false,
+              access_token: "jwt-mfa-active",
+              token_type: "bearer",
+              expires_at: "2026-11-29T06:00:00.000Z",
+              user: {
+                id: "u-admin",
+                username: "admin_u",
+                email: "admin@example.local",
+                role: "admin",
+                is_active: true,
+                mfa_enabled: true,
+              },
+            },
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/users?")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            items: [
+              {
+                id: "u-op",
+                username: "operator_u",
+                email: "operator@example.local",
+                role: "operator",
+                is_active: true,
+                mfa_enabled: opMfaEnabled,
+              },
+            ],
+            total: 1,
+            limit: 100,
+            offset: 0,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/users/u-op/reset-mfa") && method === "POST") {
+        opMfaEnabled = false;
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "u-op",
+            username: "operator_u",
+            email: "operator@example.local",
+            role: "operator",
+            is_active: true,
+            mfa_enabled: false,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/vault/status")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            active_kid: "k2",
+            keyring_kids: ["k1", "k2"],
+            key_source: "keyring",
+            protected_secrets_count: 1,
+            needs_rotation_count: 1,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/vault/rotate-secrets") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            active_kid: "k2",
+            rotated_count: 1,
+            already_current_count: 0,
+          })
+        );
+      }
+      return Promise.resolve(mockJsonResponse({ items: [], total: 0, limit: 100, offset: 0 }));
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/operations"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    // 1. Two-step login with MFA challenge
+    await user.type(await screen.findByLabelText(/Usuario/i), "admin_u");
+    await user.type(screen.getByLabelText(/Contraseña/i), "fake-AdminPass!1");
+    await user.click(screen.getByRole("button", { name: /Iniciar sesión/i }));
+
+    expect(await screen.findByText(/Verificación MFA TOTP requerida/i)).toBeInTheDocument();
+    const otpInput = screen.getByLabelText(/Código de verificación \(6 dígitos\)/i);
+    await user.type(otpInput, "654321");
+    await user.click(screen.getByRole("button", { name: /Verificar código MFA/i }));
+
+    // 2. Logged in on /operations: Vault status & rotation + admin MFA reset
+    expect(await screen.findByText(/Vault de Secretos AES-256-GCM/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Rotar secretos al kid activo/i }));
+    expect(await screen.findByText(/Rotación Vault \(k2\): 1 re-cifrados/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Reiniciar MFA de operator_u/i }));
+    expect(await screen.findByText(/MFA TOTP reiniciado para "operator_u"/i)).toBeInTheDocument();
+
+    // 3. Open MFA setup dialog in Layout and confirm TOTP enrollment
+    await user.click(screen.getByRole("button", { name: /Activar MFA/i }));
+    expect(await screen.findByText("JBSWY3DPEHPK3PXP")).toBeInTheDocument();
+    const enrollOtp = screen.getByLabelText(/Confirmar con código TOTP/i);
+    await user.type(enrollOtp, "123456");
+    await user.click(screen.getByRole("button", { name: /Confirmar y activar MFA/i }));
+
+    expect(await screen.findByText(/AAAA-BBBB-CCCC-DDDD/)).toBeInTheDocument();
+  });
 });

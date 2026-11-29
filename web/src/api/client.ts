@@ -19,7 +19,10 @@ import type {
   HostCredentialRevokeResponse,
   HostDetailResponse,
   HostListItem,
+  LoginResponse,
   LogoutResponse,
+  MfaConfirmResponse,
+  MfaEnrollResponse,
   PackageRecord,
   PaginatedResponse,
   PatchPlanCreateRequest,
@@ -32,6 +35,8 @@ import type {
   UserCreateRequest,
   UserProfile,
   UserUpdateRequest,
+  VaultRotateResponse,
+  VaultStatusResponse,
   WaveHealthReportInput,
 } from "../types/api";
 
@@ -76,6 +81,7 @@ export function setStoredToken(token: string | null): void {
 
 const AUTH_NO_AUTO_LOGOUT_PATHS = new Set([
   "/api/v1/auth/login",
+  "/api/v1/auth/mfa/verify",
   "/api/v1/auth/logout",
   "/api/v1/auth/change-password",
 ]);
@@ -153,10 +159,35 @@ function createIdempotencyKey(): string {
 }
 
 export const hostGridApi = {
-  login(username: string, password: string): Promise<TokenResponse> {
-    return apiRequest<TokenResponse>("/api/v1/auth/login", {
+  login(username: string, password: string): Promise<LoginResponse> {
+    return apiRequest<LoginResponse>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password }),
+    });
+  },
+
+  verifyMfaLogin(challengeToken: string, code: string): Promise<TokenResponse> {
+    return apiRequest<TokenResponse>("/api/v1/auth/mfa/verify", {
+      method: "POST",
+      body: JSON.stringify({ challenge_token: challengeToken, code }),
+    });
+  },
+
+  enrollMfa(): Promise<MfaEnrollResponse> {
+    return apiRequest<MfaEnrollResponse>("/api/v1/auth/mfa/enroll", { method: "POST" });
+  },
+
+  confirmMfa(code: string): Promise<MfaConfirmResponse> {
+    return apiRequest<MfaConfirmResponse>("/api/v1/auth/mfa/confirm", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    });
+  },
+
+  disableMfa(currentPassword: string, code: string): Promise<TokenResponse> {
+    return apiRequest<TokenResponse>("/api/v1/auth/mfa/disable", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, code }),
     });
   },
 
@@ -367,6 +398,21 @@ export const hostGridApi = {
         body: JSON.stringify(payload),
       }
     );
+  },
+
+  resetUserMfa(userId: string): Promise<UserProfile> {
+    return apiRequest<UserProfile>(
+      `/api/v1/users/${encodeURIComponent(userId)}/reset-mfa`,
+      { method: "POST" }
+    );
+  },
+
+  getVaultStatus(): Promise<VaultStatusResponse> {
+    return apiRequest<VaultStatusResponse>("/api/v1/vault/status");
+  },
+
+  rotateVaultSecrets(): Promise<VaultRotateResponse> {
+    return apiRequest<VaultRotateResponse>("/api/v1/vault/rotate-secrets", { method: "POST" });
   },
 
   revokeHostCredential(

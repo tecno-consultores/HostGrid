@@ -25,6 +25,7 @@ class LoginRequest(StrictBaseModel):
 class TokenResponse(StrictBaseModel):
     """JWT access token response."""
 
+    mfa_required: Literal[False] = False
     access_token: str
     token_type: Literal["bearer"] = "bearer"  # noqa: S105
     expires_at: str
@@ -39,6 +40,69 @@ class UserProfile(StrictBaseModel):
     email: str
     role: Literal["admin", "approver", "operator", "viewer"]
     is_active: bool
+    mfa_enabled: bool = False
+
+
+class MfaChallengeResponse(StrictBaseModel):
+    """Pre-authentication MFA TOTP challenge returned on login when MFA is active."""
+
+    mfa_required: Literal[True] = True
+    challenge_token: str
+    challenge_expires_at: str
+    username: str
+
+
+class MfaVerifyRequest(StrictBaseModel):
+    """Pre-authentication MFA verification payload (TOTP 6-digit or recovery code)."""
+
+    challenge_token: str = Field(min_length=16, max_length=256)
+    code: str = Field(min_length=6, max_length=32)
+
+    @field_validator("challenge_token", "code")
+    @classmethod
+    def _clean_mfa_fields(cls, value: str) -> str:
+        return sanitize_single_line(value).strip()
+
+
+class MfaEnrollResponse(StrictBaseModel):
+    """Pending TOTP enrollment provisioning bundle."""
+
+    secret_b32: str
+    otpauth_uri: str
+    issuer: str = "HostGrid"
+    digits: int = 6
+    period_sec: int = 30
+
+
+class MfaCodeRequest(StrictBaseModel):
+    """Single 6-digit TOTP confirmation code."""
+
+    code: str = Field(min_length=6, max_length=12)
+
+    @field_validator("code")
+    @classmethod
+    def _clean_code(cls, value: str) -> str:
+        return sanitize_single_line(value).strip()
+
+
+class MfaConfirmResponse(StrictBaseModel):
+    """Outcome of activating MFA TOTP with one-time recovery codes."""
+
+    mfa_enabled: Literal[True] = True
+    recovery_codes: list[str]
+    session: TokenResponse
+
+
+class MfaDisableRequest(StrictBaseModel):
+    """Step-up request to disable own MFA TOTP requiring password and valid code."""
+
+    current_password: str = Field(min_length=1, max_length=256)
+    code: str = Field(min_length=6, max_length=32)
+
+    @field_validator("code")
+    @classmethod
+    def _clean_disable_code(cls, value: str) -> str:
+        return sanitize_single_line(value).strip()
 
 
 class UserCreateRequest(StrictBaseModel):

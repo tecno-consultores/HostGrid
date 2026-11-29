@@ -19,6 +19,7 @@ from app.schemas.auth import (
 )
 from app.schemas.common import PaginatedResponse
 from app.services.auth_service import to_user_profile
+from app.services.mfa_service import clear_user_mfa_state
 from app.services.worm import append_audit_log
 
 
@@ -177,6 +178,37 @@ async def reset_user_password(
         actor_id=actor.actor_id,
         actor_username=actor.username,
         action="user.password_reset",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"username": user.username, "token_version": user.token_version},
+    )
+    await session.commit()
+    return to_user_profile(user)
+
+
+async def reset_user_mfa(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    user_id: UUID,
+) -> UserProfile:
+    """Admin-only MFA reset clearing encrypted TOTP secret and revoking sessions."""
+    require_roles(actor, ADMIN_ONLY)
+    user = (await session.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if user is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="User not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    clear_user_mfa_state(user)
+    user.token_version += 1
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="user.mfa_reset",
         resource_type="user",
         resource_id=str(user.id),
         details={"username": user.username, "token_version": user.token_version},

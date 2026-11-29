@@ -11,13 +11,52 @@ export interface UserProfile {
   readonly email: string;
   readonly role: UserRole;
   readonly is_active: boolean;
+  readonly mfa_enabled?: boolean;
 }
 
 export interface TokenResponse {
+  readonly mfa_required?: false;
   readonly access_token: string;
   readonly token_type: "bearer";
   readonly expires_at: string;
   readonly user: UserProfile;
+}
+
+export interface MfaChallengeResponse {
+  readonly mfa_required: true;
+  readonly challenge_token: string;
+  readonly challenge_expires_at: string;
+  readonly username: string;
+}
+
+export type LoginResponse = TokenResponse | MfaChallengeResponse;
+
+export interface MfaEnrollResponse {
+  readonly secret_b32: string;
+  readonly otpauth_uri: string;
+  readonly issuer: string;
+  readonly digits: number;
+  readonly period_sec: number;
+}
+
+export interface MfaConfirmResponse {
+  readonly mfa_enabled: true;
+  readonly recovery_codes: readonly string[];
+  readonly session: TokenResponse;
+}
+
+export interface VaultStatusResponse {
+  readonly active_kid: string;
+  readonly keyring_kids: readonly string[];
+  readonly key_source: "keyring" | "hkdf_derived";
+  readonly protected_secrets_count: number;
+  readonly needs_rotation_count: number;
+}
+
+export interface VaultRotateResponse {
+  readonly active_kid: string;
+  readonly rotated_count: number;
+  readonly already_current_count: number;
 }
 
 export interface LogoutResponse {

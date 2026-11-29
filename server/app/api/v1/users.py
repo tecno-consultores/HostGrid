@@ -15,7 +15,13 @@ from app.schemas.auth import (
     UserUpdateRequest,
 )
 from app.schemas.common import PaginatedResponse
-from app.services.user_service import create_user, list_users, reset_user_password, update_user
+from app.services.user_service import (
+    create_user,
+    list_users,
+    reset_user_mfa,
+    reset_user_password,
+    update_user,
+)
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -61,3 +67,13 @@ async def admin_reset_password(
 ) -> UserProfile:
     """Reset a user's password, clear lockout, and invalidate existing sessions (admin only)."""
     return await reset_user_password(session, actor=actor, user_id=user_id, payload=payload)
+
+
+@router.post("/{user_id}/reset-mfa", response_model=UserProfile)
+async def admin_reset_mfa(
+    user_id: UUID,
+    actor: UserActor,
+    session: DbSession,
+) -> UserProfile:
+    """Clear a user's MFA TOTP configuration and invalidate prior sessions (admin only)."""
+    return await reset_user_mfa(session, actor=actor, user_id=user_id)

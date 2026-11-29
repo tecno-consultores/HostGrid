@@ -206,6 +206,7 @@ flowchart LR
   - Validación de manifiesto y descarga atómica en directorio temporal con limpieza garantizada ante fallo.
 - **Control Plane Python**:
   - Todos los esquemas Pydantic de entrada aplican `ConfigDict(extra="forbid")`, normalización Unicode `NFKC` y rechazo de caracteres de control `\x00-\x1F`.
+  - MFA TOTP RFC 6238 (con guard anti-replay `mfa_last_totp_step`, desafíos pre-auth CSPRNG de 300s / máx. 5 intentos y códigos de recuperación de un solo uso) respaldado por `VaultCryptoEnvelope` AES-256-GCM con keyring versionado (`kid`) y zeroización en memoria (`ephemeral_secret_buffer`).
   - Contenedores en `deploy/docker-compose.yml` con `read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]` y red interna aislada para PostgreSQL.
 
 ---

@@ -1,0 +1,364 @@
+"""MFA TOTP RFC 6238 challenge lifecycle, enrollment, and step-up management service."""
+
+from __future__ import annotations
+
+import secrets
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings
+from app.core.errors import DomainError
+from app.core.rbac import ActorContext
+from app.core.security import (
+    create_access_token,
+    format_rfc3339,
+    sha256_hex,
+    utc_now,
+    verify_password,
+)
+from app.core.totp import (
+    build_otpauth_uri,
+    generate_recovery_codes,
+    generate_totp_secret,
+    hash_recovery_code,
+    verify_totp_code,
+)
+from app.core.vault import VaultCryptoEnvelope, ephemeral_secret_buffer
+from app.db.models import MfaChallenge, User
+from app.schemas.auth import (
+    MfaChallengeResponse,
+    MfaCodeRequest,
+    MfaConfirmResponse,
+    MfaDisableRequest,
+    MfaEnrollResponse,
+    MfaVerifyRequest,
+    TokenResponse,
+    UserProfile,
+)
+from app.services.worm import append_audit_log
+
+MFA_CHALLENGE_TTL_SECONDS = 300
+MAX_MFA_CHALLENGE_ATTEMPTS = 5
+MFA_VAULT_PURPOSE = "mfa_totp_secret"
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _user_profile(user: User) -> UserProfile:
+    return UserProfile(
+        id=user.id,
+        username=user.username,
+        email=user.email,
+        role=user.role,  # type: ignore[arg-type]
+        is_active=user.is_active,
+        mfa_enabled=user.mfa_enabled,
+    )
+
+
+def _issue_session_response(user: User, settings: Settings) -> TokenResponse:
+    token, expires_at = create_access_token(
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        secret=settings.hostgrid_jwt_secret,
+        expire_minutes=settings.hostgrid_jwt_expire_minutes,
+        token_version=user.token_version,
+    )
+    return TokenResponse(
+        access_token=token,
+        expires_at=format_rfc3339(expires_at),
+        user=_user_profile(user),
+    )
+
+
+def _verify_factor_against_envelope(
+    *,
+    vault: VaultCryptoEnvelope,
+    user: User,
+    encrypted_secret: str,
+    code: str,
+    allow_recovery: bool,
+) -> tuple[bool, int | None, str | None]:
+    with ephemeral_secret_buffer(
+        vault.decrypt(encrypted_secret, scope=str(user.id), purpose=MFA_VAULT_PURPOSE)
+    ) as secret_buf:
+        matched_step = verify_totp_code(
+            secret_buf,
+            code,
+            last_used_step=user.mfa_last_totp_step,
+        )
+    if matched_step is not None:
+        return True, matched_step, None
+    if allow_recovery and user.mfa_recovery_hashes_json:
+        candidate_hash = hash_recovery_code(user.id, code)
+        if candidate_hash in user.mfa_recovery_hashes_json:
+            return True, None, candidate_hash
+    return False, None, None
+
+
+async def issue_mfa_challenge(
+    session: AsyncSession,
+    *,
+    user: User,
+) -> MfaChallengeResponse:
+    """Create a 300s single-use pre-auth MFA challenge and audit it in WORM log."""
+    raw_token = secrets.token_urlsafe(32)
+    expires_at = utc_now() + timedelta(seconds=MFA_CHALLENGE_TTL_SECONDS)
+    challenge = MfaChallenge(
+        challenge_hash=sha256_hex(raw_token),
+        user_id=user.id,
+        attempts=0,
+        expires_at=expires_at,
+    )
+    session.add(challenge)
+    await session.flush()
+    await append_audit_log(
+        session,
+        actor_id=user.id,
+        actor_username=user.username,
+        action="auth.mfa_challenge_issued",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"challenge_id": str(challenge.id)},
+    )
+    await session.commit()
+    return MfaChallengeResponse(
+        challenge_token=raw_token,
+        challenge_expires_at=format_rfc3339(expires_at),
+        username=user.username,
+    )
+
+
+async def _load_valid_challenge(
+    session: AsyncSession,
+    challenge_token: str,
+) -> tuple[MfaChallenge, User]:
+    chal_hash = sha256_hex(challenge_token)
+    challenge = (
+        await session.execute(select(MfaChallenge).where(MfaChallenge.challenge_hash == chal_hash))
+    ).scalar_one_or_none()
+    now = utc_now()
+    if (
+        challenge is None
+        or challenge.consumed_at is not None
+        or _as_utc(challenge.expires_at) <= now
+        or challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS
+    ):
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="MFA challenge is invalid, expired, or exhausted.",
+            error_type="urn:hostgrid:error:mfa_challenge_invalid",
+        )
+    user = (
+        await session.execute(select(User).where(User.id == challenge.user_id))
+    ).scalar_one_or_none()
+    if user is None or not user.is_active or not user.mfa_enabled or not user.mfa_secret_encrypted:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="User MFA state is inactive.",
+            error_type="urn:hostgrid:error:auth",
+        )
+    return challenge, user
+
+
+async def verify_mfa_challenge(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    payload: MfaVerifyRequest,
+) -> TokenResponse:
+    """Verify pre-auth MFA TOTP or recovery code and mint authenticated JWT session."""
+    challenge, user = await _load_valid_challenge(session, payload.challenge_token)
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    ok, step_used, recovery_used = _verify_factor_against_envelope(
+        vault=vault,
+        user=user,
+        encrypted_secret=user.mfa_secret_encrypted or "",
+        code=payload.code,
+        allow_recovery=True,
+    )
+    if not ok:
+        challenge.attempts += 1
+        if challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS:
+            challenge.consumed_at = utc_now()
+        await session.commit()
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Invalid MFA verification code.",
+            error_type="urn:hostgrid:error:mfa_invalid_code",
+        )
+
+    challenge.consumed_at = utc_now()
+    if step_used is not None:
+        user.mfa_last_totp_step = step_used
+    if recovery_used is not None:
+        user.mfa_recovery_hashes_json = [
+            item for item in user.mfa_recovery_hashes_json if item != recovery_used
+        ]
+    user.failed_attempts = 0
+    user.locked_until = None
+    await append_audit_log(
+        session,
+        actor_id=user.id,
+        actor_username=user.username,
+        action="auth.mfa_verified",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"method": "recovery_code" if recovery_used else "totp"},
+    )
+    await session.commit()
+    return _issue_session_response(user, settings)
+
+
+async def start_mfa_enrollment(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+) -> MfaEnrollResponse:
+    """Provision a Vault-encrypted pending TOTP secret for an authenticated user."""
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    secret_b32 = generate_totp_secret()
+    user.mfa_pending_secret_encrypted = vault.encrypt(
+        secret_b32.encode("ascii"),
+        scope=str(user.id),
+        purpose=MFA_VAULT_PURPOSE,
+    )
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.mfa_enrollment_started",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"vault_kid": vault.active_kid},
+    )
+    await session.commit()
+    return MfaEnrollResponse(
+        secret_b32=secret_b32,
+        otpauth_uri=build_otpauth_uri(secret_b32=secret_b32, username=user.username),
+    )
+
+
+async def confirm_mfa_enrollment(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+    payload: MfaCodeRequest,
+) -> MfaConfirmResponse:
+    """Verify pending TOTP secret, activate MFA, rotate JWTs, and emit recovery codes."""
+    if not user.mfa_pending_secret_encrypted:
+        raise DomainError(
+            status_code=422,
+            title="MFA Not Initialized",
+            detail="Start MFA enrollment before confirming.",
+            error_type="urn:hostgrid:error:mfa_not_pending",
+        )
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    ok, step_used, _ = _verify_factor_against_envelope(
+        vault=vault,
+        user=user,
+        encrypted_secret=user.mfa_pending_secret_encrypted,
+        code=payload.code,
+        allow_recovery=False,
+    )
+    if not ok:
+        raise DomainError(
+            status_code=422,
+            title="Invalid TOTP Code",
+            detail="Verification code does not match the pending TOTP secret.",
+            error_type="urn:hostgrid:error:mfa_invalid_code",
+        )
+    recovery_codes = generate_recovery_codes()
+    user.mfa_secret_encrypted = user.mfa_pending_secret_encrypted
+    user.mfa_pending_secret_encrypted = None
+    user.mfa_enabled = True
+    user.mfa_last_totp_step = step_used
+    user.mfa_recovery_hashes_json = [hash_recovery_code(user.id, c) for c in recovery_codes]
+    user.token_version += 1
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.mfa_enabled",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"token_version": user.token_version},
+    )
+    await session.commit()
+    return MfaConfirmResponse(
+        recovery_codes=recovery_codes,
+        session=_issue_session_response(user, settings),
+    )
+
+
+async def disable_own_mfa(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+    payload: MfaDisableRequest,
+) -> TokenResponse:
+    """Step-up disable own MFA TOTP requiring password and valid TOTP/recovery code."""
+    if not user.mfa_enabled or not user.mfa_secret_encrypted:
+        raise DomainError(
+            status_code=422,
+            title="MFA Disabled",
+            detail="MFA is not currently enabled for this account.",
+            error_type="urn:hostgrid:error:mfa_not_enabled",
+        )
+    if not verify_password(payload.current_password, user.password_hash):
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Current password is incorrect.",
+            error_type="urn:hostgrid:error:auth",
+        )
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    ok, _, _ = _verify_factor_against_envelope(
+        vault=vault,
+        user=user,
+        encrypted_secret=user.mfa_secret_encrypted,
+        code=payload.code,
+        allow_recovery=True,
+    )
+    if not ok:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Invalid MFA verification code.",
+            error_type="urn:hostgrid:error:mfa_invalid_code",
+        )
+    clear_user_mfa_state(user)
+    user.token_version += 1
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.mfa_disabled",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"token_version": user.token_version},
+    )
+    await session.commit()
+    return _issue_session_response(user, settings)
+
+
+def clear_user_mfa_state(user: User) -> None:
+    """Wipe all stored MFA secret envelopes, step state, and recovery hashes on a user."""
+    user.mfa_enabled = False
+    user.mfa_secret_encrypted = None
+    user.mfa_pending_secret_encrypted = None
+    user.mfa_recovery_hashes_json = []
+    user.mfa_last_totp_step = None

@@ -28,6 +28,8 @@ import type {
   ToolBundleManifestResponse,
   UserProfile,
   UserRole,
+  VaultRotateResponse,
+  VaultStatusResponse,
 } from "../types/api";
 
 const MAX_TOOL_BUNDLE_BYTES = 50 * 1024 * 1024;
@@ -222,6 +224,11 @@ export function OperationsPage() {
   const [resetError, setResetError] = useState<string | null>(null);
   const [resetSaving, setResetSaving] = useState(false);
 
+  const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
+  const [vaultRotating, setVaultRotating] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [vaultNotice, setVaultNotice] = useState<VaultRotateResponse | null>(null);
+
   const [newUsername, setNewUsername] = useState("");
   const [newUsernameTouched, setNewUsernameTouched] = useState(false);
   const [newEmail, setNewEmail] = useState("");
@@ -245,16 +252,58 @@ export function OperationsPage() {
     if (!isAdmin) return;
     setUsersLoading(true);
     setUsersError(null);
+    setVaultError(null);
     try {
-      const res = await hostGridApi.listUsers(100, 0);
+      const [res, vStatus] = await Promise.all([
+        hostGridApi.listUsers(100, 0),
+        hostGridApi.getVaultStatus().catch(() => null),
+      ]);
       setUsers(res.items);
       setUsersTotal(res.total);
+      if (
+        vStatus &&
+        typeof vStatus.active_kid === "string" &&
+        Array.isArray(vStatus.keyring_kids)
+      ) {
+        setVaultStatus(vStatus);
+      }
     } catch (err) {
       setUsersError(err instanceof ApiError ? err.detail : "Error cargando usuarios RBAC.");
     } finally {
       setUsersLoading(false);
     }
   }, [isAdmin]);
+
+  const handleResetUserMfa = async (target: UserProfile) => {
+    setBusyUserId(target.id);
+    setUsersError(null);
+    setUsersNotice(null);
+    try {
+      const updated = await hostGridApi.resetUserMfa(target.id);
+      setUsersNotice(`MFA TOTP reiniciado para "${updated.username}" y sesiones revocadas.`);
+      await loadUsers();
+    } catch (err) {
+      setUsersError(err instanceof ApiError ? err.detail : "Error reiniciando MFA del usuario.");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleRotateVaultSecrets = async () => {
+    setVaultRotating(true);
+    setVaultError(null);
+    setVaultNotice(null);
+    try {
+      const res = await hostGridApi.rotateVaultSecrets();
+      setVaultNotice(res);
+      const updated = await hostGridApi.getVaultStatus();
+      setVaultStatus(updated);
+    } catch (err) {
+      setVaultError(err instanceof ApiError ? err.detail : "Error rotando sobres en Vault.");
+    } finally {
+      setVaultRotating(false);
+    }
+  };
 
   useEffect(() => {
     void loadUsers();
@@ -1215,15 +1264,22 @@ export function OperationsPage() {
                               </select>
                             </td>
                             <td data-label="Estado" className="px-3 py-2">
-                              <span
-                                className={`inline-flex rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                                  u.is_active
-                                    ? "border-emerald-700 bg-emerald-950 text-emerald-200"
-                                    : "border-red-700 bg-red-950 text-red-200"
-                                }`}
-                              >
-                                {u.is_active ? "ACTIVO" : "INACTIVO"}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                                    u.is_active
+                                      ? "border-emerald-700 bg-emerald-950 text-emerald-200"
+                                      : "border-red-700 bg-red-950 text-red-200"
+                                  }`}
+                                >
+                                  {u.is_active ? "ACTIVO" : "INACTIVO"}
+                                </span>
+                                {u.mfa_enabled && (
+                                  <span className="inline-flex rounded border border-sky-700 bg-sky-950 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-200">
+                                    MFA ON
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td data-label="Acciones" className="px-3 py-2">
                               <div className="flex flex-wrap items-center gap-2">
@@ -1256,6 +1312,17 @@ export function OperationsPage() {
                                   <KeyRound className="h-3 w-3" aria-hidden="true" />
                                   <span>Restablecer clave</span>
                                 </button>
+                                {u.mfa_enabled && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Reiniciar MFA de ${u.username}`}
+                                    disabled={isBusy}
+                                    onClick={() => void handleResetUserMfa(u)}
+                                    className="rounded border border-purple-700 bg-purple-950 px-2.5 py-1 text-[11px] font-medium text-purple-200 hover:bg-purple-900 disabled:opacity-40"
+                                  >
+                                    Reiniciar MFA
+                                  </button>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -1264,6 +1331,45 @@ export function OperationsPage() {
                     )}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {vaultStatus && (
+              <div className="rounded border border-slate-800 bg-slate-950/70 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-semibold text-slate-100">
+                      Vault de Secretos AES-256-GCM (Keyring)
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
+                      <span className="font-mono text-sky-300">kid={vaultStatus.active_kid}</span> ·{" "}
+                      origen <span className="font-mono">{vaultStatus.key_source}</span> ·{" "}
+                      {vaultStatus.protected_secrets_count} secretos protegidos ·{" "}
+                      {vaultStatus.needs_rotation_count} pendientes de rotación (claves:{" "}
+                      {(vaultStatus.keyring_kids ?? []).join(", ")})
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={vaultRotating}
+                    onClick={() => void handleRotateVaultSecrets()}
+                    className="inline-flex items-center gap-1.5 rounded border border-sky-700 bg-sky-950 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{vaultRotating ? "Rotando..." : "Rotar secretos al kid activo"}</span>
+                  </button>
+                </div>
+                {vaultError && (
+                  <div role="alert" className="mt-2 rounded border border-red-800 bg-red-950 p-2 text-red-200">
+                    {vaultError}
+                  </div>
+                )}
+                {vaultNotice && (
+                  <div role="status" className="mt-2 rounded border border-emerald-800 bg-emerald-950 p-2 text-emerald-200 tabular-nums">
+                    Rotación Vault ({vaultNotice.active_kid}): {vaultNotice.rotated_count} re-cifrados,{" "}
+                    {vaultNotice.already_current_count} ya actualizados.
+                  </div>
+                )}
               </div>
             )}
           </div>

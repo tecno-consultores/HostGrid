@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
 import { useAuth } from "../context/AuthContext";
-import type { AuditVerifyResponse } from "../types/api";
+import type { AuditVerifyResponse, MfaEnrollResponse } from "../types/api";
 
 function openModalDialog(dialog: HTMLDialogElement | null): void {
   if (!dialog) return;
@@ -47,6 +47,71 @@ export function Layout({ children }: { readonly children: ReactNode }) {
   const [pwSaving, setPwSaving] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwNotice, setPwNotice] = useState<string | null>(null);
+
+  const mfaDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [mfaBundle, setMfaBundle] = useState<MfaEnrollResponse | null>(null);
+  const [mfaOtp, setMfaOtp] = useState("");
+  const [mfaDisablePassword, setMfaDisablePassword] = useState("");
+  const [mfaRecoveryCodes, setMfaRecoveryCodes] = useState<readonly string[]>([]);
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [mfaNotice, setMfaNotice] = useState<string | null>(null);
+
+  const openMfaDialog = async () => {
+    setMfaError(null);
+    setMfaNotice(null);
+    setMfaOtp("");
+    setMfaDisablePassword("");
+    setMfaRecoveryCodes([]);
+    setMfaBundle(null);
+    openModalDialog(mfaDialogRef.current);
+    if (user && !user.mfa_enabled) {
+      setMfaBusy(true);
+      try {
+        const res = await hostGridApi.enrollMfa();
+        setMfaBundle(res);
+      } catch (err) {
+        setMfaError(err instanceof ApiError ? err.detail : "Error iniciando enrolamiento MFA.");
+      } finally {
+        setMfaBusy(false);
+      }
+    }
+  };
+
+  const handleConfirmMfa = async (evt: FormEvent<HTMLFormElement>) => {
+    evt.preventDefault();
+    setMfaError(null);
+    setMfaBusy(true);
+    try {
+      const res = await hostGridApi.confirmMfa(mfaOtp.trim());
+      applySession(res.session);
+      setMfaRecoveryCodes(res.recovery_codes);
+      setMfaBundle(null);
+      setMfaOtp("");
+      setMfaNotice("MFA TOTP activado. Guarda estos códigos de recuperación en un lugar seguro.");
+    } catch (err) {
+      setMfaError(err instanceof ApiError ? err.detail : "Código TOTP inválido.");
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleDisableMfa = async (evt: FormEvent<HTMLFormElement>) => {
+    evt.preventDefault();
+    setMfaError(null);
+    setMfaBusy(true);
+    try {
+      const session = await hostGridApi.disableMfa(mfaDisablePassword, mfaOtp.trim());
+      applySession(session);
+      setMfaDisablePassword("");
+      setMfaOtp("");
+      setMfaNotice("MFA TOTP desactivado y sesiones previas revocadas.");
+    } catch (err) {
+      setMfaError(err instanceof ApiError ? err.detail : "No se pudo desactivar MFA.");
+    } finally {
+      setMfaBusy(false);
+    }
+  };
 
   const openChangePassword = () => {
     setPwError(null);
@@ -176,6 +241,14 @@ export function Layout({ children }: { readonly children: ReactNode }) {
                 </span>
                 <button
                   type="button"
+                  onClick={() => void openMfaDialog()}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                  <span>{user.mfa_enabled ? "MFA ON" : "Activar MFA"}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={openChangePassword}
                   className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 >
@@ -287,6 +360,163 @@ export function Layout({ children }: { readonly children: ReactNode }) {
             </button>
           </div>
         </form>
+      </dialog>
+
+      <dialog
+        ref={mfaDialogRef}
+        aria-labelledby="mfa-dialog-title"
+        className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
+      >
+        <h1 id="mfa-dialog-title" className="text-base font-semibold text-slate-50">
+          {user?.mfa_enabled ? "Gestionar MFA TOTP (Activo)" : "Configurar MFA TOTP (RFC 6238)"}
+        </h1>
+        <p className="mt-1 text-xs text-slate-400">
+          El secreto TOTP se protege cifrado en el Vault AES-256-GCM del Control Plane.
+        </p>
+
+        <div className="mt-4 space-y-3">
+          {mfaError && (
+            <div role="alert" className="rounded border border-red-800 bg-red-950 p-2.5 text-xs text-red-200">
+              {mfaError}
+            </div>
+          )}
+          {mfaNotice && (
+            <div role="status" className="rounded border border-emerald-800 bg-emerald-950 p-2.5 text-xs text-emerald-200">
+              {mfaNotice}
+            </div>
+          )}
+
+          {mfaRecoveryCodes.length > 0 && (
+            <div className="rounded border border-amber-700 bg-amber-950/60 p-3 text-xs">
+              <p className="font-semibold text-amber-200">Códigos de recuperación (un solo uso):</p>
+              <ul className="mt-2 grid grid-cols-2 gap-1 font-mono text-[11px] text-slate-100">
+                {mfaRecoveryCodes.map((rc) => (
+                  <li key={rc}>{rc}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {user?.mfa_enabled && mfaRecoveryCodes.length === 0 && (
+            <form method="post" onSubmit={(e) => void handleDisableMfa(e)} className="space-y-3">
+              <div>
+                <label htmlFor="mfa-disable-pw" className="mb-1 block text-xs font-medium text-slate-300">
+                  Contraseña actual
+                </label>
+                <input
+                  id="mfa-disable-pw"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={mfaDisablePassword}
+                  onChange={(e) => setMfaDisablePassword(e.target.value)}
+                  className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                />
+              </div>
+              <div>
+                <label htmlFor="mfa-disable-code" className="mb-1 block text-xs font-medium text-slate-300">
+                  Código TOTP o de recuperación
+                </label>
+                <p id="mfa-disable-hint" className="mb-1.5 text-[11px] text-slate-400">
+                  Ingresa tu código de 6 dígitos TOTP o un código de recuperación para desactivar MFA.
+                </p>
+                <input
+                  id="mfa-disable-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  aria-describedby="mfa-disable-hint"
+                  required
+                  value={mfaOtp}
+                  onChange={(e) => setMfaOtp(e.target.value)}
+                  className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm tracking-[0.2em] text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => closeModalDialog(mfaDialogRef.current)}
+                  className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  Cerrar
+                </button>
+                <button
+                  type="submit"
+                  disabled={mfaBusy}
+                  className="rounded bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                >
+                  {mfaBusy ? "Desactivando..." : "Desactivar MFA"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {!user?.mfa_enabled && mfaBundle && (
+            <form method="post" onSubmit={(e) => void handleConfirmMfa(e)} className="space-y-3">
+              <div className="rounded border border-slate-700 bg-slate-950 p-3 text-xs">
+                <p className="text-slate-400">Clave Base32 (TOTP SHA-1, 30s):</p>
+                <p className="mt-1 break-all font-mono font-semibold text-sky-300">
+                  {mfaBundle.secret_b32}
+                </p>
+                <p className="mt-2 text-slate-400">URI otpauth://</p>
+                <p className="mt-0.5 break-all font-mono text-[11px] text-slate-300">
+                  {mfaBundle.otpauth_uri}
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="mfa-enroll-otp" className="mb-1 block text-xs font-medium text-slate-300">
+                  Confirmar con código TOTP (6 dígitos)
+                </label>
+                <p id="mfa-enroll-hint" className="mb-1.5 text-[11px] text-slate-400">
+                  Escanea o registra la clave Base32 e ingresa el código de 6 dígitos generado.
+                </p>
+                <input
+                  id="mfa-enroll-otp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="\d{6}"
+                  maxLength={6}
+                  aria-describedby="mfa-enroll-hint"
+                  required
+                  value={mfaOtp}
+                  onChange={(e) => setMfaOtp(e.target.value)}
+                  className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-base tracking-[0.25em] text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => closeModalDialog(mfaDialogRef.current)}
+                  className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={mfaBusy}
+                  className="rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  {mfaBusy ? "Confirmando..." : "Confirmar y activar MFA"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {((!user?.mfa_enabled && !mfaBundle) || mfaRecoveryCodes.length > 0) && (
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => closeModalDialog(mfaDialogRef.current)}
+                className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                Cerrar
+              </button>
+            </div>
+          )}
+        </div>
       </dialog>
 
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-4 py-5">

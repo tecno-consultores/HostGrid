@@ -8,6 +8,8 @@ from typing import Literal
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.vault import parse_keyring_json
+
 
 class Settings(BaseSettings):
     """Runtime settings for HostGrid Control Plane."""
@@ -76,6 +78,14 @@ class Settings(BaseSettings):
         default="",
         alias="HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD",
     )
+    hostgrid_vault_active_kid: str = Field(
+        default="k1",
+        alias="HOSTGRID_VAULT_ACTIVE_KID",
+    )
+    hostgrid_vault_keyring_json: str = Field(
+        default="",
+        alias="HOSTGRID_VAULT_KEYRING_JSON",
+    )
 
     @model_validator(mode="after")
     def _validate_secrets(self) -> Settings:
@@ -83,6 +93,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 "HOSTGRID_JWT_SECRET must be set via environment and be at least 32 characters."
             )
+        if self.hostgrid_vault_keyring_json.strip():
+            parse_keyring_json(self.hostgrid_vault_active_kid, self.hostgrid_vault_keyring_json)
         return self
 
     @property

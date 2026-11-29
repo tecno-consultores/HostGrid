@@ -46,8 +46,10 @@ EXPECTED_TABLES = {
     "patch_approvals",
     "idempotency_records",
     "revoked_tokens",
+    "mfa_challenges",
 }
-BASE_TABLES = EXPECTED_TABLES - {"revoked_tokens"}
+BASE_TABLES = EXPECTED_TABLES - {"revoked_tokens", "mfa_challenges"}
+REVISION_0002_TABLES = EXPECTED_TABLES - {"mfa_challenges"}
 
 
 def _require_pg_url() -> str:
@@ -82,7 +84,7 @@ async def _truncate_all_tables(engine: AsyncEngine) -> None:
 
 
 def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify incremental Alembic 0001 -> 0002 -> 0001 -> base -> head cycle on PostgreSQL 17."""
+    """Verify incremental Alembic 0001 -> 0002 -> 0003 -> 0001 -> base -> head on PG 17."""
     pg_url = _require_pg_url()
     monkeypatch.setenv("DATABASE_URL", pg_url)
     cfg = _alembic_config()
@@ -92,10 +94,20 @@ def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatc
     tables_0001 = asyncio.run(_fetch_public_tables(pg_url))
     assert BASE_TABLES.issubset(tables_0001)
     assert "revoked_tokens" not in tables_0001
+    assert "mfa_challenges" not in tables_0001
+
+    command.upgrade(cfg, "0002_session_revocation")
+    tables_0002 = asyncio.run(_fetch_public_tables(pg_url))
+    assert REVISION_0002_TABLES.issubset(tables_0002)
+    assert "mfa_challenges" not in tables_0002
 
     command.upgrade(cfg, "head")
     tables_head = asyncio.run(_fetch_public_tables(pg_url))
     assert EXPECTED_TABLES.issubset(tables_head)
+
+    command.downgrade(cfg, "0002_session_revocation")
+    tables_back_2 = asyncio.run(_fetch_public_tables(pg_url))
+    assert "mfa_challenges" not in tables_back_2
 
     command.downgrade(cfg, "0001_initial_schema")
     tables_back = asyncio.run(_fetch_public_tables(pg_url))
@@ -509,6 +521,50 @@ async def _verify_pg_session_and_agent_lifecycle(
     assert stale_op.status_code == 401
 
 
+async def _verify_pg_mfa_and_vault(
+    client: httpx.AsyncClient,
+    *,
+    admin_hdr: dict[str, str],
+    approver_hdr: dict[str, str],
+    approver_password: str,
+) -> None:
+    from app.core.totp import compute_totp_code
+
+    enroll = await client.post("/api/v1/auth/mfa/enroll", headers=approver_hdr)
+    assert enroll.status_code == 200
+    secret_b32 = enroll.json()["secret_b32"]
+
+    confirm = await client.post(
+        "/api/v1/auth/mfa/confirm",
+        headers=approver_hdr,
+        json={"code": compute_totp_code(secret_b32)},
+    )
+    assert confirm.status_code == 200
+    recovery_codes: list[str] = confirm.json()["recovery_codes"]
+    assert len(recovery_codes) == 8
+
+    step1 = await client.post(
+        "/api/v1/auth/login",
+        json={"username": "pg_approver", "password": approver_password},
+    )
+    assert step1.status_code == 200
+    assert step1.json()["mfa_required"] is True
+
+    step2 = await client.post(
+        "/api/v1/auth/mfa/verify",
+        json={"challenge_token": step1.json()["challenge_token"], "code": recovery_codes[0]},
+    )
+    assert step2.status_code == 200
+
+    v_status = await client.get("/api/v1/vault/status", headers=admin_hdr)
+    assert v_status.status_code == 200
+    assert v_status.json()["protected_secrets_count"] >= 1
+
+    v_rotate = await client.post("/api/v1/vault/rotate-secrets", headers=admin_hdr)
+    assert v_rotate.status_code == 200
+    assert v_rotate.json()["already_current_count"] >= 1
+
+
 async def test_postgres_full_api_patching_and_idempotency(
     tmp_path: Path,
     ed25519_keys: tuple[str, str],
@@ -562,6 +618,12 @@ async def test_postgres_full_api_patching_and_idempotency(
                 client,
                 op_hdr=op_hdr,
                 host_id=host_id,
+            )
+            await _verify_pg_mfa_and_vault(
+                client,
+                admin_hdr=admin_hdr,
+                approver_hdr={"Authorization": f"Bearer {appr_tok}"},
+                approver_password=passwords["pg_approver"],
             )
     finally:
         await app.state.engine.dispose()
