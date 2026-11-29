@@ -1,0 +1,115 @@
+#!/bin/sh
+# HostGrid PostgreSQL 17 Dockerized Backup Script with SHA-256 verification (POSIX sh).
+
+set -eu
+
+PG_IMAGE="${PG_IMAGE:-postgres:17-alpine}"
+PG_CONTAINER="${PG_CONTAINER:-}"
+PG_URL="${PG_URL:-}"
+PG_USER="${PG_USER:-hostgrid}"
+PG_DB="${PG_DB:-hostgrid}"
+DOCKER_NETWORK="${DOCKER_NETWORK:-}"
+OUT_DIR="dist/backups"
+
+usage() {
+    cat <<'EOF'
+Usage: backup-postgres.sh [options]
+
+Options:
+  --pg-url <url>       PostgreSQL connection URI (runs pg_dump in ephemeral PG container)
+  --network <net>      Docker network name for ephemeral --pg-url client container
+  --container <name>   Running PostgreSQL Docker container name (uses docker exec)
+  --user <user>        Database username for --container mode (default: hostgrid)
+  --db <name>          Database name for --container mode (default: hostgrid)
+  --out-dir <dir>      Output directory for .dump and .sha256 (default: dist/backups)
+  -h, --help           Show this help message
+EOF
+}
+
+validate_ident() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._:-]*)
+            printf 'Invalid identifier for %s.\n' "$2" >&2
+            exit 2
+            ;;
+    esac
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --pg-url)
+            shift
+            PG_URL="${1:-}"
+            ;;
+        --network)
+            shift
+            DOCKER_NETWORK="${1:-}"
+            ;;
+        --container)
+            shift
+            PG_CONTAINER="${1:-}"
+            ;;
+        --user)
+            shift
+            PG_USER="${1:-}"
+            ;;
+        --db)
+            shift
+            PG_DB="${1:-}"
+            ;;
+        --out-dir)
+            shift
+            OUT_DIR="${1:-}"
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if [ -z "$PG_URL" ] && [ -z "$PG_CONTAINER" ]; then
+    printf 'Error: specify either --pg-url or --container.\n' >&2
+    exit 2
+fi
+
+mkdir -p "$OUT_DIR"
+OUT_ABS=$(CDPATH='' cd -- "$OUT_DIR" && pwd)
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+DUMP_NAME="hostgrid-${STAMP}.dump"
+DUMP_PATH="$OUT_ABS/$DUMP_NAME"
+
+if [ -n "$PG_URL" ]; then
+    if [ -n "$DOCKER_NETWORK" ]; then
+        validate_ident "$DOCKER_NETWORK" "network"
+        docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+            --network "$DOCKER_NETWORK" \
+            -u "$(id -u):$(id -g)" \
+            -v "$OUT_ABS:/backup" \
+            "$PG_IMAGE" pg_dump "$PG_URL" -Fc --no-owner --no-acl -f "/backup/$DUMP_NAME"
+    else
+        docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+            -u "$(id -u):$(id -g)" \
+            -v "$OUT_ABS:/backup" \
+            "$PG_IMAGE" pg_dump "$PG_URL" -Fc --no-owner --no-acl -f "/backup/$DUMP_NAME"
+    fi
+else
+    validate_ident "$PG_CONTAINER" "container"
+    validate_ident "$PG_USER" "user"
+    validate_ident "$PG_DB" "db"
+    docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc --no-owner --no-acl > "$DUMP_PATH"
+fi
+
+chmod 0600 "$DUMP_PATH"
+docker run --rm --restart=no --init --security-opt=no-new-privileges:true --network none \
+    -u "$(id -u):$(id -g)" \
+    -v "$OUT_ABS:/backup" \
+    "$PG_IMAGE" sh -c 'cd /backup && sha256sum "$1" > "$1.sha256" && sha256sum -c "$1.sha256"' _ "$DUMP_NAME"
+chmod 0600 "${DUMP_PATH}.sha256"
+
+printf 'Backup PostgreSQL 17 completado: %s\n' "$DUMP_PATH"

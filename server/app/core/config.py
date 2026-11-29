@@ -104,6 +104,28 @@ class Settings(BaseSettings):
         ge=1,
         le=24,
     )
+    hostgrid_auth_rate_limit_per_min: int = Field(
+        default=20,
+        alias="HOSTGRID_AUTH_RATE_LIMIT_PER_MIN",
+        ge=1,
+        le=1000,
+    )
+    hostgrid_trust_proxy_headers: bool = Field(
+        default=False,
+        alias="HOSTGRID_TRUST_PROXY_HEADERS",
+    )
+    hostgrid_metrics_token: str = Field(
+        default="",
+        alias="HOSTGRID_METRICS_TOKEN",
+    )
+    hostgrid_allow_private_webhooks: bool = Field(
+        default=False,
+        alias="HOSTGRID_ALLOW_PRIVATE_WEBHOOKS",
+    )
+    hostgrid_allow_insecure_webhooks: bool = Field(
+        default=False,
+        alias="HOSTGRID_ALLOW_INSECURE_WEBHOOKS",
+    )
 
     @model_validator(mode="after")
     def _validate_secrets(self) -> Settings:

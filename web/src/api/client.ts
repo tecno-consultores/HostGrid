@@ -1,5 +1,8 @@
 import type {
   AdminResetPasswordRequest,
+  AlertDeliveryItem,
+  AlertWebhookCreateRequest,
+  AlertWebhookItem,
   AuditLogItem,
   AuditVerifyResponse,
   ChangePasswordRequest,
@@ -21,6 +24,7 @@ import type {
   HostListItem,
   LoginResponse,
   LogoutResponse,
+  MaintenancePruneResponse,
   MfaConfirmResponse,
   MfaEnrollResponse,
   PackageRecord,
@@ -114,6 +118,9 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
       // Non-JSON error body.
     }
     throw new ApiError(resp.status, detail);
+  }
+  if (resp.status === 204 || resp.status === 205) {
+    return undefined as T;
   }
   return (await resp.json()) as T;
 }
@@ -425,6 +432,36 @@ export const hostGridApi = {
     return apiRequest<VaultRotateResponse>("/api/v1/vault/rotate-secrets", {
       method: "POST",
       headers: stepUpHeaders(stepUpCode),
+    });
+  },
+
+  listAlertWebhooks(): Promise<PaginatedResponse<AlertWebhookItem>> {
+    return apiRequest<PaginatedResponse<AlertWebhookItem>>("/api/v1/alerts/webhooks");
+  },
+
+  createAlertWebhook(payload: AlertWebhookCreateRequest): Promise<AlertWebhookItem> {
+    return apiRequest<AlertWebhookItem>("/api/v1/alerts/webhooks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteAlertWebhook(webhookId: string): Promise<void> {
+    return apiRequest<void>(`/api/v1/alerts/webhooks/${encodeURIComponent(webhookId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  testAlertWebhook(webhookId: string): Promise<AlertDeliveryItem> {
+    return apiRequest<AlertDeliveryItem>(
+      `/api/v1/alerts/webhooks/${encodeURIComponent(webhookId)}/test`,
+      { method: "POST" }
+    );
+  },
+
+  pruneExpiredAuthArtifacts(): Promise<MaintenancePruneResponse> {
+    return apiRequest<MaintenancePruneResponse>("/api/v1/ops/maintenance/prune", {
+      method: "POST",
     });
   },
 

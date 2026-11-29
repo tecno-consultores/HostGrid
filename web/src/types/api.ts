@@ -449,3 +449,46 @@ export interface EolFleetReevaluateResponse {
   readonly eol_hosts_count: number;
   readonly approaching_eol_count: number;
 }
+
+export type AlertEventType =
+  | "cve.critical_exposed"
+  | "hardening.score_drop"
+  | "patch_plan.pending_approval"
+  | "patch_plan.rolled_back"
+  | "ops.test";
+
+export interface AlertWebhookItem {
+  readonly id: string;
+  readonly name: string;
+  readonly target_url: string;
+  readonly events: readonly string[];
+  readonly is_active: boolean;
+  readonly vault_kid: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface AlertWebhookCreateRequest {
+  readonly name: string;
+  readonly target_url: string;
+  readonly secret: string;
+  readonly events: readonly AlertEventType[];
+  readonly is_active: boolean;
+}
+
+export interface AlertDeliveryItem {
+  readonly id: string;
+  readonly webhook_id: string;
+  readonly event_type: string;
+  readonly payload_sha256: string;
+  readonly status: string;
+  readonly http_status: number | null;
+  readonly error_detail: string | null;
+  readonly delivered_at: string;
+}
+
+export interface MaintenancePruneResponse {
+  readonly pruned_revoked_tokens: number;
+  readonly pruned_mfa_challenges: number;
+  readonly executed_at: string;
+}

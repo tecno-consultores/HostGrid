@@ -28,6 +28,7 @@ DOCKER_HARDEN := --rm --restart=no --init --security-opt=no-new-privileges:true
         lint-web test-web build-web \
         package-linux sbom \
         test test-pg test-e2e-stack scan-trivy \
+        backup-pg restore-pg \
         generate-pki bundle-lynis validate-compose \
         up down logs clean
 
@@ -164,6 +165,8 @@ lint-shell: ## Valida scripts POSIX con shellcheck -s sh
 		"$(CURDIR)/deploy/sysvinit/hostgrid-agent" \
 		"$(CURDIR)/scripts/make-in-docker.sh" \
 		"$(CURDIR)/scripts/test-postgres.sh" \
+		"$(CURDIR)/scripts/backup-postgres.sh" \
+		"$(CURDIR)/scripts/restore-postgres.sh" \
 		"$(CURDIR)/scripts/integration-e2e.sh"; do \
 		if [ -f "$$f" ]; then scripts="$$scripts /workspace/$${f#$(CURDIR)/}"; fi; \
 	done; \
@@ -235,6 +238,12 @@ test: test-server test-agent test-relay test-web ## Ejecuta todas las suites de 
 
 test-pg: ## Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
 	PG_IMAGE="$(PG_IMAGE)" PY_IMAGE="$(PY_IMAGE)" "$(CURDIR)/scripts/test-postgres.sh"
+
+backup-pg: ## Respalda PostgreSQL 17 en formato custom + SHA-256 (BACKUP_ARGS="...")
+	PG_IMAGE="$(PG_IMAGE)" "$(CURDIR)/scripts/backup-postgres.sh" $(BACKUP_ARGS)
+
+restore-pg: ## Restaura respaldo PostgreSQL 17 validando SHA-256 y WORM (RESTORE_ARGS="--file ...")
+	PG_IMAGE="$(PG_IMAGE)" "$(CURDIR)/scripts/restore-postgres.sh" $(RESTORE_ARGS)
 
 test-e2e-stack: ## Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
 	PY_IMAGE="$(PY_IMAGE)" "$(CURDIR)/scripts/integration-e2e.sh"

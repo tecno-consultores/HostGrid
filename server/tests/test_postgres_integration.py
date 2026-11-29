@@ -47,9 +47,21 @@ EXPECTED_TABLES = {
     "idempotency_records",
     "revoked_tokens",
     "mfa_challenges",
+    "alert_webhooks",
+    "alert_deliveries",
 }
-BASE_TABLES = EXPECTED_TABLES - {"revoked_tokens", "mfa_challenges"}
-REVISION_0002_TABLES = EXPECTED_TABLES - {"mfa_challenges"}
+BASE_TABLES = EXPECTED_TABLES - {
+    "revoked_tokens",
+    "mfa_challenges",
+    "alert_webhooks",
+    "alert_deliveries",
+}
+REVISION_0002_TABLES = EXPECTED_TABLES - {
+    "mfa_challenges",
+    "alert_webhooks",
+    "alert_deliveries",
+}
+REVISION_0004_TABLES = EXPECTED_TABLES - {"alert_webhooks", "alert_deliveries"}
 
 
 def _require_pg_url() -> str:
@@ -99,7 +111,7 @@ async def _truncate_all_tables(engine: AsyncEngine) -> None:
 
 
 def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify incremental Alembic 0001 -> 0002 -> 0003 -> 0004 -> base -> head on PG 17."""
+    """Verify incremental Alembic 0001 -> 0005 -> base -> head on PG 17."""
     pg_url = _require_pg_url()
     monkeypatch.setenv("DATABASE_URL", pg_url)
     cfg = _alembic_config()
@@ -118,17 +130,21 @@ def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatc
 
     command.upgrade(cfg, "0003_mfa_totp_vault")
     tables_0003 = asyncio.run(_fetch_public_tables(pg_url))
-    assert EXPECTED_TABLES.issubset(tables_0003)
+    assert REVISION_0004_TABLES.issubset(tables_0003)
     assert "password_history_json" not in asyncio.run(_fetch_user_columns(pg_url))
+
+    command.upgrade(cfg, "0004_password_history")
+    assert "password_history_json" in asyncio.run(_fetch_user_columns(pg_url))
+    assert "alert_webhooks" not in asyncio.run(_fetch_public_tables(pg_url))
 
     command.upgrade(cfg, "head")
     tables_head = asyncio.run(_fetch_public_tables(pg_url))
     assert EXPECTED_TABLES.issubset(tables_head)
-    assert "password_history_json" in asyncio.run(_fetch_user_columns(pg_url))
+
+    command.downgrade(cfg, "0004_password_history")
+    assert "alert_webhooks" not in asyncio.run(_fetch_public_tables(pg_url))
 
     command.downgrade(cfg, "0003_mfa_totp_vault")
-    tables_back_3 = asyncio.run(_fetch_public_tables(pg_url))
-    assert EXPECTED_TABLES.issubset(tables_back_3)
     assert "password_history_json" not in asyncio.run(_fetch_user_columns(pg_url))
 
     command.downgrade(cfg, "0002_session_revocation")

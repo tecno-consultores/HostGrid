@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.api.v1 import (
     agents,
+    alerts,
     audit,
     auth,
     bundles,
@@ -14,6 +15,7 @@ from app.api.v1 import (
     eol,
     hosts,
     mcp,
+    ops,
     patching,
     reports,
     snapshots,
@@ -36,3 +38,5 @@ api_v1_router.include_router(reports.router)
 api_v1_router.include_router(audit.router)
 api_v1_router.include_router(patching.router)
 api_v1_router.include_router(mcp.router)
+api_v1_router.include_router(ops.router)
+api_v1_router.include_router(alerts.router)

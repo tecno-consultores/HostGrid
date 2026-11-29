@@ -1,0 +1,72 @@
+"""Strict Pydantic schemas for Hito 6 observability, maintenance, and alert webhooks."""
+
+from __future__ import annotations
+
+from typing import Literal
+from uuid import UUID
+
+from pydantic import Field, field_validator
+
+from app.schemas.common import StrictBaseModel, sanitize_single_line
+
+AlertEventType = Literal[
+    "cve.critical_exposed",
+    "hardening.score_drop",
+    "patch_plan.pending_approval",
+    "patch_plan.rolled_back",
+    "ops.test",
+]
+
+
+class AlertWebhookCreateRequest(StrictBaseModel):
+    """Request payload to register an HMAC-SHA256 signed outbound webhook."""
+
+    name: str = Field(min_length=3, max_length=128)
+    target_url: str = Field(min_length=8, max_length=512)
+    secret: str = Field(min_length=16, max_length=256)
+    events: list[AlertEventType] = Field(min_length=1, max_length=10)
+    is_active: bool = True
+
+    @field_validator("name", "target_url")
+    @classmethod
+    def _clean_fields(cls, value: str) -> str:
+        return sanitize_single_line(value).strip()
+
+    @field_validator("events")
+    @classmethod
+    def _dedupe_events(cls, values: list[AlertEventType]) -> list[AlertEventType]:
+        return list(dict.fromkeys(values))
+
+
+class AlertWebhookResponse(StrictBaseModel):
+    """Metadata view for a registered webhook (never exposes plaintext secret)."""
+
+    id: UUID
+    name: str
+    target_url: str
+    events: list[str]
+    is_active: bool
+    vault_kid: str
+    created_at: str
+    updated_at: str
+
+
+class AlertDeliveryResponse(StrictBaseModel):
+    """Receipt record for an outbound signed webhook delivery attempt."""
+
+    id: UUID
+    webhook_id: UUID
+    event_type: str
+    payload_sha256: str
+    status: str
+    http_status: int | None
+    error_detail: str | None
+    delivered_at: str
+
+
+class MaintenancePruneResponse(StrictBaseModel):
+    """Summary of expired auth artifacts purged by admin maintenance."""
+
+    pruned_revoked_tokens: int
+    pruned_mfa_challenges: int
+    executed_at: str

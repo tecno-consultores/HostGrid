@@ -78,6 +78,8 @@ Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores 
 ./scripts/make-in-docker.sh package-linux      # Construye paquetes .deb y .rpm en Docker para agent y relay
 ./scripts/make-in-docker.sh sbom               # Genera SBOM CycloneDX 1.5 JSON (y firma Ed25519 opcional) en dist/sbom/
 ./scripts/make-in-docker.sh test-pg            # Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
+./scripts/make-in-docker.sh backup-pg          # Respalda PostgreSQL 17 (.dump + SHA-256) en contenedor Docker
+./scripts/make-in-docker.sh restore-pg         # Restaura dump PostgreSQL 17 verificando SHA-256 y WORM
 ./scripts/make-in-docker.sh test-e2e-stack     # Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
 ./scripts/make-in-docker.sh scan-trivy         # Ejecuta Trivy config + fs (0 hallazgos HIGH/CRITICAL)
 ./scripts/make-in-docker.sh bundle-lynis LYNIS_SOURCE_DIR=/ruta/lynis LYNIS_VERSION=3.1.4  # Empaqueta y firma Lynis portable

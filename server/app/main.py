@@ -2,24 +2,45 @@
 
 from __future__ import annotations
 
+import hmac
+import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1 import api_v1_router
 from app.core.config import Settings, get_settings
-from app.core.errors import register_exception_handlers
+from app.core.errors import DomainError, build_problem_response, register_exception_handlers
+from app.core.observability import JsonLogFormatter, MetricsRegistry, resolve_request_id
+from app.core.rate_limit import SlidingWindowRateLimiter, extract_client_ip
 from app.db.base import create_engine_and_sessionmaker, init_schema
 from app.services.auth_service import ensure_bootstrap_admin
 from app.services.eol.detector import seed_eol_catalog
+from app.services.ops_service import collect_db_metrics_gauges
 
 _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
+_RATE_LIMITED_PATHS = frozenset({
+    "/api/v1/auth/login",
+    "/api/v1/auth/mfa/verify",
+    "/api/v1/enrollments/register",
+})
+_ACCESS_LOGGER = logging.getLogger("hostgrid.access")
+
+
+def _configure_structured_logging() -> None:
+    if not _ACCESS_LOGGER.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(JsonLogFormatter())
+        _ACCESS_LOGGER.addHandler(handler)
+    _ACCESS_LOGGER.setLevel(logging.INFO)
+    _ACCESS_LOGGER.propagate = False
 
 
 def _is_https_request(request: Request) -> bool:
@@ -46,6 +67,81 @@ def _apply_security_headers(request: Request, response: Response) -> None:
         )
 
 
+def _check_auth_rate_limit(request: Request, client_ip: str) -> JSONResponse | None:
+    if request.method.upper() != "POST" or request.url.path not in _RATE_LIMITED_PATHS:
+        return None
+    limiter: SlidingWindowRateLimiter = request.app.state.rate_limiter
+    allowed, retry_after = limiter.check(f"{client_ip}:{request.url.path}")
+    if allowed:
+        return None
+    metrics: MetricsRegistry = request.app.state.metrics
+    metrics.inc_rate_limited()
+    resp = build_problem_response(
+        status_code=429,
+        title="Too Many Requests",
+        detail="Authentication rate limit exceeded. Retry later.",
+        instance=str(request.url.path),
+        error_type="urn:hostgrid:error:rate_limited",
+    )
+    resp.headers["Retry-After"] = str(retry_after)
+    return resp
+
+
+def _record_access_event(
+    request: Request,
+    *,
+    request_id: str,
+    client_ip: str,
+    status_code: int,
+    started_at: float,
+) -> None:
+    elapsed_sec = max(0.0, time.monotonic() - started_at)
+    metrics: MetricsRegistry = request.app.state.metrics
+    metrics.record_request(
+        method=request.method,
+        path=request.url.path,
+        status_code=status_code,
+        duration_seconds=elapsed_sec,
+    )
+    _ACCESS_LOGGER.info(
+        "http_request",
+        extra={
+            "request_id": request_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status_code": status_code,
+            "duration_ms": round(elapsed_sec * 1000.0, 2),
+            "client_ip": client_ip,
+        },
+    )
+
+
+def _register_observability_middleware(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def observability_and_rate_limit(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        started_at = time.monotonic()
+        request_id = resolve_request_id(request.headers.get("x-request-id"))
+        request.state.request_id = request_id
+        settings: Settings = request.app.state.settings
+        client_ip = extract_client_ip(
+            request, trust_proxy_headers=settings.hostgrid_trust_proxy_headers
+        )
+        blocked = _check_auth_rate_limit(request, client_ip)
+        response = blocked if blocked is not None else await call_next(request)
+        response.headers.setdefault("X-Request-ID", request_id)
+        _record_access_event(
+            request,
+            request_id=request_id,
+            client_ip=client_ip,
+            status_code=response.status_code,
+            started_at=started_at,
+        )
+        return response
+
+
 def _register_security_headers_middleware(app: FastAPI) -> None:
     @app.middleware("http")
     async def oshp_security_headers(
@@ -57,9 +153,54 @@ def _register_security_headers_middleware(app: FastAPI) -> None:
         return response
 
 
+def _authorize_metrics_scrape(request: Request, settings: Settings) -> None:
+    expected_secret = settings.hostgrid_metrics_token.strip()
+    if not expected_secret:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Prometheus metrics endpoint is disabled.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    auth_header = request.headers.get("authorization", "")
+    expected_header = f"Bearer {expected_secret}"
+    if not hmac.compare_digest(auth_header, expected_header):
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Invalid metrics bearer token.",
+            error_type="urn:hostgrid:error:auth",
+        )
+
+
+def _register_system_routes(app: FastAPI, resolved_settings: Settings) -> None:
+    @app.get("/healthz", tags=["health"])
+    async def healthz(request: Request) -> JSONResponse:
+        factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+        try:
+            async with factory() as session:
+                await session.execute(text("SELECT 1"))
+            return JSONResponse(status_code=200, content={"status": "ok", "db": "connected"})
+        except Exception:
+            return JSONResponse(status_code=503, content={"status": "degraded", "db": "error"})
+
+    @app.get("/metrics", tags=["ops"], include_in_schema=False)
+    async def prometheus_metrics(request: Request) -> PlainTextResponse:
+        _authorize_metrics_scrape(request, resolved_settings)
+        factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+        async with factory() as session:
+            gauges = await collect_db_metrics_gauges(session)
+        body = request.app.state.metrics.render_prometheus(gauges)
+        return PlainTextResponse(
+            content=body,
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure a HostGrid FastAPI application instance."""
     resolved_settings = settings or get_settings()
+    _configure_structured_logging()
     engine, session_factory = create_engine_and_sessionmaker(resolved_settings.database_url)
 
     @asynccontextmanager
@@ -85,7 +226,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = resolved_settings
     app.state.engine = engine
     app.state.session_factory = session_factory
+    app.state.rate_limiter = SlidingWindowRateLimiter(
+        max_requests=resolved_settings.hostgrid_auth_rate_limit_per_min
+    )
+    app.state.metrics = MetricsRegistry()
+    app.state.webhook_transport = None
 
+    _register_observability_middleware(app)
     _register_security_headers_middleware(app)
     app.add_middleware(
         CORSMiddleware,
@@ -97,20 +244,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Content-Type",
             "Idempotency-Key",
             "X-HostGrid-StepUp-Code",
+            "X-Request-ID",
         ],
+        expose_headers=["X-Request-ID"],
     )
     register_exception_handlers(app, is_production=is_prod)
     app.include_router(api_v1_router)
-
-    @app.get("/healthz", tags=["health"])
-    async def healthz(request: Request) -> JSONResponse:
-        factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
-        try:
-            async with factory() as session:
-                await session.execute(text("SELECT 1"))
-            return JSONResponse(status_code=200, content={"status": "ok", "db": "connected"})
-        except Exception:
-            return JSONResponse(status_code=503, content={"status": "degraded", "db": "error"})
+    _register_system_routes(app, resolved_settings)
 
     return app
 

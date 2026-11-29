@@ -68,6 +68,19 @@ write_ssl_directives() {
   fi
 }
 
+write_proxy_block() {
+  target_url="$1"
+  printf '        proxy_pass %s;\n' "$target_url"
+  cat <<'EOF'
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+EOF
+  write_ssl_directives
+}
+
 {
   cat <<'EOF'
 client_body_temp_path /tmp/client_temp;
@@ -75,6 +88,8 @@ proxy_temp_path /tmp/proxy_temp;
 fastcgi_temp_path /tmp/fastcgi_temp;
 uwsgi_temp_path /tmp/uwsgi_temp;
 scgi_temp_path /tmp/scgi_temp;
+
+limit_req_zone $binary_remote_addr zone=hostgrid_auth:10m rate=10r/m;
 
 server {
     listen 8080;
@@ -86,17 +101,33 @@ server {
 
     client_max_body_size 55m;
 
+    location = /api/v1/auth/login {
+        limit_req zone=hostgrid_auth burst=10 nodelay;
+        limit_req_status 429;
+EOF
+  write_proxy_block "$upstream"
+  cat <<'EOF'
+    }
+
+    location = /api/v1/auth/mfa/verify {
+        limit_req zone=hostgrid_auth burst=10 nodelay;
+        limit_req_status 429;
+EOF
+  write_proxy_block "$upstream"
+  cat <<'EOF'
+    }
+
+    location = /api/v1/enrollments/register {
+        limit_req zone=hostgrid_auth burst=10 nodelay;
+        limit_req_status 429;
+EOF
+  write_proxy_block "$upstream"
+  cat <<'EOF'
+    }
+
     location /api/ {
 EOF
-  printf '        proxy_pass %s;\n' "$upstream"
-  cat <<'EOF'
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-EOF
-  write_ssl_directives
+  write_proxy_block "$upstream"
   cat <<'EOF'
     }
 

@@ -97,6 +97,10 @@ erDiagram
     - `jti` (VARCHAR 64 PK), `user_id` (UUID FK -> `users.id`, INDEX), `expires_at` (TIMESTAMP, INDEX), `revoked_at` (TIMESTAMP), `reason` (VARCHAR 64).
 17. **`mfa_challenges`**:
     - `id` (UUID PK), `challenge_hash` (VARCHAR 64 UNIQUE), `user_id` (UUID FK -> `users.id`, INDEX), `attempts` (INT), `expires_at` (TIMESTAMP, INDEX), `consumed_at` (TIMESTAMP NULL), `created_at`.
+18. **`alert_webhooks`**:
+    - `id` (UUID PK), `name` (VARCHAR 128), `target_url` (VARCHAR 512), `secret_encrypted` (TEXT AES-256-GCM Vault), `events_json` (JSON), `is_active` (BOOLEAN DEFAULT TRUE), `created_by` (UUID FK -> `users.id`), `created_at`, `updated_at`.
+19. **`alert_deliveries`**:
+    - `id` (UUID PK), `webhook_id` (UUID FK -> `alert_webhooks.id` ON DELETE CASCADE, INDEX), `event_type` (VARCHAR 64), `payload_sha256` (CHAR 64), `status` (`delivered|failed|skipped_ssrf`), `http_status` (INT NULL), `error_detail` (VARCHAR 512 NULL), `delivered_at` (TIMESTAMP, INDEX).
 
 ---
 
@@ -418,6 +422,14 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/decision` | `approver+` (+ Step-Up) | Aprueba o rechaza plan (`Maker-Checker`, exige `X-HostGrid-StepUp-Code` si MFA está activo, Fase 3). |
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/execute` | `operator+` (+ Step-Up) | Inicia ejecución progresiva por oleadas canario (`APPROVED -> CANARY_WAVE`, Step-Up si MFA activo). |
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/wave-report` | `operator+` | Registra salud de oleada o activa rollback `Safe Mode`. |
+| **Ops** | `GET` | `/metrics` | Bearer Token (`HOSTGRID_METRICS_TOKEN`) | Exposición Prometheus 0.0.4 (404 si token vacío). |
+| **Ops** | `GET` | `/api/v1/ops/metrics` | Autenticado (`viewer+`) | Exposición Prometheus 0.0.4 para consola/auditoría. |
+| **Ops** | `POST` | `/api/v1/ops/maintenance/prune` | `admin` | Purga tokens JWT expirados y desafíos MFA caducados (WORM). |
+| **Alerts** | `GET` | `/api/v1/alerts/webhooks` | `operator+` | Lista suscripciones webhook cifradas con Vault (sin secreto). |
+| **Alerts** | `POST` | `/api/v1/alerts/webhooks` | `admin` | Crea suscripción webhook HMAC-SHA256 con guardia SSRF. |
+| **Alerts** | `DELETE` | `/api/v1/alerts/webhooks/{webhook_id}` | `admin` | Elimina webhook de alertas (WORM). |
+| **Alerts** | `POST` | `/api/v1/alerts/webhooks/{webhook_id}/test` | `admin` | Envía entrega firmada `ops.test` verificando guardia SSRF. |
+| **Alerts** | `GET` | `/api/v1/alerts/deliveries` | `operator+` | Lista entregas e historial de estado de webhooks. |
 
 ### 6.2. Ejemplos de Respuestas Clave
 

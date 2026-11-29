@@ -1642,4 +1642,98 @@ describe("HostGrid Web MVP", () => {
     expect(await screen.findByText(/Rotación Vault \(k2\): 0 re-cifrados/i)).toBeInTheDocument();
     expect(sentHeaders.vault).toBe("789012");
   });
+
+  it("manages signed HMAC webhooks and auth maintenance pruning on OperationsPage", async () => {
+    setStoredToken("test-admin-hito6");
+    let webhooks: Record<string, unknown>[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "u-admin",
+            username: "admin_u",
+            email: "admin@example.local",
+            role: "admin",
+            is_active: true,
+            mfa_enabled: false,
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/alerts/webhooks") && method === "GET") {
+        return Promise.resolve(
+          mockJsonResponse({ items: webhooks, total: webhooks.length, limit: 100, offset: 0 })
+        );
+      }
+      if (url.endsWith("/api/v1/alerts/webhooks") && method === "POST") {
+        const created = {
+          id: "wh-1",
+          name: "SOC Webhook",
+          target_url: "https://siem.example.com/hook",
+          events: ["cve.critical_exposed"],
+          is_active: true,
+          vault_kid: "k1",
+          created_at: "2026-11-28T23:00:00.000Z",
+          updated_at: "2026-11-28T23:00:00.000Z",
+        };
+        webhooks = [created];
+        return Promise.resolve(mockJsonResponse(created, 201));
+      }
+      if (url.endsWith("/api/v1/alerts/webhooks/wh-1/test") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "del-1",
+            webhook_id: "wh-1",
+            event_type: "ops.test",
+            payload_sha256: "a".repeat(64),
+            status: "delivered",
+            http_status: 200,
+            error_detail: null,
+            delivered_at: "2026-11-28T23:01:00.000Z",
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/alerts/webhooks/wh-1") && method === "DELETE") {
+        webhooks = [];
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url.endsWith("/api/v1/ops/maintenance/prune") && method === "POST") {
+        return Promise.resolve(
+          mockJsonResponse({
+            pruned_revoked_tokens: 3,
+            pruned_mfa_challenges: 2,
+            executed_at: "2026-11-28T23:02:00.000Z",
+          })
+        );
+      }
+      return Promise.resolve(mockJsonResponse({ items: [], total: 0, limit: 100, offset: 0 }));
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/operations"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText(/Webhooks de Alertas Firmados/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Purgar tokens y desafíos expirados/i }));
+    expect(await screen.findByText(/3 tokens JWT y 2 desafíos MFA expirados purgados/i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/Nombre del webhook/i), "SOC Webhook");
+    await user.type(screen.getByLabelText(/URL destino/i), "https://siem.example.com/hook");
+    await user.type(screen.getByLabelText(/Secreto HMAC/i), "super-secret-hmac-key-123");
+    await user.click(screen.getByRole("button", { name: /Registrar Webhook/i }));
+    expect(await screen.findByText(/Webhook "SOC Webhook" registrado/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Probar webhook SOC Webhook/i }));
+    expect(await screen.findByText(/estado delivered \(HTTP 200\)/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Eliminar webhook SOC Webhook/i }));
+    expect(await screen.findByText(/Webhook "SOC Webhook" eliminado/i)).toBeInTheDocument();
+  });
 });

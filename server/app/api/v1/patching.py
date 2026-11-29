@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Query, status
+from fastapi import APIRouter, Header, Query, Request, status
 
 from app.api.deps import AppSettings, DbSession, UserActor
 from app.schemas.common import PaginatedResponse
@@ -16,6 +16,7 @@ from app.schemas.patching import (
     PatchPlanResponse,
     WaveHealthReportRequest,
 )
+from app.services.alerts_service import dispatch_alert_event
 from app.services.patching.service import (
     create_patch_plan,
     decide_patch_plan,
@@ -77,11 +78,22 @@ async def new_patch_plan(
 async def record_dry_run(
     plan_id: UUID,
     payload: PatchDryRunSubmitRequest,
+    request: Request,
     actor: UserActor,
     session: DbSession,
 ) -> PatchPlanResponse:
     """Submit per-host dry-run outcomes to transition DRY_RUN_READY -> PENDING_APPROVAL."""
-    return await submit_dry_run(session, actor=actor, plan_id=plan_id, payload=payload)
+    plan = await submit_dry_run(session, actor=actor, plan_id=plan_id, payload=payload)
+    if plan.status == "PENDING_APPROVAL":
+        await dispatch_alert_event(
+            session,
+            settings=request.app.state.settings,
+            event_type="patch_plan.pending_approval",
+            payload={"plan_id": str(plan.id), "title": plan.title},
+            transport=getattr(request.app.state, "webhook_transport", None),
+            metrics=getattr(request.app.state, "metrics", None),
+        )
+    return plan
 
 
 @router.post("/plans/{plan_id}/decision", response_model=PatchPlanResponse)
@@ -130,8 +142,19 @@ async def execute_canary(
 async def wave_report(
     plan_id: UUID,
     payload: WaveHealthReportRequest,
+    request: Request,
     actor: UserActor,
     session: DbSession,
 ) -> PatchPlanResponse:
     """Record wave health telemetry to advance waves or trigger Safe Mode rollback."""
-    return await report_wave_health(session, actor=actor, plan_id=plan_id, payload=payload)
+    plan = await report_wave_health(session, actor=actor, plan_id=plan_id, payload=payload)
+    if plan.status == "ROLLED_BACK":
+        await dispatch_alert_event(
+            session,
+            settings=request.app.state.settings,
+            event_type="patch_plan.rolled_back",
+            payload={"plan_id": str(plan.id), "title": plan.title},
+            transport=getattr(request.app.state, "webhook_transport", None),
+            metrics=getattr(request.app.state, "metrics", None),
+        )
+    return plan
