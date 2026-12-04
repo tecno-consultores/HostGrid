@@ -117,7 +117,7 @@ build-relay: ## Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y ar
 			done; \
 			cd /workspace/dist/relay && sha256sum hostgrid-relay-linux-* > SHA256SUMS'
 
-lint-relay: ## Ejecuta gofmt check y go vet sobre el nodo Relay DMZ
+lint-relay: ## Ejecuta gofmt, go vet y golangci-lint (CC <= 5) sobre el nodo Relay DMZ Go 1.27
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
@@ -129,16 +129,26 @@ lint-relay: ## Ejecuta gofmt check y go vet sobre el nodo Relay DMZ
 			unformatted=$$(gofmt -l .); \
 			if [ -n "$$unformatted" ]; then echo "Archivos sin gofmt:"; echo "$$unformatted"; exit 1; fi; \
 			go vet ./...'
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e GOCACHE=/tmp/go-build \
+		-e GOMODCACHE=/tmp/go-mod \
+		-e GOLANGCI_LINT_CACHE=/tmp/golangci-cache \
+		-v "$(CURDIR):/workspace:ro" \
+		-w /workspace/relay \
+		"$(GOLANGCI_IMAGE)" golangci-lint run --config /workspace/.golangci.yml ./...
 
-test-relay: ## Ejecuta pruebas unitarias del nodo Relay DMZ en contenedor efímero
+test-relay: ## Ejecuta pruebas unitarias y cobertura del nodo Relay DMZ en contenedor efímero
+	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
 		-e CGO_ENABLED=0 \
 		-v "$(RELAY_DIR):/src:ro" \
+		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /src \
-		"$(GO_IMAGE)" go test -v ./...
+		"$(GO_IMAGE)" go test -v -coverprofile=/coverage/relay.cover ./...
 
 lint-server: ## Ejecuta ruff y mypy --strict sobre el backend Python
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \

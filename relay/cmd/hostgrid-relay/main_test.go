@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -101,6 +102,38 @@ func TestBuildServerRejectsMisconfiguredTLSAndMTLS(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error when --client-ca is set without TLS cert/key")
 	}
+
+	// Fail-closed: no TLS certs MUST be rejected even on loopback unless allowInsecureHTTP is set.
+	if _, _, err := buildServer(relayConfig{
+		listenAddr:  "127.0.0.1:8443",
+		upstreamURL: "https://127.0.0.1:8443",
+	}); err == nil {
+		t.Fatal("expected fail-closed error when TLS cert/key omitted without --allow-insecure-http")
+	}
+
+	// Fail-closed: --allow-insecure-http MUST be rejected on non-loopback addresses (0.0.0.0 / :8443).
+	for _, nonLoopback := range []string{":8443", "0.0.0.0:8443", "[::]:8443", "10.0.0.5:8443"} {
+		if _, _, err := buildServer(relayConfig{
+			listenAddr:        nonLoopback,
+			upstreamURL:       "https://127.0.0.1:8443",
+			allowInsecureHTTP: true,
+		}); err == nil {
+			t.Fatalf("expected --allow-insecure-http on %q to be rejected", nonLoopback)
+		}
+	}
+
+	// Allowed: --allow-insecure-http on loopback 127.0.0.1 succeeds and sets MaxHeaderBytes=1MiB.
+	srv, useTLS, err := buildServer(relayConfig{
+		listenAddr:        "127.0.0.1:8443",
+		upstreamURL:       "https://127.0.0.1:8443",
+		allowInsecureHTTP: true,
+	})
+	if err != nil || useTLS {
+		t.Fatalf("expected loopback insecure HTTP allowed explicitly, got useTLS=%v err=%v", useTLS, err)
+	}
+	if srv.MaxHeaderBytes != 1<<20 {
+		t.Fatalf("expected MaxHeaderBytes=1MiB, got %d", srv.MaxHeaderBytes)
+	}
 }
 
 func TestRelayTLS13AndMTLSEndToEndAndHealthcheck(t *testing.T) {
@@ -140,7 +173,7 @@ func TestRelayTLS13AndMTLSEndToEndAndHealthcheck(t *testing.T) {
 		t.Fatalf("expected valid TLS 1.3 mTLS server, got useTLS=%v err=%v", useTLS, err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +186,7 @@ func TestRelayTLS13AndMTLSEndToEndAndHealthcheck(t *testing.T) {
 	go func() {
 		_ = srv.Serve(tlsLn)
 	}()
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	relayURL := "https://" + ln.Addr().String()
 	caBytes, err := os.ReadFile(caPEM)
@@ -177,7 +210,9 @@ func TestRelayTLS13AndMTLSEndToEndAndHealthcheck(t *testing.T) {
 			},
 		},
 	}
-	if _, err := tls12Client.Get(relayURL + "/healthz"); err == nil {
+	reqTLS12, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, relayURL+"/healthz", nil)
+	if resp12, err := tls12Client.Do(reqTLS12); err == nil {
+		_ = resp12.Body.Close()
 		t.Fatal("expected TLS 1.2 connection to be rejected by TLS 1.3 relay")
 	}
 
@@ -190,7 +225,9 @@ func TestRelayTLS13AndMTLSEndToEndAndHealthcheck(t *testing.T) {
 			},
 		},
 	}
-	if _, err := noCertClient.Get(relayURL + "/healthz"); err == nil {
+	reqNoCert, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, relayURL+"/healthz", nil)
+	if respNoCert, err := noCertClient.Do(reqNoCert); err == nil {
+		_ = respNoCert.Body.Close()
 		t.Fatal("expected missing mTLS client cert to be rejected")
 	}
 
@@ -204,7 +241,8 @@ func TestRelayTLS13AndMTLSEndToEndAndHealthcheck(t *testing.T) {
 			},
 		},
 	}
-	resp, err := mtlsClient.Get(relayURL + "/api/v1/agents/550e8400-e29b-41d4-a716-446655440001/patch-jobs")
+	reqMTLS, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, relayURL+"/api/v1/agents/550e8400-e29b-41d4-a716-446655440001/patch-jobs", nil)
+	resp, err := mtlsClient.Do(reqMTLS)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 over TLS 1.3 mTLS, got resp=%+v err=%v", resp, err)
 	}

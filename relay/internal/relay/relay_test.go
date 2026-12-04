@@ -2,8 +2,10 @@ package relay_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +14,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tecno-consultores/HostGrid/relay/internal/relay"
 )
+
+func mustReq(t *testing.T, method, target string, body io.Reader) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), method, target, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
 
 func TestRelayRejectsNonHTTPSRemoteUpstream(t *testing.T) {
 	if _, err := relay.NewHandler(relay.Options{UpstreamURL: "http://controlplane.internal:8443"}); err == nil {
@@ -64,7 +76,7 @@ func TestRelayAllowListBlocksAdminSurfaceAndForwardsAgentTraffic(t *testing.T) {
 	defer relaySrv.Close()
 
 	// Healthcheck responds locally
-	healthResp, err := http.Get(relaySrv.URL + "/healthz")
+	healthResp, err := http.DefaultClient.Do(mustReq(t, http.MethodGet, relaySrv.URL+"/healthz", nil))
 	if err != nil || healthResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 /healthz, got %v err=%v", healthResp, err)
 	}
@@ -72,7 +84,7 @@ func TestRelayAllowListBlocksAdminSurfaceAndForwardsAgentTraffic(t *testing.T) {
 
 	// Admin/user routes MUST be blocked with 403 on DMZ relay
 	for _, blocked := range []string{"/api/v1/auth/login", "/api/v1/users", "/api/v1/cves/search", "/api/v1/patching/plans", "/api/v1/audit/logs"} {
-		resp, reqErr := http.Get(relaySrv.URL + blocked)
+		resp, reqErr := http.DefaultClient.Do(mustReq(t, http.MethodGet, relaySrv.URL+blocked, nil))
 		if reqErr != nil {
 			t.Fatal(reqErr)
 		}
@@ -83,7 +95,7 @@ func TestRelayAllowListBlocksAdminSurfaceAndForwardsAgentTraffic(t *testing.T) {
 	}
 
 	// Agent snapshot POST forwarded verbatim with headers preserved
-	req, _ := http.NewRequest(http.MethodPost, relaySrv.URL+"/api/v1/snapshots", bytes.NewBufferString(`{"host":"demo"}`))
+	req := mustReq(t, http.MethodPost, relaySrv.URL+"/api/v1/snapshots", bytes.NewBufferString(`{"host":"demo"}`))
 	req.Header.Set("Authorization", "Bearer hg_agent_abc")
 	req.Header.Set("Idempotency-Key", "550e8400-e29b-41d4-a716-446655440000")
 	req.Header.Set("Content-Type", "application/json")
@@ -97,7 +109,7 @@ func TestRelayAllowListBlocksAdminSurfaceAndForwardsAgentTraffic(t *testing.T) {
 	}
 
 	// Agent pull patch-jobs route is allowed
-	jobReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/agents/550e8400-e29b-41d4-a716-446655440001/patch-jobs", nil)
+	jobReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/agents/550e8400-e29b-41d4-a716-446655440001/patch-jobs", nil)
 	jobResp, err := http.DefaultClient.Do(jobReq)
 	if err != nil || jobResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 patch-jobs, got %v err=%v", jobResp, err)
@@ -141,35 +153,38 @@ func TestRelayBundleCacheMissThenHitAndIntegrityRejection(t *testing.T) {
 	defer relaySrv.Close()
 
 	// Unauthenticated bundle request rejected with 401
-	unauth, _ := http.Get(relaySrv.URL + "/api/v1/bundles/lynis/3.1.4/download")
+	unauth, err := http.DefaultClient.Do(mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = unauth.Body.Close()
 	if unauth.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without Bearer token, got %d", unauth.StatusCode)
 	}
 
 	// First authenticated fetch -> MISS and cached to disk
-	doDownload := func(ver string) (*http.Response, []byte) {
+	doDownload := func(ver string) (int, string, []byte) {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/"+ver+"/download", nil)
+		req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/"+ver+"/download", nil)
 		req.Header.Set("Authorization", "Bearer hg_agent_123")
 		resp, reqErr := http.DefaultClient.Do(req)
 		if reqErr != nil {
 			t.Fatal(reqErr)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		body, _ := io.ReadAll(resp.Body)
-		return resp, body
+		return resp.StatusCode, resp.Header.Get("X-HostGrid-Relay-Cache"), body
 	}
 
-	r1, b1 := doDownload("3.1.4")
-	if r1.StatusCode != http.StatusOK || r1.Header.Get("X-HostGrid-Relay-Cache") != "MISS" || !bytes.Equal(b1, tarBytes) {
-		t.Fatalf("expected MISS with exact bytes, got status=%d cache=%q", r1.StatusCode, r1.Header.Get("X-HostGrid-Relay-Cache"))
+	s1, c1, b1 := doDownload("3.1.4")
+	if s1 != http.StatusOK || c1 != "MISS" || !bytes.Equal(b1, tarBytes) {
+		t.Fatalf("expected MISS with exact bytes, got status=%d cache=%q", s1, c1)
 	}
 
 	// Second authenticated fetch -> HIT served locally without calling upstream again!
-	r2, b2 := doDownload("3.1.4")
-	if r2.StatusCode != http.StatusOK || r2.Header.Get("X-HostGrid-Relay-Cache") != "HIT" || !bytes.Equal(b2, tarBytes) {
-		t.Fatalf("expected HIT with exact bytes, got status=%d cache=%q", r2.StatusCode, r2.Header.Get("X-HostGrid-Relay-Cache"))
+	s2, c2, b2 := doDownload("3.1.4")
+	if s2 != http.StatusOK || c2 != "HIT" || !bytes.Equal(b2, tarBytes) {
+		t.Fatalf("expected HIT with exact bytes, got status=%d cache=%q", s2, c2)
 	}
 	if upstreamDownloadHits.Load() != 1 {
 		t.Fatalf("expected upstream hit count 1 (served from cache on 2nd request), got %d", upstreamDownloadHits.Load())
@@ -179,19 +194,19 @@ func TestRelayBundleCacheMissThenHitAndIntegrityRejection(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cacheDir, "lynis__3.1.4.download"), []byte("tampered"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r3, b3 := doDownload("3.1.4")
-	if r3.StatusCode != http.StatusOK || r3.Header.Get("X-HostGrid-Relay-Cache") != "MISS" || !bytes.Equal(b3, tarBytes) {
-		t.Fatalf("expected tampered cache fallback MISS, got status=%d cache=%q", r3.StatusCode, r3.Header.Get("X-HostGrid-Relay-Cache"))
+	s3, c3, b3 := doDownload("3.1.4")
+	if s3 != http.StatusOK || c3 != "MISS" || !bytes.Equal(b3, tarBytes) {
+		t.Fatalf("expected tampered cache fallback MISS, got status=%d cache=%q", s3, c3)
 	}
 
 	// Corrupted upstream SHA-256 rejected with 502 Bad Gateway
-	rBad, _ := doDownload("9.9.9")
-	if rBad.StatusCode != http.StatusBadGateway {
-		t.Fatalf("expected 502 on upstream SHA-256 mismatch, got %d", rBad.StatusCode)
+	sBad, _, _ := doDownload("9.9.9")
+	if sBad != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream SHA-256 mismatch, got %d", sBad)
 	}
 
 	// Empty Bearer token MUST be rejected with 401
-	emptyAuthReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+	emptyAuthReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
 	emptyAuthReq.Header.Set("Authorization", "Bearer   ")
 	emptyAuthResp, err := http.DefaultClient.Do(emptyAuthReq)
 	if err != nil || emptyAuthResp.StatusCode != http.StatusUnauthorized {
@@ -200,7 +215,7 @@ func TestRelayBundleCacheMissThenHitAndIntegrityRejection(t *testing.T) {
 	_ = emptyAuthResp.Body.Close()
 
 	// Forged/unverified Bearer token MUST NOT receive a cache HIT (forwarded to upstream -> 401)
-	forgedReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+	forgedReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
 	forgedReq.Header.Set("Authorization", "Bearer forged_attacker_token")
 	forgedResp, err := http.DefaultClient.Do(forgedReq)
 	if err != nil || forgedResp.StatusCode != http.StatusUnauthorized {
@@ -214,9 +229,9 @@ func TestRelayBundleCacheMissThenHitAndIntegrityRejection(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, body := doDownload("3.1.4")
-			if resp.StatusCode != http.StatusOK || !bytes.Equal(body, tarBytes) {
-				t.Errorf("concurrent cache download failed: status=%d", resp.StatusCode)
+			st, _, body := doDownload("3.1.4")
+			if st != http.StatusOK || !bytes.Equal(body, tarBytes) {
+				t.Errorf("concurrent cache download failed: status=%d", st)
 			}
 		}()
 	}
@@ -260,37 +275,37 @@ func TestRelayBundleCacheSeparatesByArchQuery(t *testing.T) {
 	relaySrv := httptest.NewServer(handler)
 	defer relaySrv.Close()
 
-	fetchArch := func(arch string) (*http.Response, []byte) {
+	fetchArch := func(arch string) (int, string, []byte) {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download?arch="+arch, nil)
+		req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download?arch="+arch, nil)
 		req.Header.Set("Authorization", "Bearer hg_agent_arch")
 		resp, reqErr := http.DefaultClient.Do(req)
 		if reqErr != nil {
 			t.Fatal(reqErr)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		body, _ := io.ReadAll(resp.Body)
-		return resp, body
+		return resp.StatusCode, resp.Header.Get("X-HostGrid-Relay-Cache"), body
 	}
 
-	rAmd1, bAmd1 := fetchArch("amd64")
-	if rAmd1.StatusCode != http.StatusOK || rAmd1.Header.Get("X-HostGrid-Relay-Cache") != "MISS" || !bytes.Equal(bAmd1, amd64Bytes) {
-		t.Fatalf("unexpected amd64 MISS: status=%d cache=%q", rAmd1.StatusCode, rAmd1.Header.Get("X-HostGrid-Relay-Cache"))
+	sAmd1, cAmd1, bAmd1 := fetchArch("amd64")
+	if sAmd1 != http.StatusOK || cAmd1 != "MISS" || !bytes.Equal(bAmd1, amd64Bytes) {
+		t.Fatalf("unexpected amd64 MISS: status=%d cache=%q", sAmd1, cAmd1)
 	}
-	rArm1, bArm1 := fetchArch("arm64")
-	if rArm1.StatusCode != http.StatusOK || rArm1.Header.Get("X-HostGrid-Relay-Cache") != "MISS" || !bytes.Equal(bArm1, arm64Bytes) {
-		t.Fatalf("unexpected arm64 MISS: status=%d cache=%q", rArm1.StatusCode, rArm1.Header.Get("X-HostGrid-Relay-Cache"))
+	sArm1, cArm1, bArm1 := fetchArch("arm64")
+	if sArm1 != http.StatusOK || cArm1 != "MISS" || !bytes.Equal(bArm1, arm64Bytes) {
+		t.Fatalf("unexpected arm64 MISS: status=%d cache=%q", sArm1, cArm1)
 	}
-	rArm2, bArm2 := fetchArch("arm64")
-	if rArm2.StatusCode != http.StatusOK || rArm2.Header.Get("X-HostGrid-Relay-Cache") != "HIT" || !bytes.Equal(bArm2, arm64Bytes) {
-		t.Fatalf("unexpected arm64 HIT: status=%d cache=%q", rArm2.StatusCode, rArm2.Header.Get("X-HostGrid-Relay-Cache"))
+	sArm2, cArm2, bArm2 := fetchArch("arm64")
+	if sArm2 != http.StatusOK || cArm2 != "HIT" || !bytes.Equal(bArm2, arm64Bytes) {
+		t.Fatalf("unexpected arm64 HIT: status=%d cache=%q", sArm2, cArm2)
 	}
 	if upstreamHits.Load() != 2 {
 		t.Fatalf("expected 2 upstream hits (1 amd64 + 1 arm64), got %d", upstreamHits.Load())
 	}
 
 	for _, badQuery := range []string{"?arch=bad$arch", "?arch=a..b", "?arch=mips", "?arch=amd64&arch=arm64"} {
-		badReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download"+badQuery, nil)
+		badReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download"+badQuery, nil)
 		badReq.Header.Set("Authorization", "Bearer hg_agent_arch")
 		badResp, err := http.DefaultClient.Do(badReq)
 		if err != nil || badResp.StatusCode != http.StatusBadRequest {
@@ -336,7 +351,7 @@ func TestRelayForwardsRotateCredentialAndRevokesOldAuthCache(t *testing.T) {
 	defer relaySrv.Close()
 
 	// Warm bundle + auth cache with oldTok
-	warmReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+	warmReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
 	warmReq.Header.Set("Authorization", "Bearer "+oldTok)
 	warmResp, err := http.DefaultClient.Do(warmReq)
 	if err != nil || warmResp.StatusCode != http.StatusOK {
@@ -345,7 +360,7 @@ func TestRelayForwardsRotateCredentialAndRevokesOldAuthCache(t *testing.T) {
 	_ = warmResp.Body.Close()
 
 	// Rotate credential through relay
-	rotReq, _ := http.NewRequest(http.MethodPost, relaySrv.URL+"/api/v1/agents/"+hostID+"/rotate-credential", nil)
+	rotReq := mustReq(t, http.MethodPost, relaySrv.URL+"/api/v1/agents/"+hostID+"/rotate-credential", nil)
 	rotReq.Header.Set("Authorization", "Bearer "+oldTok)
 	rotResp, err := http.DefaultClient.Do(rotReq)
 	if err != nil || rotResp.StatusCode != http.StatusOK {
@@ -354,7 +369,7 @@ func TestRelayForwardsRotateCredentialAndRevokesOldAuthCache(t *testing.T) {
 	_ = rotResp.Body.Close()
 
 	// Old token MUST immediately be evicted from relay auth cache and get 401 from upstream
-	staleReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+	staleReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
 	staleReq.Header.Set("Authorization", "Bearer "+oldTok)
 	staleResp, err := http.DefaultClient.Do(staleReq)
 	if err != nil || staleResp.StatusCode != http.StatusUnauthorized {
@@ -363,11 +378,164 @@ func TestRelayForwardsRotateCredentialAndRevokesOldAuthCache(t *testing.T) {
 	_ = staleResp.Body.Close()
 
 	// New token succeeds and hits cached manifest after first validation
-	newReq, _ := http.NewRequest(http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+	newReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
 	newReq.Header.Set("Authorization", "Bearer "+newTok)
 	newResp, err := http.DefaultClient.Do(newReq)
 	if err != nil || newResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with rotated token, got resp=%+v err=%v", newResp, err)
 	}
 	_ = newResp.Body.Close()
+}
+
+func TestRelaySingleflightLRUQuotaRFC9457AndPlanID(t *testing.T) {
+	if relay.DefaultAuthCacheTTL != 30*time.Second {
+		t.Fatalf("expected DefaultAuthCacheTTL=30s, got %v", relay.DefaultAuthCacheTTL)
+	}
+
+	makePayload := func(seed byte, size int) ([]byte, string) {
+		buf := bytes.Repeat([]byte{seed}, size)
+		s := sha256.Sum256(buf)
+		return buf, hex.EncodeToString(s[:])
+	}
+	p1, sha1 := makePayload('A', 120)
+	p2, sha2 := makePayload('B', 120)
+	p3, sha3 := makePayload('C', 120)
+
+	var hitsV1 atomic.Int32
+	var planResultHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer hg_agent_sf" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/bundles/lynis/1.0.0/download":
+			hitsV1.Add(1)
+			time.Sleep(60 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Header().Set("X-HostGrid-SHA256", sha1)
+			_, _ = w.Write(p1)
+		case "/api/v1/bundles/lynis/2.0.0/download":
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Header().Set("X-HostGrid-SHA256", sha2)
+			_, _ = w.Write(p2)
+		case "/api/v1/bundles/lynis/3.0.0/download":
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Header().Set("X-HostGrid-SHA256", sha3)
+			_, _ = w.Write(p3)
+		case "/api/v1/bundles/lynis/nohash/download":
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write([]byte("missing-sha256-header"))
+		case "/api/v1/agents/550e8400-e29b-41d4-a716-446655440001/patch-jobs/plan-canary-1/result":
+			planResultHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	cacheDir := t.TempDir()
+	// Quota allows ~2 entries of 120 bytes (+ .sha256 ~65B each => ~185B each), forcing LRU eviction on 3rd.
+	handler, err := relay.NewHandler(relay.Options{
+		UpstreamURL:   upstream.URL,
+		CacheDir:      cacheDir,
+		MaxCacheBytes: 420,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySrv := httptest.NewServer(handler)
+	defer relaySrv.Close()
+
+	// Warm auth cache once with valid token on non-cached path (or concurrent cold fetch).
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/1.0.0/download", nil)
+			req.Header.Set("Authorization", "Bearer hg_agent_sf")
+			resp, reqErr := http.DefaultClient.Do(req)
+			if reqErr != nil {
+				t.Errorf("concurrent cold fetch failed: %v", reqErr)
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK || !bytes.Equal(body, p1) {
+				t.Errorf("unexpected cold fetch result: status=%d len=%d", resp.StatusCode, len(body))
+			}
+		}()
+	}
+	wg.Wait()
+	if hitsV1.Load() != 1 {
+		t.Fatalf("singleflight must deduplicate 6 concurrent cold misses into 1 upstream fetch, got %d", hitsV1.Load())
+	}
+
+	// Fetch v2 then v3 exceeding 420-byte quota -> v1 (oldest) MUST be evicted by LRU.
+	fetch := func(ver string) *http.Response {
+		t.Helper()
+		req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/"+ver+"/download", nil)
+		req.Header.Set("Authorization", "Bearer hg_agent_sf")
+		req.Header.Set("X-Request-ID", "trace-relay-123")
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		return resp
+	}
+	time.Sleep(15 * time.Millisecond)
+	r2 := fetch("2.0.0")
+	_, _ = io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	time.Sleep(15 * time.Millisecond)
+	r3 := fetch("3.0.0")
+	_, _ = io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+
+	// v3 must still be cached (HIT), whereas v1 was evicted (MISS -> hitsV1 becomes 2).
+	r3Hit := fetch("3.0.0")
+	_, _ = io.ReadAll(r3Hit.Body)
+	_ = r3Hit.Body.Close()
+	if r3Hit.Header.Get("X-HostGrid-Relay-Cache") != "HIT" {
+		t.Fatalf("expected newest entry 3.0.0 to remain HIT, got %q", r3Hit.Header.Get("X-HostGrid-Relay-Cache"))
+	}
+	r1AfterEvict := fetch("1.0.0")
+	_, _ = io.ReadAll(r1AfterEvict.Body)
+	_ = r1AfterEvict.Body.Close()
+	if r1AfterEvict.Header.Get("X-HostGrid-Relay-Cache") != "MISS" {
+		t.Fatalf("expected oldest entry 1.0.0 to be evicted by LRU quota, got %q", r1AfterEvict.Header.Get("X-HostGrid-Relay-Cache"))
+	}
+
+	// Missing X-HostGrid-SHA256 on download rejected with 502 and complete RFC 9457 (instance + trace_id).
+	rNoHash := fetch("nohash")
+	rawProb, _ := io.ReadAll(rNoHash.Body)
+	_ = rNoHash.Body.Close()
+	if rNoHash.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for download missing X-HostGrid-SHA256, got %d", rNoHash.StatusCode)
+	}
+	var prob map[string]any
+	if err := json.Unmarshal(rawProb, &prob); err != nil {
+		t.Fatalf("invalid RFC 9457 JSON: %v", err)
+	}
+	if prob["instance"] != "/api/v1/bundles/lynis/nohash/download" || prob["trace_id"] != "trace-relay-123" {
+		t.Fatalf("expected complete RFC 9457 instance and trace_id, got %+v", prob)
+	}
+
+	// Agent-compatible non-UUID plan_id route MUST be permitted.
+	planReq := mustReq(
+		t,
+		http.MethodPost,
+		relaySrv.URL+"/api/v1/agents/550e8400-e29b-41d4-a716-446655440001/patch-jobs/plan-canary-1/result",
+		bytes.NewBufferString(`{"mode":"dry_run","status":"dry_run_only","succeeded":true}`),
+	)
+	planReq.Header.Set("Authorization", "Bearer hg_agent_sf")
+	planReq.Header.Set("Content-Type", "application/json")
+	planResp, err := http.DefaultClient.Do(planReq)
+	if err != nil || planResp.StatusCode != http.StatusOK || planResultHits.Load() != 1 {
+		t.Fatalf("expected plan-canary-1 patch-job result forwarded, got resp=%+v err=%v hits=%d", planResp, err, planResultHits.Load())
+	}
+	_ = planResp.Body.Close()
 }
