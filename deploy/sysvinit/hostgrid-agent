@@ -11,17 +11,34 @@
 
 set -eu
 
-NAME="hostgrid-agent"
-DAEMON="/usr/local/bin/hostgrid-agent"
-CONFIG="/etc/hostgrid/agent.json"
-PIDFILE="/var/run/hostgrid-agent.pid"
-LOGFILE="/var/log/hostgrid-agent.log"
-HOSTGRID_AGENT_EXTRA_ARGS=""
+NAME="${NAME:-hostgrid-agent}"
+DAEMON="${DAEMON:-/usr/local/bin/hostgrid-agent}"
+CONFIG="${CONFIG:-/etc/hostgrid/agent.json}"
+PIDFILE="${PIDFILE:-/var/run/hostgrid-agent.pid}"
+LOGFILE="${LOGFILE:-/var/log/hostgrid-agent.log}"
+HOSTGRID_SYSLOG="${HOSTGRID_SYSLOG:-0}"
+HOSTGRID_AGENT_EXTRA_ARGS="${HOSTGRID_AGENT_EXTRA_ARGS:-}"
 
 if [ -r /etc/default/hostgrid-agent ]; then
     # shellcheck disable=SC1091
     . /etc/default/hostgrid-agent
 fi
+
+pid_matches_daemon() {
+    pid="$1"
+    expected_name=$(basename -- "$DAEMON")
+    if [ -r "/proc/${pid}/comm" ]; then
+        proc_comm=$(cat "/proc/${pid}/comm" 2>/dev/null || true)
+        [ "$proc_comm" = "$expected_name" ] && return 0
+    fi
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        proc_cmd=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+        case "$proc_cmd" in
+            *"$DAEMON"*|*"$expected_name"*) return 0 ;;
+        esac
+    fi
+    return 1
+}
 
 is_running() {
     if [ ! -r "$PIDFILE" ]; then
@@ -31,7 +48,10 @@ is_running() {
     case "$pid" in
         ''|*[!0-9]*) return 1 ;;
     esac
-    kill -0 "$pid" 2>/dev/null
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    pid_matches_daemon "$pid"
 }
 
 do_start() {
@@ -49,8 +69,15 @@ do_start() {
     fi
     rm -f "$PIDFILE"
     umask 0077
+    set -f
     # shellcheck disable=SC2086
-    nohup "$DAEMON" run --config "$CONFIG" $HOSTGRID_AGENT_EXTRA_ARGS >>"$LOGFILE" 2>&1 &
+    set -- $HOSTGRID_AGENT_EXTRA_ARGS
+    set +f
+    if [ "$HOSTGRID_SYSLOG" = "1" ] && command -v logger >/dev/null 2>&1; then
+        (nohup "$DAEMON" run --config "$CONFIG" "$@" 2>&1 | logger -t "$NAME" -p daemon.info) &
+    else
+        nohup "$DAEMON" run --config "$CONFIG" "$@" >>"$LOGFILE" 2>&1 &
+    fi
     printf '%s\n' "$!" > "$PIDFILE"
     printf 'Started %s (pid %s).\n' "$NAME" "$(cat "$PIDFILE")"
 }

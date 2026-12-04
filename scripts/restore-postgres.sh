@@ -114,33 +114,58 @@ if [ "$SKIP_CHECKSUM" -eq 0 ]; then
         "$PG_IMAGE" sh -c 'cd /backup && sha256sum -c "$1.sha256"' _ "$DUMP_NAME"
 fi
 
+WORM_VERIFY_SQL="WITH ordered AS (
+  SELECT seq_num, prev_record_hash, record_hash,
+         LAG(record_hash, 1, repeat('0', 64)) OVER (ORDER BY seq_num) AS expected_prev,
+         ROW_NUMBER() OVER (ORDER BY seq_num) AS expected_seq
+  FROM audit_logs
+)
+SELECT count(*) || '|' || COALESCE(SUM(CASE
+  WHEN seq_num <> expected_seq
+    OR prev_record_hash <> expected_prev
+    OR record_hash !~ '^[0-9a-f]{64}$'
+  THEN 1 ELSE 0 END), 0)
+FROM ordered;"
+
 if [ -n "$PG_URL" ]; then
     if [ -n "$DOCKER_NETWORK" ]; then
         validate_ident "$DOCKER_NETWORK" "network"
-        docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
             --network "$DOCKER_NETWORK" \
             -u "$(id -u):$(id -g)" \
+            -e PG_URL \
             -v "$DUMP_DIR:/backup:ro" \
-            "$PG_IMAGE" pg_restore --clean --if-exists --no-owner --no-acl -d "$PG_URL" "/backup/$DUMP_NAME"
-        WORM_COUNT=$(docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+            "$PG_IMAGE" sh -c 'exec pg_restore --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl -d "$PG_URL" "/backup/$1"' _ "$DUMP_NAME"
+        WORM_STATUS=$(PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
             --network "$DOCKER_NETWORK" \
             -u "$(id -u):$(id -g)" \
-            "$PG_IMAGE" psql "$PG_URL" -tAc "SELECT count(*) FROM audit_logs;")
+            -e PG_URL \
+            "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL")
     else
-        docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
             -u "$(id -u):$(id -g)" \
+            -e PG_URL \
             -v "$DUMP_DIR:/backup:ro" \
-            "$PG_IMAGE" pg_restore --clean --if-exists --no-owner --no-acl -d "$PG_URL" "/backup/$DUMP_NAME"
-        WORM_COUNT=$(docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+            "$PG_IMAGE" sh -c 'exec pg_restore --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl -d "$PG_URL" "/backup/$1"' _ "$DUMP_NAME"
+        WORM_STATUS=$(PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
             -u "$(id -u):$(id -g)" \
-            "$PG_IMAGE" psql "$PG_URL" -tAc "SELECT count(*) FROM audit_logs;")
+            -e PG_URL \
+            "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL")
     fi
 else
     validate_ident "$PG_CONTAINER" "container"
     validate_ident "$PG_USER" "user"
     validate_ident "$PG_DB" "db"
-    docker exec -i "$PG_CONTAINER" pg_restore -U "$PG_USER" -d "$PG_DB" --clean --if-exists --no-owner --no-acl < "$DUMP_FILE"
-    WORM_COUNT=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc "SELECT count(*) FROM audit_logs;")
+    docker exec -i "$PG_CONTAINER" pg_restore -U "$PG_USER" -d "$PG_DB" --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl < "$DUMP_FILE"
+    WORM_STATUS=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -tAc "$WORM_VERIFY_SQL")
 fi
 
-printf 'Restore PostgreSQL 17 completado (registros WORM audit_logs=%s)\n' "$WORM_COUNT"
+WORM_COUNT=$(printf '%s' "$WORM_STATUS" | cut -d'|' -f1 | tr -d '[:space:]')
+WORM_BROKEN=$(printf '%s' "$WORM_STATUS" | cut -d'|' -f2 | tr -d '[:space:]')
+
+if [ "${WORM_BROKEN:-1}" != "0" ]; then
+    printf 'Error: WORM audit_logs hash-chain verification failed (%s broken links out of %s records).\n' "${WORM_BROKEN:-unknown}" "${WORM_COUNT:-0}" >&2
+    exit 1
+fi
+
+printf 'Restore PostgreSQL 17 completado (registros WORM audit_logs=%s, enlaces rotos=0)\n' "${WORM_COUNT:-0}"

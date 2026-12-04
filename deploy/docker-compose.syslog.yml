@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Overlay oficial de reenvío centralizado Syslog RFC 5424 para HostGrid.
+# Uso:
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.syslog.yml up -d
+# Requiere definir HOSTGRID_SYSLOG_ADDRESS en deploy/.env (ej. udp://rsyslog.internal:514 o tcp://siem.internal:514).
+
+x-syslog-logging: &hostgrid-syslog
+  driver: syslog
+  options:
+    syslog-address: "${HOSTGRID_SYSLOG_ADDRESS:?Definir HOSTGRID_SYSLOG_ADDRESS en deploy/.env para el overlay syslog}"
+    syslog-facility: "${HOSTGRID_SYSLOG_FACILITY:-daemon}"
+    syslog-format: rfc5424
+    tag: "hostgrid/{{.Name}}"
+
+services:
+  db:
+    logging: *hostgrid-syslog
+  server:
+    logging: *hostgrid-syslog
+  web:
+    logging: *hostgrid-syslog
+  relay:
+    logging: *hostgrid-syslog

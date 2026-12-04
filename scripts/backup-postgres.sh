@@ -90,33 +90,53 @@ if [ -z "$PG_URL" ] && [ -z "$PG_CONTAINER" ]; then
     exit 2
 fi
 
-mkdir -p "$OUT_DIR"
-OUT_ABS=$(CDPATH='' cd -- "$OUT_DIR" && pwd)
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-DUMP_NAME="hostgrid-${STAMP}.dump"
-DUMP_PATH="$OUT_ABS/$DUMP_NAME"
-
 if [ -n "$PG_URL" ]; then
     if [ -n "$DOCKER_NETWORK" ]; then
         validate_ident "$DOCKER_NETWORK" "network"
-        docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
-            --network "$DOCKER_NETWORK" \
-            -u "$(id -u):$(id -g)" \
-            -v "$OUT_ABS:/backup" \
-            "$PG_IMAGE" pg_dump "$PG_URL" -Fc --no-owner --no-acl -f "/backup/$DUMP_NAME"
-    else
-        docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
-            -u "$(id -u):$(id -g)" \
-            -v "$OUT_ABS:/backup" \
-            "$PG_IMAGE" pg_dump "$PG_URL" -Fc --no-owner --no-acl -f "/backup/$DUMP_NAME"
     fi
 else
     validate_ident "$PG_CONTAINER" "container"
     validate_ident "$PG_USER" "user"
     validate_ident "$PG_DB" "db"
-    docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc --no-owner --no-acl > "$DUMP_PATH"
 fi
 
+mkdir -p "$OUT_DIR"
+OUT_ABS=$(CDPATH='' cd -- "$OUT_DIR" && pwd)
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+DUMP_NAME="hostgrid-${STAMP}.dump"
+DUMP_PATH="$OUT_ABS/$DUMP_NAME"
+TMP_DUMP="${DUMP_PATH}.tmp"
+
+cleanup_tmp() {
+    rm -f "$TMP_DUMP"
+}
+trap cleanup_tmp EXIT HUP INT TERM
+
+if [ -n "$PG_URL" ]; then
+    if [ -n "$DOCKER_NETWORK" ]; then
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+            --network "$DOCKER_NETWORK" \
+            -u "$(id -u):$(id -g)" \
+            -e PG_URL \
+            -v "$OUT_ABS:/backup" \
+            "$PG_IMAGE" sh -c 'exec pg_dump "$PG_URL" -Fc --no-owner --no-acl -f "/backup/$1"' _ "${DUMP_NAME}.tmp"
+    else
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+            -u "$(id -u):$(id -g)" \
+            -e PG_URL \
+            -v "$OUT_ABS:/backup" \
+            "$PG_IMAGE" sh -c 'exec pg_dump "$PG_URL" -Fc --no-owner --no-acl -f "/backup/$1"' _ "${DUMP_NAME}.tmp"
+    fi
+else
+    docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc --no-owner --no-acl > "$TMP_DUMP"
+fi
+
+if [ ! -s "$TMP_DUMP" ]; then
+    printf 'Error: generated dump file is empty.\n' >&2
+    exit 1
+fi
+
+mv "$TMP_DUMP" "$DUMP_PATH"
 chmod 0600 "$DUMP_PATH"
 docker run --rm --restart=no --init --security-opt=no-new-privileges:true --network none \
     -u "$(id -u):$(id -g)" \

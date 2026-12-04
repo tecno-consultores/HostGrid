@@ -78,7 +78,6 @@ from datetime import UTC, datetime
 import hashlib
 import json
 from pathlib import Path
-import re
 import sys
 import tomllib
 from uuid import uuid4
@@ -99,9 +98,26 @@ def add_component(comp: dict[str, object]) -> None:
     components.append(comp)
 
 
+def parse_go_sum(sum_path: Path) -> dict[tuple[str, str], str]:
+    hashes: dict[tuple[str, str], str] = {}
+    if not sum_path.is_file():
+        return hashes
+    for raw_line in sum_path.read_text(encoding="utf-8").splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) != 3 or parts[1].endswith("/go.mod") or not parts[2].startswith("h1:"):
+            continue
+        try:
+            digest = base64.b64decode(parts[2].removeprefix("h1:"), validate=True).hex()
+            hashes[(parts[0], parts[1])] = digest
+        except Exception:
+            continue
+    return hashes
+
+
 def parse_go_mod(mod_path: Path, service_name: str) -> None:
     if not mod_path.is_file():
         return
+    sum_hashes = parse_go_sum(mod_path.with_name("go.sum"))
     module_name = ""
     in_require = False
     for raw_line in mod_path.read_text(encoding="utf-8").splitlines():
@@ -117,25 +133,31 @@ def parse_go_mod(mod_path: Path, service_name: str) -> None:
         elif line.startswith("require "):
             parts = line.removeprefix("require ").strip().split()
             if len(parts) >= 2:
-                add_component({
+                comp: dict[str, object] = {
                     "type": "library",
                     "bom-ref": f"pkg:golang/{parts[0]}@{parts[1]}",
                     "name": parts[0],
                     "version": parts[1],
                     "purl": f"pkg:golang/{parts[0]}@{parts[1]}",
                     "scope": "required",
-                })
+                }
+                if (parts[0], parts[1]) in sum_hashes:
+                    comp["hashes"] = [{"alg": "SHA-256", "content": sum_hashes[(parts[0], parts[1])]}]
+                add_component(comp)
         elif in_require:
             parts = line.split()
             if len(parts) >= 2:
-                add_component({
+                comp = {
                     "type": "library",
                     "bom-ref": f"pkg:golang/{parts[0]}@{parts[1]}",
                     "name": parts[0],
                     "version": parts[1],
                     "purl": f"pkg:golang/{parts[0]}@{parts[1]}",
                     "scope": "required",
-                })
+                }
+                if (parts[0], parts[1]) in sum_hashes:
+                    comp["hashes"] = [{"alg": "SHA-256", "content": sum_hashes[(parts[0], parts[1])]}]
+                add_component(comp)
     if module_name:
         add_component({
             "type": "application",
@@ -148,7 +170,23 @@ def parse_go_mod(mod_path: Path, service_name: str) -> None:
         })
 
 
-def parse_python_pyproject(pyproject_path: Path) -> None:
+def _extract_uv_package_sha256(pkg: dict[str, object]) -> list[dict[str, str]]:
+    sdist = pkg.get("sdist")
+    if isinstance(sdist, dict):
+        raw_hash = str(sdist.get("hash", ""))
+        if raw_hash.startswith("sha256:"):
+            return [{"alg": "SHA-256", "content": raw_hash.removeprefix("sha256:")}]
+    wheels = pkg.get("wheels")
+    if isinstance(wheels, list):
+        for wheel in wheels:
+            if isinstance(wheel, dict):
+                raw_hash = str(wheel.get("hash", ""))
+                if raw_hash.startswith("sha256:"):
+                    return [{"alg": "SHA-256", "content": raw_hash.removeprefix("sha256:")}]
+    return []
+
+
+def parse_python_lock(pyproject_path: Path, uv_lock_path: Path) -> None:
     if not pyproject_path.is_file():
         return
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
@@ -163,22 +201,28 @@ def parse_python_pyproject(pyproject_path: Path) -> None:
         "licenses": [{"license": {"id": "GPL-3.0-only"}}],
         "scope": "required",
     })
-    for dep in project.get("dependencies", []):
-        dep_str = str(dep).strip()
-        match = re.match(r"^([A-Za-z0-9._-]+)(?:\[[^\]]+\])?(.*)$", dep_str)
-        if not match:
+    if not uv_lock_path.is_file():
+        return
+    lock_data = tomllib.loads(uv_lock_path.read_text(encoding="utf-8"))
+    for pkg in lock_data.get("package", []):
+        if not isinstance(pkg, dict):
             continue
-        pkg_name = match.group(1).lower()
-        spec = match.group(2).strip().replace(" ", "") or "unspecified"
-        purl = f"pkg:pypi/{pkg_name}" if spec == "unspecified" else f"pkg:pypi/{pkg_name}@{spec}"
-        add_component({
+        pkg_name = str(pkg.get("name", "")).strip().lower()
+        pkg_ver = str(pkg.get("version", "")).strip()
+        if not pkg_name or not pkg_ver or pkg_name == proj_name.lower():
+            continue
+        entry: dict[str, object] = {
             "type": "library",
-            "bom-ref": f"pkg:pypi/{pkg_name}@{spec}",
+            "bom-ref": f"pkg:pypi/{pkg_name}@{pkg_ver}",
             "name": pkg_name,
-            "version": spec,
-            "purl": purl,
+            "version": pkg_ver,
+            "purl": f"pkg:pypi/{pkg_name}@{pkg_ver}",
             "scope": "required",
-        })
+        }
+        hashes = _extract_uv_package_sha256(pkg)
+        if hashes:
+            entry["hashes"] = hashes
+        add_component(entry)
 
 
 def _npm_integrity_hash(integrity: str) -> list[dict[str, str]]:
@@ -236,7 +280,7 @@ def parse_npm_lock(lock_path: Path) -> None:
 
 parse_go_mod(root_dir / "agent" / "go.mod", "hostgrid-agent")
 parse_go_mod(root_dir / "relay" / "go.mod", "hostgrid-relay")
-parse_python_pyproject(root_dir / "server" / "pyproject.toml")
+parse_python_lock(root_dir / "server" / "pyproject.toml", root_dir / "server" / "uv.lock")
 parse_npm_lock(root_dir / "web" / "package-lock.json")
 
 components.sort(key=lambda item: str(item.get("bom-ref", "")))

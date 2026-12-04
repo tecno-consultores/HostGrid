@@ -9,6 +9,7 @@ ROLE=""
 BINARY=""
 INIT_MODE="auto"
 PREFIX="/usr/local"
+DESTDIR=""
 DRY_RUN=0
 
 usage() {
@@ -20,6 +21,7 @@ Options:
   --binary <path>               Path to compiled static binary (required)
   --init <auto|systemd|sysvinit|none>  Init system integration (default: auto)
   --prefix <dir>                Installation prefix (default: /usr/local)
+  --destdir <dir>               Stage installation under root directory (allows non-root testing)
   --dry-run                     Print actions without modifying the host
   -h, --help                    Show this help message
 EOF
@@ -96,6 +98,11 @@ while [ "$#" -gt 0 ]; do
             PREFIX="$2"
             shift 2
             ;;
+        --destdir)
+            require_opt_arg "$#" "$1" "${2:-}"
+            DESTDIR="$2"
+            shift 2
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -134,33 +141,55 @@ if [ -z "$BINARY" ] || [ ! -f "$BINARY" ] || [ ! -r "$BINARY" ]; then
     exit 1
 fi
 
-if [ "$DRY_RUN" -ne 1 ] && [ "$(id -u)" -ne 0 ]; then
-    printf 'Error: installation requires root privileges (or use --dry-run).\n' >&2
+if [ "$DRY_RUN" -ne 1 ] && [ -z "$DESTDIR" ] && [ "$(id -u)" -ne 0 ]; then
+    printf 'Error: installation requires root privileges (or use --dry-run / --destdir).\n' >&2
     exit 1
 fi
 
+install_unit_with_bin_dir() {
+    src_file="$1"
+    dst_file="$2"
+    mode="$3"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] install %s -> %s (mode=%s, bin_dir=%s)\n' "$src_file" "$dst_file" "$mode" "$BIN_DIR"
+        return 0
+    fi
+    sed "s|/usr/local/bin/hostgrid-|${BIN_DIR}/hostgrid-|g" "$src_file" > "$dst_file"
+    chmod "$mode" "$dst_file"
+}
+
 RESOLVED_INIT=$(detect_init)
-BIN_DIR="$PREFIX/bin"
-run_cmd mkdir -p "$BIN_DIR"
+BIN_DIR="${PREFIX%/}/bin"
+STAGE_BIN_DIR="${DESTDIR}${BIN_DIR}"
+STAGE_ETC="${DESTDIR}/etc/hostgrid"
+STAGE_TOOLS="${DESTDIR}/opt/hostgrid/tools"
+STAGE_SYSTEMD="${DESTDIR}/etc/systemd/system"
+STAGE_INITD="${DESTDIR}/etc/init.d"
+STAGE_LOGROTATE="${DESTDIR}/etc/logrotate.d"
+STAGE_RELAY_CACHE="${DESTDIR}/var/cache/hostgrid-relay"
+run_cmd mkdir -p "$STAGE_BIN_DIR"
 
 if [ "$ROLE" = "agent" ]; then
-    run_cmd mkdir -p /etc/hostgrid /opt/hostgrid/tools
-    run_cmd chmod 0700 /etc/hostgrid /opt/hostgrid/tools
-    run_cmd cp "$BINARY" "$BIN_DIR/hostgrid-agent"
-    run_cmd chmod 0755 "$BIN_DIR/hostgrid-agent"
+    run_cmd mkdir -p "$STAGE_ETC" "$STAGE_TOOLS"
+    run_cmd chmod 0700 "$STAGE_ETC" "$STAGE_TOOLS"
+    run_cmd cp "$BINARY" "$STAGE_BIN_DIR/hostgrid-agent"
+    run_cmd chmod 0755 "$STAGE_BIN_DIR/hostgrid-agent"
 
     case "$RESOLVED_INIT" in
         systemd)
-            run_cmd mkdir -p /etc/systemd/system
-            run_cmd cp "$SCRIPT_DIR/systemd/hostgrid-agent.service" /etc/systemd/system/hostgrid-agent.service
-            run_cmd chmod 0644 /etc/systemd/system/hostgrid-agent.service
-            if command -v systemctl >/dev/null 2>&1; then
+            run_cmd mkdir -p "$STAGE_SYSTEMD"
+            install_unit_with_bin_dir "$SCRIPT_DIR/systemd/hostgrid-agent.service" "$STAGE_SYSTEMD/hostgrid-agent.service" 0644
+            if [ -z "$DESTDIR" ] && command -v systemctl >/dev/null 2>&1; then
                 run_cmd systemctl daemon-reload
             fi
             ;;
         sysvinit)
-            run_cmd cp "$SCRIPT_DIR/sysvinit/hostgrid-agent" /etc/init.d/hostgrid-agent
-            run_cmd chmod 0755 /etc/init.d/hostgrid-agent
+            run_cmd mkdir -p "$STAGE_INITD" "$STAGE_LOGROTATE"
+            install_unit_with_bin_dir "$SCRIPT_DIR/sysvinit/hostgrid-agent" "$STAGE_INITD/hostgrid-agent" 0755
+            if [ -f "$SCRIPT_DIR/logrotate/hostgrid-agent" ]; then
+                run_cmd cp "$SCRIPT_DIR/logrotate/hostgrid-agent" "$STAGE_LOGROTATE/hostgrid-agent"
+                run_cmd chmod 0644 "$STAGE_LOGROTATE/hostgrid-agent"
+            fi
             ;;
         none)
             printf 'Skipping init script installation (--init none).\n'
@@ -171,25 +200,40 @@ if [ "$ROLE" = "agent" ]; then
 fi
 
 # Relay role
-ensure_relay_user
-run_cmd mkdir -p /etc/hostgrid /var/cache/hostgrid-relay
-run_cmd chmod 0750 /etc/hostgrid
-run_cmd chmod 0700 /var/cache/hostgrid-relay
-run_cmd chown hostgrid:hostgrid /var/cache/hostgrid-relay
-run_cmd cp "$BINARY" "$BIN_DIR/hostgrid-relay"
-run_cmd chmod 0755 "$BIN_DIR/hostgrid-relay"
+if [ -z "$DESTDIR" ]; then
+    ensure_relay_user
+fi
+run_cmd mkdir -p "$STAGE_ETC" "$STAGE_RELAY_CACHE"
+run_cmd chmod 0750 "$STAGE_ETC"
+run_cmd chmod 0700 "$STAGE_RELAY_CACHE"
+if [ -z "$DESTDIR" ]; then
+    run_cmd chown root:hostgrid "$STAGE_ETC"
+    run_cmd chown hostgrid:hostgrid "$STAGE_RELAY_CACHE"
+fi
+run_cmd cp "$BINARY" "$STAGE_BIN_DIR/hostgrid-relay"
+run_cmd chmod 0755 "$STAGE_BIN_DIR/hostgrid-relay"
 
-if [ ! -e /etc/hostgrid/relay.env.example ]; then
-    run_cmd cp "$SCRIPT_DIR/systemd/relay.env.example" /etc/hostgrid/relay.env.example
-    run_cmd chmod 0640 /etc/hostgrid/relay.env.example
+if [ ! -e "$STAGE_ETC/relay.env.example" ]; then
+    run_cmd cp "$SCRIPT_DIR/systemd/relay.env.example" "$STAGE_ETC/relay.env.example"
+    run_cmd chmod 0640 "$STAGE_ETC/relay.env.example"
+    if [ -z "$DESTDIR" ]; then
+        run_cmd chown root:hostgrid "$STAGE_ETC/relay.env.example"
+    fi
+fi
+
+if [ ! -e "$STAGE_ETC/relay.env" ]; then
+    run_cmd cp "$SCRIPT_DIR/systemd/relay.env.example" "$STAGE_ETC/relay.env"
+    run_cmd chmod 0640 "$STAGE_ETC/relay.env"
+    if [ -z "$DESTDIR" ]; then
+        run_cmd chown root:hostgrid "$STAGE_ETC/relay.env"
+    fi
 fi
 
 case "$RESOLVED_INIT" in
     systemd)
-        run_cmd mkdir -p /etc/systemd/system
-        run_cmd cp "$SCRIPT_DIR/systemd/hostgrid-relay.service" /etc/systemd/system/hostgrid-relay.service
-        run_cmd chmod 0644 /etc/systemd/system/hostgrid-relay.service
-        if command -v systemctl >/dev/null 2>&1; then
+        run_cmd mkdir -p "$STAGE_SYSTEMD"
+        install_unit_with_bin_dir "$SCRIPT_DIR/systemd/hostgrid-relay.service" "$STAGE_SYSTEMD/hostgrid-relay.service" 0644
+        if [ -z "$DESTDIR" ] && command -v systemctl >/dev/null 2>&1; then
             run_cmd systemctl daemon-reload
         fi
         ;;

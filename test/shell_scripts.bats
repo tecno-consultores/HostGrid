@@ -89,22 +89,86 @@
   [[ "$output" == *'"packages"'* ]]
 }
 
-@test "scripts/backup-postgres.sh prints usage on --help and rejects invalid identifiers" {
+@test "scripts/backup-postgres.sh prints usage on --help and validates identifiers past arg check" {
   run sh scripts/backup-postgres.sh --help
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage: backup-postgres.sh"* ]]
 
-  run sh scripts/backup-postgres.sh --user "bad;user"
+  run sh scripts/backup-postgres.sh --container "hostgrid_pg" --user "bad;user"
   [ "$status" -eq 2 ]
+  [[ "$output" == *"Invalid identifier for user"* ]]
 }
 
-@test "scripts/restore-postgres.sh prints usage on --help and rejects missing --file" {
+@test "scripts/restore-postgres.sh enforces transactional restore and WORM hash verification" {
   run sh scripts/restore-postgres.sh --help
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage: restore-postgres.sh"* ]]
 
   run sh scripts/restore-postgres.sh
   [ "$status" -ne 0 ]
+
+  grep -Fq -- '--single-transaction' scripts/restore-postgres.sh
+  grep -Fq -- '--exit-on-error' scripts/restore-postgres.sh
+  grep -Fq 'prev_record_hash' scripts/restore-postgres.sh
+}
+
+@test "deploy/docker-compose.yml and syslog overlay enforce logging, limits, 96M /tmp, and pinned HEALTHCHECK Dockerfiles" {
+  [ -f deploy/docker-compose.syslog.yml ]
+  grep -Fq 'driver: syslog' deploy/docker-compose.syslog.yml
+  grep -Fq 'syslog-format: rfc5424' deploy/docker-compose.syslog.yml
+  grep -Fq 'HOSTGRID_SYSLOG_ADDRESS' deploy/docker-compose.syslog.yml
+  grep -Fq 'logging:' deploy/docker-compose.yml
+  grep -Fq 'mem_limit:' deploy/docker-compose.yml
+  grep -Fq 'pids_limit:' deploy/docker-compose.yml
+  grep -Fq '/tmp:size=96M' deploy/docker-compose.yml
+  grep -Fq '/tmp:size=96M' deploy/docker-compose.integration.yml
+
+  for df in server/Dockerfile web/Dockerfile relay/Dockerfile; do
+    grep -Fq 'HEALTHCHECK' "$df"
+    grep -Fq '@sha256:' "$df"
+  done
+}
+
+@test "deploy/install-host.sh installs relay into --destdir with custom --prefix, relay.env, and substituted ExecStart" {
+  tmproot="$(mktemp -d /tmp/hostgrid-install-test.XXXXXX)"
+  tmpbin="$(mktemp /tmp/hostgrid-relay-dummy.XXXXXX)"
+  chmod +x "$tmpbin"
+  run sh deploy/install-host.sh --role relay --binary "$tmpbin" --init systemd --prefix /opt/hostgrid --destdir "$tmproot"
+  rm -f "$tmpbin"
+  [ "$status" -eq 0 ]
+  [ -x "$tmproot/opt/hostgrid/bin/hostgrid-relay" ]
+  [ -f "$tmproot/etc/hostgrid/relay.env" ]
+  [ -f "$tmproot/etc/hostgrid/relay.env.example" ]
+  grep -Fq 'ExecStart=/opt/hostgrid/bin/hostgrid-relay' "$tmproot/etc/systemd/system/hostgrid-relay.service"
+  rm -rf "$tmproot"
+}
+
+@test "deploy/sysvinit/hostgrid-agent refuses to kill an unrelated recycled PID and ships logrotate config" {
+  [ -f deploy/logrotate/hostgrid-agent ]
+  tmppid="$(mktemp /tmp/hostgrid-pid.XXXXXX)"
+  tmplog="$(mktemp /tmp/hostgrid-log.XXXXXX)"
+  sleep 20 &
+  unrelated_pid=$!
+  printf '%s\n' "$unrelated_pid" > "$tmppid"
+  run env PIDFILE="$tmppid" DAEMON="/bin/true" LOGFILE="$tmplog" sh deploy/sysvinit/hostgrid-agent stop
+  still_alive=0
+  if kill -0 "$unrelated_pid" 2>/dev/null; then
+    still_alive=1
+    kill -TERM "$unrelated_pid" 2>/dev/null || true
+    wait "$unrelated_pid" 2>/dev/null || true
+  fi
+  rm -f "$tmppid" "$tmplog"
+  [ "$status" -eq 0 ]
+  [ "$still_alive" -eq 1 ]
+}
+
+@test "tools-packaging/build_linux_packages.sh includes conffiles, prerm, postrm, and %config(noreplace)" {
+  grep -Fq 'DEBIAN/conffiles' tools-packaging/build_linux_packages.sh
+  grep -Fq 'DEBIAN/prerm' tools-packaging/build_linux_packages.sh
+  grep -Fq 'DEBIAN/postrm' tools-packaging/build_linux_packages.sh
+  grep -Fq '%config(noreplace)' tools-packaging/build_linux_packages.sh
+  grep -Fq '%preun' tools-packaging/build_linux_packages.sh
+  grep -Fq '%postun' tools-packaging/build_linux_packages.sh
 }
 
 @test "deploy/generate-pki.sh prints usage on --help and rejects invalid --days" {

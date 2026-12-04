@@ -83,6 +83,31 @@ fi
 EOF
 }
 
+write_service_prerm() {
+    svc_name="$1"
+    out_file="$2"
+    cat <<EOF > "$out_file"
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl stop "${svc_name}.service" >/dev/null 2>&1 || true
+    systemctl disable "${svc_name}.service" >/dev/null 2>&1 || true
+elif [ -x "/etc/init.d/${svc_name}" ]; then
+    "/etc/init.d/${svc_name}" stop >/dev/null 2>&1 || true
+fi
+EOF
+}
+
+write_service_postrm() {
+    cat <<'EOF' > "$1"
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+EOF
+}
+
 write_relay_postinst() {
     cat <<'EOF' > "$1"
 #!/bin/sh
@@ -97,6 +122,11 @@ fi
 mkdir -p /etc/hostgrid /var/cache/hostgrid-relay
 chown root:hostgrid /etc/hostgrid
 chmod 0750 /etc/hostgrid
+if [ ! -e /etc/hostgrid/relay.env ] && [ -f /etc/hostgrid/relay.env.example ]; then
+    cp /etc/hostgrid/relay.env.example /etc/hostgrid/relay.env
+    chown root:hostgrid /etc/hostgrid/relay.env
+    chmod 0640 /etc/hostgrid/relay.env
+fi
 chown hostgrid:hostgrid /var/cache/hostgrid-relay
 chmod 0700 /var/cache/hostgrid-relay
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -120,9 +150,16 @@ build_deb_package() {
     if [ "$pkg_name" = "hostgrid-agent" ]; then
         cp "$ROOT_DIR/deploy/systemd/hostgrid-agent.service" "$stage/etc/systemd/system/hostgrid-agent.service"
         chmod 0644 "$stage/etc/systemd/system/hostgrid-agent.service"
-        mkdir -p "$stage/etc/init.d"
+        mkdir -p "$stage/etc/init.d" "$stage/etc/logrotate.d"
         cp "$ROOT_DIR/deploy/sysvinit/hostgrid-agent" "$stage/etc/init.d/hostgrid-agent"
         chmod 0755 "$stage/etc/init.d/hostgrid-agent"
+        cp "$ROOT_DIR/deploy/logrotate/hostgrid-agent" "$stage/etc/logrotate.d/hostgrid-agent"
+        chmod 0644 "$stage/etc/logrotate.d/hostgrid-agent"
+        cat <<'EOF' > "$stage/DEBIAN/conffiles"
+/etc/systemd/system/hostgrid-agent.service
+/etc/init.d/hostgrid-agent
+/etc/logrotate.d/hostgrid-agent
+EOF
         write_agent_postinst "$stage/DEBIAN/postinst"
         desc="HostGrid offline-first Linux security posture and governed patching agent"
     else
@@ -131,10 +168,16 @@ build_deb_package() {
         mkdir -p "$stage/etc/hostgrid"
         cp "$ROOT_DIR/deploy/systemd/relay.env.example" "$stage/etc/hostgrid/relay.env.example"
         chmod 0640 "$stage/etc/hostgrid/relay.env.example"
+        cat <<'EOF' > "$stage/DEBIAN/conffiles"
+/etc/systemd/system/hostgrid-relay.service
+/etc/hostgrid/relay.env.example
+EOF
         write_relay_postinst "$stage/DEBIAN/postinst"
         desc="HostGrid DMZ TLS 1.3/mTLS forwarding relay with signed bundle cache"
     fi
-    chmod 0755 "$stage/DEBIAN/postinst"
+    write_service_prerm "$pkg_name" "$stage/DEBIAN/prerm"
+    write_service_postrm "$stage/DEBIAN/postrm"
+    chmod 0755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/prerm" "$stage/DEBIAN/postrm"
 
     cat <<EOF > "$stage/DEBIAN/control"
 Package: $pkg_name
@@ -169,19 +212,23 @@ build_rpm_package() {
     if [ "$pkg_name" = "hostgrid-agent" ]; then
         cp "$ROOT_DIR/deploy/systemd/hostgrid-agent.service" "$src_dir/hostgrid-agent.service"
         cp "$ROOT_DIR/deploy/sysvinit/hostgrid-agent" "$src_dir/hostgrid-agent.init"
+        cp "$ROOT_DIR/deploy/logrotate/hostgrid-agent" "$src_dir/hostgrid-agent.logrotate"
         summary="HostGrid offline-first Linux security posture and governed patching agent"
         install_extra="install -D -m 0644 %{SOURCE1} %{buildroot}/etc/systemd/system/hostgrid-agent.service
-install -D -m 0755 %{SOURCE2} %{buildroot}/etc/init.d/hostgrid-agent"
+install -D -m 0755 %{SOURCE2} %{buildroot}/etc/init.d/hostgrid-agent
+install -D -m 0644 %{SOURCE3} %{buildroot}/etc/logrotate.d/hostgrid-agent"
         files_block="/usr/local/bin/hostgrid-agent
-/etc/systemd/system/hostgrid-agent.service
-/etc/init.d/hostgrid-agent"
+%config(noreplace) /etc/systemd/system/hostgrid-agent.service
+%config(noreplace) /etc/init.d/hostgrid-agent
+%config(noreplace) /etc/logrotate.d/hostgrid-agent"
         post_block="mkdir -p /etc/hostgrid /opt/hostgrid/tools
 chmod 0700 /etc/hostgrid /opt/hostgrid/tools
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi"
         sources_extra="Source1: hostgrid-agent.service
-Source2: hostgrid-agent.init"
+Source2: hostgrid-agent.init
+Source3: hostgrid-agent.logrotate"
     else
         cp "$ROOT_DIR/deploy/systemd/hostgrid-relay.service" "$src_dir/hostgrid-relay.service"
         cp "$ROOT_DIR/deploy/systemd/relay.env.example" "$src_dir/relay.env.example"
@@ -189,8 +236,8 @@ Source2: hostgrid-agent.init"
         install_extra="install -D -m 0644 %{SOURCE1} %{buildroot}/etc/systemd/system/hostgrid-relay.service
 install -D -m 0640 %{SOURCE2} %{buildroot}/etc/hostgrid/relay.env.example"
         files_block="/usr/local/bin/hostgrid-relay
-/etc/systemd/system/hostgrid-relay.service
-/etc/hostgrid/relay.env.example"
+%config(noreplace) /etc/systemd/system/hostgrid-relay.service
+%config(noreplace) /etc/hostgrid/relay.env.example"
         post_block="if ! id -u hostgrid >/dev/null 2>&1; then
     if command -v useradd >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
@@ -201,6 +248,11 @@ fi
 mkdir -p /etc/hostgrid /var/cache/hostgrid-relay
 chown root:hostgrid /etc/hostgrid
 chmod 0750 /etc/hostgrid
+if [ ! -e /etc/hostgrid/relay.env ] && [ -f /etc/hostgrid/relay.env.example ]; then
+    cp /etc/hostgrid/relay.env.example /etc/hostgrid/relay.env
+    chown root:hostgrid /etc/hostgrid/relay.env
+    chmod 0640 /etc/hostgrid/relay.env
+fi
 chown hostgrid:hostgrid /var/cache/hostgrid-relay
 chmod 0700 /var/cache/hostgrid-relay
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -236,6 +288,21 @@ $install_extra
 
 %post
 $post_block
+
+%preun
+if [ "\$1" -eq 0 ]; then
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl stop "${pkg_name}.service" >/dev/null 2>&1 || true
+        systemctl disable "${pkg_name}.service" >/dev/null 2>&1 || true
+    elif [ -x "/etc/init.d/${pkg_name}" ]; then
+        "/etc/init.d/${pkg_name}" stop >/dev/null 2>&1 || true
+    fi
+fi
+
+%postun
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
 
 %files
 $files_block

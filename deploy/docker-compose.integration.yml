@@ -3,7 +3,7 @@
 
 services:
   db:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     restart: "no"
     cpus: "2.0"
     mem_limit: 512m
@@ -98,7 +98,7 @@ services:
     pids_limit: 256
     read_only: true
     tmpfs:
-      - /tmp:size=32M,noexec,nosuid,nodev
+      - /tmp:size=96M,noexec,nosuid,nodev
       - /var/cache/nginx:size=32M,noexec,nosuid,nodev
       - /var/run:size=16M,noexec,nosuid,nodev
     security_opt:

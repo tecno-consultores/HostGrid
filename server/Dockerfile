@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 FROM sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d AS uvbin
 
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -17,7 +17,7 @@ COPY pyproject.toml uv.lock ./
 COPY app ./app
 RUN uv sync --frozen --no-dev --no-editable --no-cache
 
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
 ARG BUILD_DATE="unknown"
 ARG VERSION="0.2.0"
@@ -33,10 +33,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH" \
     HOME="/tmp"
 
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/* \
-    && addgroup --system --gid 10001 hostgrid \
+RUN addgroup --system --gid 10001 hostgrid \
     && adduser --system --uid 10001 --ingroup hostgrid --home /tmp --no-create-home hostgrid \
     && mkdir -p /var/lib/hostgrid/bundles /var/lib/hostgrid/cve-cache \
     && chown -R hostgrid:hostgrid /var/lib/hostgrid
@@ -50,5 +47,7 @@ COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 USER 10001:10001
 EXPOSE 8000 8443
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 CMD ["python3", "-m", "app.healthcheck"]
 
 CMD ["/usr/local/bin/docker-entrypoint.sh"]

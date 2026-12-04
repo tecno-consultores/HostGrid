@@ -15,6 +15,11 @@ RestartSec=15s
 UMask=0077
 ProtectHome=true
 PrivateTmp=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SyslogIdentifier=hostgrid-agent
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
