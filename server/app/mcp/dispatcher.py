@@ -62,7 +62,7 @@ async def _handle_initialize(
         {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "hostgrid-mcp", "version": "0.1.0"},
+            "serverInfo": {"name": "hostgrid-mcp", "version": "0.2.0"},
         },
     )
 
@@ -141,6 +141,24 @@ _METHOD_HANDLERS: dict[str, RpcHandler] = {
 }
 
 
+def _extract_safe_id(raw_payload: dict[str, Any]) -> str | int | None:
+    raw_id = raw_payload.get("id")
+    if isinstance(raw_id, bool):
+        return None
+    return raw_id if isinstance(raw_id, str | int) else None
+
+
+async def _dispatch_notification(
+    session: AsyncSession,
+    actor: ActorContext,
+    req: McpJsonRpcRequest,
+) -> None:
+    handler = _METHOD_HANDLERS.get(req.method)
+    if handler is not None:
+        await handler(session, actor, req)
+    return None
+
+
 async def dispatch_mcp_request(
     session: AsyncSession,
     *,
@@ -148,13 +166,16 @@ async def dispatch_mcp_request(
     raw_payload: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Validate and execute one MCP JSON-RPC 2.0 request under service-layer RBAC."""
-    raw_id = raw_payload.get("id")
-    safe_id = raw_id if isinstance(raw_id, str | int) else None
+    is_notification = "id" not in raw_payload
+    safe_id = _extract_safe_id(raw_payload)
     try:
         req = McpJsonRpcRequest.model_validate(raw_payload)
     except ValidationError as exc:
         return jsonrpc_error(safe_id, -32600, f"Invalid JSON-RPC request: {exc.errors()[0]['msg']}")
 
+    if is_notification:
+        await _dispatch_notification(session, actor, req)
+        return None
     handler = _METHOD_HANDLERS.get(req.method)
     if handler is None:
         return jsonrpc_error(req.id, -32601, f"Method not found: {req.method}")

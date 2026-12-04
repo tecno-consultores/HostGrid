@@ -12,11 +12,13 @@ from app.schemas.common import PaginatedResponse
 from app.schemas.patching import (
     PatchDecisionRequest,
     PatchDryRunSubmitRequest,
+    PatchPlanCancelRequest,
     PatchPlanCreateRequest,
     PatchPlanResponse,
     WaveHealthReportRequest,
 )
 from app.services.patching.service import (
+    cancel_patch_plan,
     create_patch_plan,
     decide_patch_plan,
     get_patch_plan,
@@ -112,6 +114,22 @@ async def plan_decision(
         payload=payload,
         settings=settings,
         step_up_code=step_up_code,
+    )
+
+
+@router.post("/plans/{plan_id}/cancel", response_model=PatchPlanResponse)
+async def cancel_plan(
+    plan_id: UUID,
+    payload: PatchPlanCancelRequest,
+    actor: UserActor,
+    session: DbSession,
+) -> PatchPlanResponse:
+    """Cancel a non-running patch plan with WORM audit rationale (operator/admin)."""
+    return await cancel_patch_plan(
+        session,
+        actor=actor,
+        plan_id=plan_id,
+        payload=payload,
     )
 
 

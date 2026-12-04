@@ -31,6 +31,7 @@ from app.schemas.patching import (
     PatchApprovalResponse,
     PatchDecisionRequest,
     PatchDryRunSubmitRequest,
+    PatchPlanCancelRequest,
     PatchPlanCreateRequest,
     PatchPlanResponse,
     WaveHealthReportRequest,
@@ -48,6 +49,7 @@ from app.services.patching.governance import (
 from app.services.patching.models import (
     ApprovalDecision,
     CanaryPolicy,
+    DryRunGateResult,
     DryRunHostOutcome,
     PatchPlanStatus,
     RepoPrecheckTarget,
@@ -194,7 +196,7 @@ def _build_initial_plan_meta(
         RepoPrecheckTarget(
             host_id=host.id,
             repo_access_ok=host.repo_access_ok,
-            gpg_verified=(host.repo_access_ok is True),
+            gpg_verified=(host.gpg_verified is not False),
         )
         for host in hosts
     ]
@@ -434,6 +436,15 @@ async def get_patch_plan(
     return await _serialize_plan(session, plan)
 
 
+def _transition_after_dry_run(plan: PatchPlan, gate: DryRunGateResult) -> None:
+    if gate.ready_for_approval:
+        validate_status_transition(PatchPlanStatus(plan.status), PatchPlanStatus.PENDING_APPROVAL)
+        plan.status = PatchPlanStatus.PENDING_APPROVAL.value
+    elif gate.failed_host_ids:
+        validate_status_transition(PatchPlanStatus(plan.status), PatchPlanStatus.FAILED_DRY_RUN)
+        plan.status = PatchPlanStatus.FAILED_DRY_RUN.value
+
+
 def _apply_dry_run_outcomes(
     plan: PatchPlan,
     outcomes: list[DryRunHostOutcome],
@@ -459,9 +470,7 @@ def _apply_dry_run_outcomes(
         "outcomes": list(outcomes_by_host.values()),
         "evaluated_at": format_rfc3339(utc_now()),
     }
-    if gate.ready_for_approval:
-        validate_status_transition(PatchPlanStatus(plan.status), PatchPlanStatus.PENDING_APPROVAL)
-        plan.status = PatchPlanStatus.PENDING_APPROVAL.value
+    _transition_after_dry_run(plan, gate)
     plan.dry_run_report_json = meta
     plan.updated_at = utc_now()
     return gate.ready_for_approval, meta["dry_run"]
@@ -600,6 +609,40 @@ async def decide_patch_plan(
     return await _serialize_plan(session, plan)
 
 
+async def cancel_patch_plan(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    plan_id: UUID,
+    payload: PatchPlanCancelRequest,
+) -> PatchPlanResponse:
+    """Cancel a non-running patch plan (DRY_RUN_READY, PENDING_APPROVAL, or APPROVED)."""
+    require_roles(actor, OPERATOR_OR_ADMIN)
+    plan = await _load_plan_or_404(session, plan_id, for_update=True)
+    previous_status = PatchPlanStatus(plan.status)
+    validate_status_transition(previous_status, PatchPlanStatus.CANCELLED)
+    meta = _parse_plan_meta(plan)
+    meta["cancellation"] = {
+        "rationale": payload.rationale,
+        "cancelled_by": actor.username,
+        "cancelled_at": format_rfc3339(utc_now()),
+    }
+    plan.status = PatchPlanStatus.CANCELLED.value
+    plan.dry_run_report_json = meta
+    plan.updated_at = utc_now()
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="patch_plan.cancelled",
+        resource_type="patch_plan",
+        resource_id=str(plan.id),
+        details={"previous_status": previous_status.value, "rationale": payload.rationale},
+    )
+    await session.commit()
+    return await _serialize_plan(session, plan)
+
+
 async def start_canary_execution(
     session: AsyncSession,
     *,
@@ -681,6 +724,38 @@ def _advance_plan_after_wave(
     return "patch_plan.wave_advanced", False
 
 
+def _validate_wave_report_scope(
+    meta: dict[str, Any],
+    payload: WaveHealthReportRequest,
+) -> None:
+    active_wave = meta.get("active_wave_number")
+    if active_wave is not None and payload.wave_number != active_wave:
+        raise DomainError(
+            status_code=409,
+            title="Wave Mismatch",
+            detail=(
+                f"Expected health report for active wave {active_wave}, "
+                f"got {payload.wave_number}."
+            ),
+            error_type="urn:hostgrid:error:wave_mismatch",
+        )
+    wave_obj = _find_active_wave(meta)
+    if wave_obj is None:
+        return
+    expected_hosts = len(wave_obj.get("host_ids", []))
+    reported_hosts = payload.healthy_hosts + payload.failed_hosts + payload.unreachable_hosts
+    if reported_hosts != expected_hosts:
+        raise DomainError(
+            status_code=422,
+            title="Wave Host Count Mismatch",
+            detail=(
+                f"Wave {payload.wave_number} expects {expected_hosts} total hosts, "
+                f"got {reported_hosts}."
+            ),
+            error_type="urn:hostgrid:error:wave_count_mismatch",
+        )
+
+
 async def report_wave_health(
     session: AsyncSession,
     *,
@@ -705,17 +780,7 @@ async def report_wave_health(
             error_type="urn:hostgrid:error:invalid_patch_transition",
         )
     meta = _parse_plan_meta(plan)
-    active_wave = meta.get("active_wave_number")
-    if active_wave is not None and payload.wave_number != active_wave:
-        raise DomainError(
-            status_code=409,
-            title="Wave Mismatch",
-            detail=(
-                f"Expected health report for active wave {active_wave}, "
-                f"got {payload.wave_number}."
-            ),
-            error_type="urn:hostgrid:error:wave_mismatch",
-        )
+    _validate_wave_report_scope(meta, payload)
     report = WaveHealthReport(
         healthy_hosts=payload.healthy_hosts,
         failed_hosts=payload.failed_hosts,

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,11 +25,13 @@ from app.core.security import (
     utc_now,
 )
 from app.db.models import EnrollmentToken, Host
+from app.schemas.common import PaginatedResponse
 from app.schemas.enrollment import (
     AgentRotateCredentialResponse,
     EnrollmentRegisterRequest,
     EnrollmentRegisterResponse,
     EnrollmentTokenCreateRequest,
+    EnrollmentTokenListItem,
     EnrollmentTokenResponse,
     HeartbeatRequest,
     HeartbeatResponse,
@@ -46,6 +49,86 @@ def _is_expired(expires_at_dt: datetime) -> bool:
         else expires_at_dt.replace(tzinfo=UTC)
     )
     return normalized <= utc_now()
+
+
+def _token_status(record: EnrollmentToken) -> Literal["active", "used", "expired"]:
+    if record.used_at is not None:
+        return "used"
+    if _is_expired(record.expires_at):
+        return "expired"
+    return "active"
+
+
+def _serialize_token_item(record: EnrollmentToken) -> EnrollmentTokenListItem:
+    return EnrollmentTokenListItem(
+        id=record.id,
+        label=record.label,
+        environment=record.environment,  # type: ignore[arg-type]
+        created_by=record.created_by,
+        expires_at=format_rfc3339(record.expires_at),
+        used_at=format_rfc3339(record.used_at) if record.used_at is not None else None,
+        used_by_host_id=record.used_by_host_id,
+        status=_token_status(record),
+        created_at=format_rfc3339(record.created_at),
+    )
+
+
+async def list_enrollment_tokens(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    limit: int = 50,
+    offset: int = 0,
+) -> PaginatedResponse[EnrollmentTokenListItem]:
+    """List enrollment token metadata without exposing secrets (operator/admin)."""
+    require_roles(actor, OPERATOR_OR_ADMIN)
+    total = int((await session.execute(select(func.count(EnrollmentToken.id)))).scalar_one())
+    rows = (
+        await session.execute(
+            select(EnrollmentToken)
+            .order_by(desc(EnrollmentToken.created_at))
+            .limit(limit)
+            .offset(offset)
+        )
+    ).scalars().all()
+    return PaginatedResponse(
+        items=[_serialize_token_item(row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+async def delete_enrollment_token(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    token_id: UUID,
+) -> None:
+    """Revoke and delete an enrollment token (operator/admin, WORM)."""
+    require_roles(actor, OPERATOR_OR_ADMIN)
+    record = (
+        await session.execute(select(EnrollmentToken).where(EnrollmentToken.id == token_id))
+    ).scalar_one_or_none()
+    if record is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Enrollment token not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    label = record.label
+    await session.delete(record)
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="enrollment_token.revoked",
+        resource_type="enrollment_token",
+        resource_id=str(token_id),
+        details={"label": label},
+    )
+    await session.commit()
 
 
 async def create_enrollment_token(

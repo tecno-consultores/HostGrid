@@ -90,7 +90,7 @@ class ExportReportArgs(StrictBaseModel):
     """Arguments for export_host_report MCP tool."""
 
     host_id: UUID
-    report_format: Literal["json", "sarif", "markdown"] = "json"
+    report_format: Literal["json", "sarif", "markdown", "html"] = "json"
 
 
 class ListEolArgs(StrictBaseModel):

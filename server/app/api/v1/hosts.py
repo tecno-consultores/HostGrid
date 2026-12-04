@@ -5,26 +5,32 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body, Query, Response, status
 
 from app.api.deps import DbSession, UserActor
 from app.schemas.common import PaginatedResponse
 from app.schemas.enrollment import HostCredentialRevokeRequest, HostCredentialRevokeResponse
-from app.schemas.host import HostDetailResponse, HostListItem
+from app.schemas.host import (
+    HostDetailResponse,
+    HostListResponse,
+    HostUpdateRequest,
+)
 from app.schemas.snapshot import PackageRecordResponse, SnapshotSummaryResponse
 from app.services.enrollment_service import revoke_host_credential
 from app.services.host_service import (
     HostFilterParams,
+    delete_host,
     get_host_detail,
     list_host_snapshots,
     list_hosts,
     list_snapshot_packages,
+    update_host,
 )
 
 router = APIRouter(prefix="/hosts", tags=["hosts"])
 
 
-@router.get("", response_model=PaginatedResponse[HostListItem])
+@router.get("", response_model=HostListResponse)
 async def get_hosts(
     actor: UserActor,
     session: DbSession,
@@ -35,8 +41,8 @@ async def get_hosts(
     repo_access_ok: Annotated[bool | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
-) -> PaginatedResponse[HostListItem]:
-    """List fleet servers with optional filtering."""
+) -> HostListResponse:
+    """List fleet servers with optional filtering and full-fleet SQL KPI summary."""
     filters = HostFilterParams(
         search=search,
         os_family=os_family,
@@ -57,6 +63,28 @@ async def host_detail(
 ) -> HostDetailResponse:
     """Get single host details including Capability Probe."""
     return await get_host_detail(session, actor=actor, host_id=host_id)
+
+
+@router.patch("/{host_id}", response_model=HostDetailResponse)
+async def modify_host(
+    host_id: UUID,
+    payload: HostUpdateRequest,
+    actor: UserActor,
+    session: DbSession,
+) -> HostDetailResponse:
+    """Update host inventory metadata (operator/admin)."""
+    return await update_host(session, actor=actor, host_id=host_id, payload=payload)
+
+
+@router.delete("/{host_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_host(
+    host_id: UUID,
+    actor: UserActor,
+    session: DbSession,
+) -> Response:
+    """Delete a host and dependent telemetry records (admin only)."""
+    await delete_host(session, actor=actor, host_id=host_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{host_id}/snapshots", response_model=PaginatedResponse[SnapshotSummaryResponse])

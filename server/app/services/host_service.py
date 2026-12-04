@@ -6,20 +6,44 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import case, delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import DomainError
-from app.core.rbac import ALL_USER_ROLES, ActorContext, require_roles
+from app.core.rbac import (
+    ADMIN_ONLY,
+    ALL_USER_ROLES,
+    OPERATOR_OR_ADMIN,
+    ActorContext,
+    require_roles,
+)
 from app.core.security import format_rfc3339
-from app.db.models import AuditLog, Finding, Host, Snapshot, SnapshotPackage
+from app.db.models import (
+    AuditLog,
+    EnrollmentToken,
+    Finding,
+    Host,
+    HostCveMatch,
+    Snapshot,
+    SnapshotDriftItem,
+    SnapshotPackage,
+)
 from app.schemas.common import PaginatedResponse
-from app.schemas.host import AuditLogItem, FindingResponse, HostDetailResponse, HostListItem
+from app.schemas.host import (
+    AuditLogItem,
+    FindingResponse,
+    FleetKpiSummary,
+    HostDetailResponse,
+    HostListItem,
+    HostListResponse,
+    HostUpdateRequest,
+)
 from app.schemas.snapshot import PackageRecordResponse, SnapshotSummaryResponse
 from app.services.drift.engine import get_snapshot_drift
+from app.services.eol.service import _rescore_snapshot_existing_findings
 from app.services.normalizer.scoring import build_sarif_report
 from app.services.reporting import render_html_report, render_markdown_report
-from app.services.worm import serialize_audit_log
+from app.services.worm import append_audit_log, serialize_audit_log
 
 
 @dataclass(frozen=True)
@@ -50,6 +74,7 @@ def _serialize_host_list_item(host: Host) -> HostListItem:
         eol_status=host.eol_status,
         eol_date=host.eol_date.isoformat() if host.eol_date is not None else None,
         repo_access_ok=host.repo_access_ok,
+        gpg_verified=host.gpg_verified,
         last_hardening_index=host.last_hardening_index,
         last_hardening_delta=host.last_hardening_delta,
         last_lynis_version=host.last_lynis_version,
@@ -81,6 +106,10 @@ def _serialize_finding(row: Finding) -> FindingResponse:
     )
 
 
+def _escape_ilike(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _build_host_filters(filters: HostFilterParams) -> list[Any]:
     exact_pairs: tuple[tuple[str | None, Any], ...] = (
         (filters.os_family, Host.os_family),
@@ -91,10 +120,35 @@ def _build_host_filters(filters: HostFilterParams) -> list[Any]:
         column == value.strip().lower() for value, column in exact_pairs if value
     ]
     if filters.search:
-        clauses.append(Host.hostname.ilike(f"%{filters.search.strip()}%"))
+        escaped = _escape_ilike(filters.search.strip())
+        clauses.append(Host.hostname.ilike(f"%{escaped}%", escape="\\"))
     if filters.repo_access_ok is not None:
         clauses.append(Host.repo_access_ok.is_(filters.repo_access_ok))
     return clauses
+
+
+async def _compute_fleet_summary(
+    session: AsyncSession,
+    clauses: list[Any],
+) -> FleetKpiSummary:
+    agg_row = (
+        await session.execute(
+            select(
+                func.count(Host.id),
+                func.coalesce(func.sum(case((Host.eol_status == "eol", 1), else_=0)), 0),
+                func.coalesce(func.sum(Host.critical_cves_count), 0),
+                func.avg(Host.last_hardening_index),
+            ).where(*clauses)
+        )
+    ).one()
+    avg_raw = agg_row[3]
+    avg_val = round(float(avg_raw), 1) if avg_raw is not None else None
+    return FleetKpiSummary(
+        total_hosts=int(agg_row[0] or 0),
+        eol_hosts=int(agg_row[1] or 0),
+        total_critical_cves=int(agg_row[2] or 0),
+        avg_hardening_index=avg_val,
+    )
 
 
 async def list_hosts(
@@ -102,13 +156,11 @@ async def list_hosts(
     *,
     actor: ActorContext,
     filters: HostFilterParams,
-) -> PaginatedResponse[HostListItem]:
-    """List monitored hosts with optional filtering and pagination."""
+) -> HostListResponse:
+    """List monitored hosts with optional filtering, pagination, and full-fleet SQL KPIs."""
     require_roles(actor, ALL_USER_ROLES)
     clauses = _build_host_filters(filters)
-    total = int(
-        (await session.execute(select(func.count(Host.id)).where(*clauses))).scalar_one()
-    )
+    summary = await _compute_fleet_summary(session, clauses)
     rows = (
         await session.execute(
             select(Host)
@@ -118,12 +170,138 @@ async def list_hosts(
             .offset(filters.offset)
         )
     ).scalars().all()
-    return PaginatedResponse(
+    return HostListResponse(
         items=[_serialize_host_list_item(host) for host in rows],
-        total=total,
+        total=summary.total_hosts,
         limit=filters.limit,
         offset=filters.offset,
+        summary=summary,
     )
+
+
+def _apply_host_update_fields(host: Host, payload: HostUpdateRequest) -> tuple[list[str], bool]:
+    changed: list[str] = []
+    env_changed = False
+    if payload.hostname is not None and payload.hostname != host.hostname:
+        host.hostname = payload.hostname
+        changed.append("hostname")
+    if payload.environment is not None and payload.environment != host.environment:
+        host.environment = payload.environment
+        changed.append("environment")
+        env_changed = True
+    if (
+        payload.connectivity_mode is not None
+        and payload.connectivity_mode != host.connectivity_mode
+    ):
+        host.connectivity_mode = payload.connectivity_mode
+        changed.append("connectivity_mode")
+    return changed, env_changed
+
+
+async def update_host(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    host_id: UUID,
+    payload: HostUpdateRequest,
+) -> HostDetailResponse:
+    """Update host inventory metadata (operator/admin) and rescore if environment changes."""
+    require_roles(actor, OPERATOR_OR_ADMIN)
+    host = (await session.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
+    if host is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Host not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    changed, env_changed = _apply_host_update_fields(host, payload)
+    if env_changed:
+        latest = (
+            await session.execute(
+                select(Snapshot)
+                .where(Snapshot.host_id == host.id)
+                .order_by(desc(Snapshot.ingested_at), desc(Snapshot.id))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest is not None:
+            await _rescore_snapshot_existing_findings(
+                session, host, latest, is_eol=(host.eol_status == "eol")
+            )
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="host.updated",
+        resource_type="host",
+        resource_id=str(host.id),
+        details={"hostname": host.hostname, "changed_fields": changed},
+    )
+    await session.commit()
+    return await get_host_detail(session, actor=actor, host_id=host.id)
+
+
+async def _purge_host_snapshots(session: AsyncSession, host_id: UUID) -> None:
+    snap_ids = list(
+        (await session.execute(select(Snapshot.id).where(Snapshot.host_id == host_id)))
+        .scalars()
+        .all()
+    )
+    if not snap_ids:
+        return
+    await session.execute(
+        delete(SnapshotDriftItem).where(
+            or_(
+                SnapshotDriftItem.snapshot_id.in_(snap_ids),
+                SnapshotDriftItem.previous_snapshot_id.in_(snap_ids),
+            )
+        )
+    )
+    await session.execute(delete(SnapshotPackage).where(SnapshotPackage.snapshot_id.in_(snap_ids)))
+    await session.execute(
+        update(Snapshot).where(Snapshot.host_id == host_id).values(previous_snapshot_id=None)
+    )
+    await session.flush()
+    await session.execute(delete(Snapshot).where(Snapshot.host_id == host_id))
+
+
+async def delete_host(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    host_id: UUID,
+) -> None:
+    """Remove a host and all dependent snapshots/findings safely (admin only, WORM)."""
+    require_roles(actor, ADMIN_ONLY)
+    host = (await session.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
+    if host is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Host not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    hostname = host.hostname
+    await session.execute(
+        update(EnrollmentToken)
+        .where(EnrollmentToken.used_by_host_id == host_id)
+        .values(used_by_host_id=None)
+    )
+    await session.execute(delete(HostCveMatch).where(HostCveMatch.host_id == host_id))
+    await session.execute(delete(Finding).where(Finding.host_id == host_id))
+    await _purge_host_snapshots(session, host_id)
+    await session.delete(host)
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="host.deleted",
+        resource_type="host",
+        resource_id=str(host_id),
+        details={"hostname": hostname},
+    )
+    await session.commit()
 
 
 async def get_host_detail(
@@ -270,7 +448,8 @@ async def list_snapshot_packages(
     require_roles(actor, ALL_USER_ROLES)
     clauses: list[Any] = [SnapshotPackage.snapshot_id == snapshot_id]
     if search:
-        clauses.append(SnapshotPackage.name.ilike(f"%{search.strip()}%"))
+        escaped = _escape_ilike(search.strip())
+        clauses.append(SnapshotPackage.name.ilike(f"%{escaped}%", escape="\\"))
     total = int(
         (
             await session.execute(select(func.count(SnapshotPackage.id)).where(*clauses))

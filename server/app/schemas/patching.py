@@ -81,6 +81,20 @@ class PatchDecisionRequest(StrictBaseModel):
         return sanitize_single_line(value).strip()
 
 
+class PatchPlanCancelRequest(StrictBaseModel):
+    """Operator/admin rationale to cancel a non-running patch plan."""
+
+    rationale: str = Field(min_length=3, max_length=1000)
+
+    @field_validator("rationale")
+    @classmethod
+    def _clean_rationale(cls, value: str) -> str:
+        cleaned = sanitize_single_line(value).strip()
+        if len(cleaned) < 3:
+            raise ValueError("Cancellation rationale must be at least 3 visible characters.")
+        return cleaned
+
+
 class WaveHealthReportRequest(StrictBaseModel):
     """Safe Mode health telemetry for an active rollout wave."""
 

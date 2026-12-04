@@ -10,22 +10,35 @@ import re
 import tarfile
 import tempfile
 from pathlib import Path
+from uuid import UUID
 
-from sqlalchemy import Select, case, desc, select
+from sqlalchemy import Select, case, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import DomainError
-from app.core.rbac import ALL_USER_ROLES, OPERATOR_OR_ADMIN, ActorContext, require_roles
+from app.core.rbac import (
+    ADMIN_ONLY,
+    ALL_USER_ROLES,
+    OPERATOR_OR_ADMIN,
+    ActorContext,
+    require_roles,
+)
 from app.core.security import (
     canonical_json_bytes,
+    format_rfc3339,
     sha256_hex,
     sign_ed25519_b64,
     utc_now,
     verify_ed25519_b64,
 )
 from app.db.models import ToolBundle
-from app.schemas.host import ToolBundleManifestResponse
+from app.schemas.common import PaginatedResponse
+from app.schemas.host import (
+    ToolBundleListItem,
+    ToolBundleManifestResponse,
+    ToolBundleUpdateRequest,
+)
 from app.services.worm import append_audit_log
 
 _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
@@ -387,6 +400,87 @@ def _to_manifest_response(bundle: ToolBundle) -> ToolBundleManifestResponse:
         signature_b64=bundle.signature_b64,
         download_url=download_url,
     )
+
+
+def _to_bundle_list_item(bundle: ToolBundle) -> ToolBundleListItem:
+    base_url = f"/api/v1/bundles/{bundle.tool_name}/{bundle.version}/download"
+    download_url = base_url if bundle.arch == "noarch" else f"{base_url}?arch={bundle.arch}"
+    return ToolBundleListItem(
+        id=bundle.id,
+        tool_name=bundle.tool_name,
+        version=bundle.version,
+        arch=bundle.arch,
+        filename=bundle.filename,
+        sha256=bundle.sha256,
+        size_bytes=bundle.size_bytes,
+        is_active=bundle.is_active,
+        published_at=format_rfc3339(bundle.published_at),
+        download_url=download_url,
+    )
+
+
+async def list_tool_bundles(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    limit: int = 50,
+    offset: int = 0,
+) -> PaginatedResponse[ToolBundleListItem]:
+    """List registered portable tool bundles ordered newest first (viewer+)."""
+    require_roles(actor, ALL_USER_ROLES)
+    total = int((await session.execute(select(func.count(ToolBundle.id)))).scalar_one())
+    rows = (
+        await session.execute(
+            select(ToolBundle)
+            .order_by(desc(ToolBundle.published_at), ToolBundle.tool_name.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+    ).scalars().all()
+    return PaginatedResponse(
+        items=[_to_bundle_list_item(row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+async def update_tool_bundle(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    bundle_id: UUID,
+    payload: ToolBundleUpdateRequest,
+) -> ToolBundleListItem:
+    """Activate or deactivate a registered portable tool bundle (admin only, WORM)."""
+    require_roles(actor, ADMIN_ONLY)
+    bundle = (
+        await session.execute(select(ToolBundle).where(ToolBundle.id == bundle_id))
+    ).scalar_one_or_none()
+    if bundle is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Tool bundle not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    bundle.is_active = payload.is_active
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="tool_bundle.updated",
+        resource_type="tool_bundle",
+        resource_id=str(bundle.id),
+        details={
+            "tool_name": bundle.tool_name,
+            "version": bundle.version,
+            "arch": bundle.arch,
+            "is_active": bundle.is_active,
+        },
+    )
+    await session.commit()
+    return _to_bundle_list_item(bundle)
 
 
 async def get_tool_bundle_manifest(

@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, File, Form, Query, UploadFile, status
 from fastapi.responses import FileResponse
 
 from app.api.deps import AppSettings, DbSession, UserActor, UserOrAgentActor
 from app.core.errors import DomainError
-from app.schemas.host import ToolBundleManifestResponse
+from app.schemas.common import PaginatedResponse
+from app.schemas.host import (
+    ToolBundleListItem,
+    ToolBundleManifestResponse,
+    ToolBundleUpdateRequest,
+)
 from app.services.artifacts.tool_bundles import (
     MAX_TOOL_BUNDLE_BYTES,
     get_tool_bundle_file,
     get_tool_bundle_manifest,
+    list_tool_bundles,
     register_tool_bundle,
+    update_tool_bundle,
 )
 
 router = APIRouter(prefix="/bundles", tags=["bundles"])
@@ -37,6 +45,28 @@ async def _read_tool_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+@router.get("", response_model=PaginatedResponse[ToolBundleListItem])
+async def get_tool_bundles(
+    actor: UserActor,
+    session: DbSession,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> PaginatedResponse[ToolBundleListItem]:
+    """List registered portable tool bundles (viewer+)."""
+    return await list_tool_bundles(session, actor=actor, limit=limit, offset=offset)
+
+
+@router.patch("/{bundle_id}", response_model=ToolBundleListItem)
+async def modify_tool_bundle(
+    bundle_id: UUID,
+    payload: ToolBundleUpdateRequest,
+    actor: UserActor,
+    session: DbSession,
+) -> ToolBundleListItem:
+    """Activate or deactivate a registered portable tool bundle (admin only)."""
+    return await update_tool_bundle(session, actor=actor, bundle_id=bundle_id, payload=payload)
 
 
 @router.post(

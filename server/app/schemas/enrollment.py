@@ -39,6 +39,20 @@ class EnrollmentTokenResponse(StrictBaseModel):
     expires_at: str
 
 
+class EnrollmentTokenListItem(StrictBaseModel):
+    """Metadata view for an enrollment token (never exposes plaintext or hash)."""
+
+    id: UUID
+    label: str
+    environment: EnvironmentType
+    created_by: UUID
+    expires_at: str
+    used_at: str | None
+    used_by_host_id: UUID | None
+    status: Literal["active", "used", "expired"]
+    created_at: str
+
+
 class EnrollmentRegisterRequest(StrictBaseModel):
     """Agent registration payload using a single-use enrollment token."""
 

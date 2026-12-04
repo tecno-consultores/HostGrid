@@ -142,10 +142,11 @@ lint-server: ## Ejecuta ruff y mypy --strict sobre el backend Python
 			set -eu; \
 			mkdir -p /tmp/srv_work && cp /src/pyproject.toml /src/uv.lock /tmp/srv_work/ && cp -r /src/app /tmp/srv_work/; \
 			cd /tmp/srv_work && uv sync --frozen --all-extras --no-install-project -q; \
-			PYTHONPATH=/src /tmp/qa-venv/bin/ruff check --cache-dir=/tmp/ruff-cache /src/app /src/tests; \
-			PYTHONPATH=/src /tmp/qa-venv/bin/mypy --strict --cache-dir=/tmp/mypy /src/app /src/tests'
+			PYTHONPATH=/src /tmp/qa-venv/bin/ruff check --cache-dir=/tmp/ruff-cache /src/app /src/tests /src/mutmut_gates.py; \
+			PYTHONPATH=/src /tmp/qa-venv/bin/mypy --strict --cache-dir=/tmp/mypy /src/app /src/tests /src/mutmut_gates.py'
 
 test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
+	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e UV_CACHE_DIR=/tmp/uv-cache \
@@ -153,12 +154,13 @@ test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
 		-e COVERAGE_FILE=/tmp/.coverage \
 		-e PYTHONDONTWRITEBYTECODE=1 \
 		-v "$(SERVER_DIR):/src:ro" \
+		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /src \
 		"$(PY_UV_IMAGE)" bash -c '\
 			set -eu; \
 			mkdir -p /tmp/srv_work && cp /src/pyproject.toml /src/uv.lock /tmp/srv_work/ && cp -r /src/app /tmp/srv_work/; \
 			cd /tmp/srv_work && uv sync --frozen --all-extras --no-install-project -q; \
-			cd /src && PYTHONPATH=/src /tmp/qa-venv/bin/pytest -o cache_dir=/tmp/pytest-cache'
+			cd /src && PYTHONPATH=/src /tmp/qa-venv/bin/pytest -o cache_dir=/tmp/pytest-cache --cov-report=xml:/coverage/server-coverage.xml'
 
 lint-shell: ## Valida scripts POSIX (-s sh) y Bash (-s bash) con shellcheck
 	@posix_scripts=""; \
@@ -381,13 +383,18 @@ qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 90 api && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs
 
-qa-mutation: ## Compuerta QA-11X L08 (mutación Mutmut en backend / Stryker en web)
-	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
+qa-mutation: ## Compuerta QA-11X L08 (mutación real Mutmut MSI >= 80% en motores críticos del backend)
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
+		-e UV_CACHE_DIR=/tmp/uv-cache \
+		-e UV_PROJECT_ENVIRONMENT=/tmp/qa-venv \
 		-e PYTHONDONTWRITEBYTECODE=1 \
-		-v "$(CURDIR):/app:ro" \
-		-w /app/server \
-		"$(PY_UV_IMAGE)" python3 mutmut_gates.py --check-self
+		-v "$(SERVER_DIR):/src:ro" \
+		"$(PY_UV_IMAGE)" bash -c '\
+			set -eu; \
+			mkdir -p /tmp/mut_work && cp -r /src/pyproject.toml /src/uv.lock /src/mutmut_gates.py /src/app /src/tests /tmp/mut_work/; \
+			cd /tmp/mut_work && uv sync --frozen --all-extras --no-install-project -q; \
+			MUTMUT_BIN=/tmp/qa-venv/bin/mutmut /tmp/qa-venv/bin/python /tmp/mut_work/mutmut_gates.py'
 
 qa-dast: ## Compuerta QA-11X L11 (OWASP ZAP OpenAPI + baseline contra Control Plane efímero)
 	@mkdir -p "$(CURDIR)/reports"

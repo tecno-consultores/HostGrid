@@ -27,11 +27,19 @@ ALLOWED_TRANSITIONS: dict[PatchPlanStatus, frozenset[PatchPlanStatus]] = {
     PatchPlanStatus.REPO_PRECHECK: frozenset(
         {PatchPlanStatus.FAILED_PRECHECK, PatchPlanStatus.DRY_RUN_READY}
     ),
-    PatchPlanStatus.DRY_RUN_READY: frozenset({PatchPlanStatus.PENDING_APPROVAL}),
-    PatchPlanStatus.PENDING_APPROVAL: frozenset(
-        {PatchPlanStatus.APPROVED, PatchPlanStatus.REJECTED}
+    PatchPlanStatus.DRY_RUN_READY: frozenset(
+        {
+            PatchPlanStatus.PENDING_APPROVAL,
+            PatchPlanStatus.FAILED_DRY_RUN,
+            PatchPlanStatus.CANCELLED,
+        }
     ),
-    PatchPlanStatus.APPROVED: frozenset({PatchPlanStatus.CANARY_WAVE}),
+    PatchPlanStatus.PENDING_APPROVAL: frozenset(
+        {PatchPlanStatus.APPROVED, PatchPlanStatus.REJECTED, PatchPlanStatus.CANCELLED}
+    ),
+    PatchPlanStatus.APPROVED: frozenset(
+        {PatchPlanStatus.CANARY_WAVE, PatchPlanStatus.CANCELLED}
+    ),
     PatchPlanStatus.CANARY_WAVE: frozenset(
         {PatchPlanStatus.ROLLOUT_IN_PROGRESS, PatchPlanStatus.ROLLED_BACK}
     ),
@@ -39,7 +47,9 @@ ALLOWED_TRANSITIONS: dict[PatchPlanStatus, frozenset[PatchPlanStatus]] = {
         {PatchPlanStatus.COMPLETED, PatchPlanStatus.ROLLED_BACK}
     ),
     PatchPlanStatus.FAILED_PRECHECK: frozenset(),
+    PatchPlanStatus.FAILED_DRY_RUN: frozenset(),
     PatchPlanStatus.REJECTED: frozenset(),
+    PatchPlanStatus.CANCELLED: frozenset(),
     PatchPlanStatus.ROLLED_BACK: frozenset(),
     PatchPlanStatus.COMPLETED: frozenset(),
 }

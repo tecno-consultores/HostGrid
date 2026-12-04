@@ -134,6 +134,11 @@ def test_distro_backport_version_comparison() -> None:
 
 def test_contextual_scoring_dedup_and_sarif() -> None:
     """Verify contextual risk modifiers, severity elevation, deduplication, and SARIF output."""
+    from app.core.security import sha256_hex
+
+    assert compute_fingerprint("  CVE_Engine ", " CVE ", " CVE-1 ", " pkg ") == sha256_hex(
+        "cve_engine|cve|CVE-1|pkg"
+    )
     base = NormalizedFinding(
         fingerprint=compute_fingerprint("cve_engine", "cve", "CVE-2024-6387", "openssh-server"),
         rule_id="CVE-2024-6387",
@@ -147,7 +152,7 @@ def test_contextual_scoring_dedup_and_sarif() -> None:
         remediation="Upgrade openssh-server",
         reference_ids=["CVE-2024-6387"],
         exposed_wildcard=True,
-        exposed_ports=["0.0.0.0:22"],
+        exposed_ports=["0.0.0.0:22", "0.0.0.0:80", "0.0.0.0:443", "0.0.0.0:8080"],
         cvss_score=8.1,
     )
     loopback_item = NormalizedFinding(
@@ -164,12 +169,43 @@ def test_contextual_scoring_dedup_and_sarif() -> None:
         loopback_only=True,
     )
     ctx = ScoringContext(is_eol=True, environment="prod")
-    scored_list = deduplicate_and_score([loopback_item, base], ctx)
+    scored_list = deduplicate_and_score([base, loopback_item], ctx)
     assert len(scored_list) == 1
     assert scored_list[0].severity == "critical"
     assert scored_list[0].contextual_score == 100.0
+    assert scored_list[0].contextual_factors == [
+        "base_severity:high",
+        "base_cvss:8.1",
+        "exposed_wildcard_socket:0.0.0.0:22,0.0.0.0:80,0.0.0.0:443(+15)",
+        "host_eol(+12)",
+        "environment:prod(+10)",
+    ]
 
-    medium_elevated = score_finding(
+    # Exact boundaries: 0.0 floor, 70.0 high, 85.0 critical, dmz, unknown severity
+    clamped_zero = score_finding(
+        NormalizedFinding(
+            fingerprint="a" * 64,
+            rule_id="INFO-1",
+            source_tool="native_net",
+            category="network",
+            base_severity="info",
+            confidence="low",
+            title="Info loopback",
+            description="Test",
+            evidence={},
+            remediation="None",
+            loopback_only=True,
+        ),
+        ScoringContext(is_eol=False, environment="dev"),
+    )
+    assert clamped_zero.contextual_score == 0.0
+    assert clamped_zero.severity == "info"
+    assert clamped_zero.contextual_factors == [
+        "base_severity:info",
+        "loopback_only_socket(-10)",
+    ]
+
+    dmz_medium = score_finding(
         NormalizedFinding(
             fingerprint="b" * 64,
             rule_id="NET-1",
@@ -183,10 +219,66 @@ def test_contextual_scoring_dedup_and_sarif() -> None:
             remediation="Fix",
             exposed_wildcard=True,
         ),
-        ScoringContext(is_eol=True, environment="dev"),
+        ScoringContext(is_eol=False, environment="dmz"),
     )
-    assert medium_elevated.severity == "high"
-    assert medium_elevated.contextual_score == 72.0
+    assert dmz_medium.contextual_score == 70.0
+    assert dmz_medium.severity == "high"
+    assert dmz_medium.contextual_factors == [
+        "base_severity:medium",
+        "exposed_wildcard_socket:wildcard(+15)",
+        "environment:dmz(+10)",
+    ]
+
+    plain_crit = score_finding(
+        NormalizedFinding(
+            fingerprint="c" * 64,
+            rule_id="CRIT-1",
+            source_tool="cve_engine",
+            category="cve",
+            base_severity="critical",
+            confidence="high",
+            title="Crit",
+            description="Test",
+            evidence={},
+            remediation="Fix",
+        ),
+        ScoringContext(is_eol=False, environment="dev"),
+    )
+    assert plain_crit.contextual_score == 85.0
+    assert plain_crit.severity == "critical"
+
+    unknown_sev = score_finding(
+        NormalizedFinding(
+            fingerprint="d" * 64,
+            rule_id="UNK-1",
+            source_tool="custom",
+            category="other",
+            base_severity="custom_unknown",
+            confidence="low",
+            title="Unk",
+            description="Test",
+            evidence={},
+            remediation="Fix",
+        ),
+        ScoringContext(is_eol=False, environment="dev"),
+    )
+    assert unknown_sev.contextual_score == 22.0
+    assert unknown_sev.severity == "custom_unknown"
+
+    # Tie-break ordering: same score sorts ascending by fingerprint
+    tie_list = deduplicate_and_score(
+        [unknown_sev.finding, clamped_zero.finding],
+        ScoringContext(False, "dev"),
+    )
+    assert [s.finding.fingerprint for s in tie_list] == ["d" * 64, "a" * 64]
+    tie_same = deduplicate_and_score(
+        [
+            NormalizedFinding("z" * 64, "R", "t", "c", "low", "low", "t", "d", {}, "r"),
+            NormalizedFinding("a" * 64, "R", "t", "c", "low", "low", "t", "d", {}, "r"),
+        ],
+        ScoringContext(False, "dev"),
+    )
+    assert [s.finding.fingerprint for s in tie_same] == ["a" * 64, "z" * 64]
 
     sarif = build_sarif_report(
         host_name="srv-01",
@@ -204,12 +296,70 @@ def test_contextual_scoring_dedup_and_sarif() -> None:
                 "contextual_score": 100.0,
                 "contextual_factors": ["host_eol(+12)"],
                 "reference_ids": ["CVE-2024-6387"],
+                "evidence": {"pkg": "openssh"},
+            },
+            {
+                "source_tool": "native_net",
+                "rule_id": "NET-2",
+                "title": "Medium warn",
+                "description": "Desc",
+                "remediation": "Close",
+                "severity": "medium",
+                "fingerprint": "e" * 64,
+                "category": "network",
+                "contextual_score": 45.0,
+                "contextual_factors": [],
+                "reference_ids": [],
                 "evidence": {},
-            }
+            },
+            {
+                "source_tool": "native_net",
+                "rule_id": "NET-3",
+                "title": "Unknown level",
+                "description": "Desc3",
+                "remediation": "Close3",
+                "severity": "other",
+                "fingerprint": "f" * 64,
+                "category": "network",
+                "contextual_score": 5.0,
+                "contextual_factors": [],
+                "reference_ids": [],
+                "evidence": {},
+            },
         ],
     )
+    assert sarif["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
     assert sarif["version"] == "2.1.0"
-    assert sarif["runs"][0]["results"][0]["level"] == "error"
+    run = sarif["runs"][0]
+    assert run["tool"]["driver"]["name"] == "HostGrid"
+    assert run["tool"]["driver"]["version"] == "0.2.0"
+    assert run["tool"]["driver"]["rules"][0] == {
+        "id": "cve_engine:CVE-2024-6387",
+        "shortDescription": {"text": "CVE-2024-6387"},
+        "help": {"text": "Upgrade"},
+    }
+    assert run["invocations"] == [
+        {
+            "executionSuccessful": True,
+            "properties": {"hostname": "srv-01", "snapshot_id": "snap-1"},
+        }
+    ]
+    assert run["results"][0]["ruleId"] == "cve_engine:CVE-2024-6387"
+    assert run["results"][0]["level"] == "error"
+    assert run["results"][0]["message"] == {"text": "CVE-2024-6387 — OpenSSH issue"}
+    assert run["results"][0]["partialFingerprints"] == {
+        "primaryLocationLineHash": base.fingerprint
+    }
+    assert run["results"][0]["properties"] == {
+        "category": "cve",
+        "severity": "critical",
+        "contextual_score": 100.0,
+        "contextual_factors": ["host_eol(+12)"],
+        "reference_ids": ["CVE-2024-6387"],
+        "evidence": {"pkg": "openssh"},
+    }
+    assert run["results"][1]["level"] == "warning"
+    assert run["results"][2]["level"] == "note"
 
 
 def test_native_network_and_sysctl_analyzers() -> None:

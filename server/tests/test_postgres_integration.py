@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import secrets
+import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -666,20 +668,102 @@ async def _verify_pg_mfa_and_vault(
     assert v_rotate.json()["already_current_count"] >= 1
 
 
-async def test_postgres_full_api_patching_and_idempotency(
+async def _verify_pg_v020_crud_and_cascades(
+    client: httpx.AsyncClient,
+    *,
+    admin_hdr: dict[str, str],
+    op_hdr: dict[str, str],
+    host_id: str,
+) -> None:
+    """Verify Task 8 CRUD, SQL Fleet KPIs, PatchPlan cancel, and PG17 FK cascades."""
+    hosts_resp = await client.get("/api/v1/hosts?limit=1&offset=0", headers=admin_hdr)
+    assert hosts_resp.status_code == 200
+    assert hosts_resp.json()["summary"]["total_hosts"] == 1
+
+    patched_host = await client.patch(
+        f"/api/v1/hosts/{host_id}",
+        headers=admin_hdr,
+        json={"environment": "dmz"},
+    )
+    assert patched_host.status_code == 200
+    assert patched_host.json()["environment"] == "dmz"
+
+    # Enrollment tokens list + revoke
+    extra_tok = await client.post(
+        "/api/v1/enrollments/tokens",
+        headers=admin_hdr,
+        json={"label": "pg-temp-tok", "environment": "staging", "ttl_minutes": 15},
+    )
+    assert extra_tok.status_code == 201
+    tok_list = await client.get("/api/v1/enrollments/tokens", headers=admin_hdr)
+    assert tok_list.status_code == 200
+    assert tok_list.json()["total"] >= 2
+    assert (
+        await client.delete(
+            f"/api/v1/enrollments/tokens/{extra_tok.json()['id']}", headers=admin_hdr
+        )
+    ).status_code == 204
+
+    # Tool bundles register + list + PATCH deactivate
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="lynis")
+        info.size = 4
+        tf.addfile(info, io.BytesIO(b"test"))
+    reg_b = await client.post(
+        "/api/v1/bundles/register",
+        headers=admin_hdr,
+        data={"tool_name": "lynis", "version": "3.1.9", "arch": "noarch"},
+        files={"file": ("lynis-3.1.9.tar.gz", buf.getvalue(), "application/gzip")},
+    )
+    assert reg_b.status_code == 201
+    list_b = await client.get("/api/v1/bundles", headers=admin_hdr)
+    assert list_b.status_code == 200
+    assert list_b.json()["total"] == 1
+    b_id = list_b.json()["items"][0]["id"]
+    deact = await client.patch(
+        f"/api/v1/bundles/{b_id}", headers=admin_hdr, json={"is_active": False}
+    )
+    assert deact.status_code == 200
+    assert deact.json()["is_active"] is False
+
+    # Cancel a pending PatchPlan cleanly
+    cancel_p = await client.post(
+        "/api/v1/patching/plans",
+        headers={**op_hdr, "Idempotency-Key": str(uuid4())},
+        json={"title": "PG Cancel Test", "target_host_ids": [host_id], "packages": ["openssl"]},
+    )
+    assert cancel_p.status_code == 201
+    cancelled = await client.post(
+        f"/api/v1/patching/plans/{cancel_p.json()['id']}/cancel",
+        headers=op_hdr,
+        json={"rationale": "PG17 cancel check"},
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "CANCELLED"
+
+    # Delete host verifying real PostgreSQL 17 FK ON DELETE CASCADE & SET NULL
+    del_host = await client.delete(f"/api/v1/hosts/{host_id}", headers=admin_hdr)
+    assert del_host.status_code == 204
+    assert (await client.get(f"/api/v1/hosts/{host_id}", headers=admin_hdr)).status_code == 404
+
+
+async def _run_pg_full_api_flow(
+    pg_url: str,
     tmp_path: Path,
     ed25519_keys: tuple[str, str],
 ) -> None:
-    """Verify full API, CVE scan, idempotency, Maker-Checker, and WORM on PostgreSQL 17."""
-    pg_url = _require_pg_url()
     priv_b64, pub_b64 = ed25519_keys
     bundles_dir = tmp_path / "bundles"
     bundles_dir.mkdir(parents=True, exist_ok=True)
+    cve_cache_dir = tmp_path / "cve-cache"
+    cve_cache_dir.mkdir(parents=True, exist_ok=True)
     settings = Settings(
         HOSTGRID_ENV="testing",
         HOSTGRID_JWT_SECRET=secrets.token_hex(32),
         DATABASE_URL=pg_url,
         HOSTGRID_BUNDLES_DIR=str(bundles_dir),
+        HOSTGRID_CVE_CACHE_DIR=str(cve_cache_dir),
         HOSTGRID_BUNDLE_SIGNING_PRIVKEY_B64=priv_b64,
         HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64=pub_b64,
     )
@@ -690,7 +774,6 @@ async def test_postgres_full_api_patching_and_idempotency(
         "pg_approver": f"fake-PgAppr-{secrets.token_hex(8)}",
     }
     try:
-        await init_schema(app.state.engine)
         await _truncate_all_tables(app.state.engine)
         await _seed_pg_users(app.state.session_factory, passwords)
         transport = httpx.ASGITransport(app=app)
@@ -715,10 +798,16 @@ async def test_postgres_full_api_patching_and_idempotency(
                 approver_hdr={"Authorization": f"Bearer {appr_tok}"},
                 host_id=host_id,
             )
+            await _verify_pg_v020_crud_and_cascades(
+                client,
+                admin_hdr=admin_hdr,
+                op_hdr=op_hdr,
+                host_id=host_id,
+            )
             await _verify_pg_session_and_agent_lifecycle(
                 client,
                 op_hdr=op_hdr,
-                host_id=host_id,
+                host_id=await _enroll_host_and_ingest(client, admin_hdr),
             )
             await _verify_pg_mfa_and_vault(
                 client,
@@ -728,3 +817,15 @@ async def test_postgres_full_api_patching_and_idempotency(
             )
     finally:
         await app.state.engine.dispose()
+
+
+def test_postgres_full_api_patching_and_idempotency(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ed25519_keys: tuple[str, str],
+) -> None:
+    """Verify full API, CRUD cascades, MFA, Vault, and WORM on Alembic-migrated PG 17."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_run_pg_full_api_flow(pg_url, tmp_path, ed25519_keys))

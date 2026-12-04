@@ -33,6 +33,7 @@ dev = [
     "mypy>=1.13.0,<2.0.0",
     "ruff>=0.8.0,<1.0.0",
     "types-defusedxml>=0.7.0,<1.0.0",
+    "mutmut>=3.10.0,<4.0.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -79,3 +80,17 @@ data_file = "/tmp/.coverage"
 branch = true
 concurrency = ["greenlet", "thread"]
 source = ["app"]
+
+[tool.mutmut]
+source_paths = ["app"]
+only_mutate = [
+    "app/services/patching/governance.py",
+    "app/services/normalizer/scoring.py",
+]
+also_copy = ["tests"]
+pytest_add_cli_args = ["-o", "addopts=", "-q"]
+pytest_add_cli_args_test_selection = [
+    "tests/test_patching_governance.py",
+    "tests/test_core_engines.py",
+]
+use_setproctitle = false

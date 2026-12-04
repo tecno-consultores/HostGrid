@@ -7,7 +7,8 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_single_line
+from app.schemas.common import PaginatedResponse, StrictBaseModel, sanitize_single_line
+from app.schemas.enrollment import ConnectivityMode, EnvironmentType
 
 
 class HostListItem(StrictBaseModel):
@@ -26,6 +27,7 @@ class HostListItem(StrictBaseModel):
     eol_status: str
     eol_date: str | None
     repo_access_ok: bool | None
+    gpg_verified: bool | None = None
     last_hardening_index: int | None
     last_hardening_delta: int | None
     last_lynis_version: str | None
@@ -43,6 +45,34 @@ class HostDetailResponse(HostListItem):
     latest_snapshot_at: str | None
     total_snapshots: int
     has_active_credential: bool = False
+
+
+class FleetKpiSummary(StrictBaseModel):
+    """Fleet-wide SQL aggregate KPIs across the active filter query."""
+
+    total_hosts: int = Field(ge=0)
+    eol_hosts: int = Field(ge=0)
+    total_critical_cves: int = Field(ge=0)
+    avg_hardening_index: float | None = None
+
+
+class HostListResponse(PaginatedResponse[HostListItem]):
+    """Paginated host inventory list accompanied by full-fleet SQL KPI summary."""
+
+    summary: FleetKpiSummary
+
+
+class HostUpdateRequest(StrictBaseModel):
+    """Partial host metadata update payload (operator/admin)."""
+
+    hostname: str | None = Field(default=None, min_length=1, max_length=255)
+    environment: EnvironmentType | None = None
+    connectivity_mode: ConnectivityMode | None = None
+
+    @field_validator("hostname")
+    @classmethod
+    def _clean_hostname(cls, value: str | None) -> str | None:
+        return sanitize_single_line(value).strip() if value is not None else None
 
 
 class FindingResponse(StrictBaseModel):
@@ -194,6 +224,27 @@ class ToolBundleManifestResponse(StrictBaseModel):
     manifest_canonical_json: str
     signature_b64: str
     download_url: str
+
+
+class ToolBundleListItem(StrictBaseModel):
+    """Catalog view of a registered portable tool bundle."""
+
+    id: UUID
+    tool_name: str
+    version: str
+    arch: str
+    filename: str
+    sha256: str
+    size_bytes: int
+    is_active: bool
+    published_at: str
+    download_url: str
+
+
+class ToolBundleUpdateRequest(StrictBaseModel):
+    """Admin toggle payload for activating/deactivating a tool bundle."""
+
+    is_active: bool
 
 
 class AuditLogItem(StrictBaseModel):

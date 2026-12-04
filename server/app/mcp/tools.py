@@ -235,7 +235,7 @@ MCP_TOOLS: tuple[McpToolSpec, ...] = (
     McpToolSpec(
         name="export_host_report",
         description=(
-            "Export latest host security posture report in json, sarif, or markdown format."
+            "Export latest host security posture report in json, sarif, markdown, or html format."
         ),
         input_model=ExportReportArgs,
         read_only=True,
