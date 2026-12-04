@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y versionado semántico.
 
+## [Unreleased]
+
+### Añadido
+- **Consola Web Hito 6 (Paridad API ↔ UI)**: panel `OpsTelemetryPanel` en `/operations` con visor de métricas Prometheus 0.0.4 (`GET /api/v1/ops/metrics`), historial responsivo accesible de entregas de webhooks HMAC-SHA256 (`GET /api/v1/alerts/deliveries`) y pruebas unitarias dedicadas (`Badges`, `ScoreTrendChart`, `OpsTelemetryPanel`, `prometheus.ts`) con soporte de cobertura `@vitest/coverage-v8`.
+- **Endurecimiento de Builds y Reproducibilidad**: `web/.npmrc` (`ignore-scripts=true`, `engine-strict=true`), lockfile congelado `server/uv.lock` en `server/Dockerfile` (`uv export --frozen --no-dev`), bandera `-mod=readonly` en `relay/Dockerfile` y compilación Go, más configuración `.golangci.yml` y `web/stryker.conf.json`.
+- **Gobernanza QA-11X Enterprise**: `.qa-11x.json` (`tier: enterprise`), `AGENTS.md`, `TESTING.md`, `SECURITY.md`, `ROADMAP.md`, `.github/CODEOWNERS`, modelo arquitectónico FINOS CALM (`architecture/hostgrid.calm.json`), ADRs en `docs/adr/`, fronteras AST (`.agents/boundaries.json`), `docker-compose.qa.yml` multi-capa (PG17, Karate, ZAP, k6, Locust, Pumba, BATS, Stryker/Mutmut), `lefthook.yml`, `.trivy.yaml`, scripts QA-11X y pruebas BATS para scripts shell.
+
+### Cambiado
+- Sincronizada la Hoja de Ruta en `README.md` (Hito 5, Hito 6 y Gobernanza QA-11X Enterprise) y diagrama de `ARCHITECTURE.md` (MCP implementado).
+- Desacoplado `init_schema` en `server/app/db/schema.py` eliminando la dependencia cíclica `base.py <-> models.py` (`0` violaciones topológicas AST).
+
+### Seguridad
+- Actualizada `cryptography` (`45.0.7 -> 51.0.1`) y `react-router-dom` (`6.x -> 7.18.7`) resolviendo 5 CVEs `HIGH` (`CVE-2026-26007`, `CVE-2026-69247`, `CVE-2026-69249`, `GHSA-537c-gmf6-5ccf`, `CVE-2026-139998`) y fijada `opentelemetry-api<1.46.0` en `server/uv.lock` (`Trivy: 0 HIGH/CRITICAL`).
+
 ## [0.1.0] — 2026-11-28
 
 ### Añadido
@@ -10,7 +24,7 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
   - `hostgrid-relay` (`amd64`, `arm64`) como proxy inverso HTTPS DMZ con mTLS opcional, caché local de tool bundles verificados Ed25519/SHA-256 y `healthcheck`.
   - Colector POSIX `agentless/collect_posix.sh` sin dependencias externas e instaladores `systemd` y `SysVinit`.
 - **Control Plane FastAPI + PostgreSQL 17 + Bitácora WORM**:
-  - Migraciones explícitas Alembic `0001`–`0004`, serialización WORM mediante `pg_advisory_xact_lock`, esquema estricto `StrictBaseModel` (`extra="forbid"`, Unicode `NFKC`), revocación de JWT (`revoked_tokens`, `token_version`) y rotación/revocación de credenciales por host.
+  - Migraciones explícitas Alembic `0001`–`0005`, serialización WORM mediante `pg_advisory_xact_lock`, esquema estricto `StrictBaseModel` (`extra="forbid"`, Unicode `NFKC`), revocación de JWT (`revoked_tokens`, `token_version`) y rotación/revocación de credenciales por host.
   - Motor de análisis CVE distro-aware (DPKG/RPM/APK + parseo offline OSV JSON, Trivy JSON y OVAL XML), catálogo EOL offline actualizable (`/api/v1/eol`), detección de *drift*, y exportación de reportes JSON, SARIF 2.1.0, Markdown y HTML.
   - Gobernanza de parcheo `Maker-Checker` con pre-verificación de repositorios, `Dry-Run` obligatorio, oleadas canario progresivas y Safe Mode.
 - **Servidor MCP (JSON-RPC 2.0)**:

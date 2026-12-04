@@ -1,15 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-only
+FROM sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d AS uvbin
+
 FROM python:3.12-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    UV_CACHE_DIR=/tmp/uv-cache \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON=/usr/local/bin/python3 \
+    UV_PYTHON_DOWNLOADS=false
+
+COPY --from=uvbin /usr/local/bin/uv /usr/local/bin/uv
 
 WORKDIR /build
-COPY pyproject.toml ./
+COPY pyproject.toml uv.lock ./
 COPY app ./app
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --upgrade pip \
-    && /opt/venv/bin/pip install .
+RUN uv sync --frozen --no-dev --no-editable --no-cache
 
 FROM python:3.12-slim AS runtime
 

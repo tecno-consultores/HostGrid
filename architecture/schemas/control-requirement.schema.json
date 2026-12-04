@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hostgrid.internal/schemas/control-requirement.schema.json",
+  "title": "HostGrid QA-11X Security Control Requirement",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "control-id",
+    "name",
+    "description"
+  ],
+  "properties": {
+    "control-id": {
+      "type": "string",
+      "minLength": 3
+    },
+    "name": {
+      "type": "string",
+      "minLength": 3
+    },
+    "description": {
+      "type": "string",
+      "minLength": 5
+    },
+    "reference": {
+      "type": "string"
+    }
+  }
+}

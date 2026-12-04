@@ -19,17 +19,24 @@ DIST_AGENT_DIR := $(CURDIR)/dist/agent
 DIST_RELAY_DIR := $(CURDIR)/dist/relay
 LYNIS_OUT_DIR ?= $(CURDIR)/tools-packaging/out
 
+QA_COMPOSE_FILE := $(CURDIR)/docker-compose.qa.yml
+BASH_QA_IMAGE ?= sinfallas/base-bash-qa@sha256:a8f15e0f0dd31ed0184f6ba9e7d7a096c27b6e1c5a19cac35c277a50145dab8e
+PY_UV_IMAGE ?= sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d
+
 DOCKER_USER := -u $$(id -u):$$(id -g)
-DOCKER_HARDEN := --rm --restart=no --init --security-opt=no-new-privileges:true
+DOCKER_HARDEN := --rm --restart=no --init --cpus=2 --memory=2g --pids-limit=256 --security-opt=no-new-privileges:true
 
 .PHONY: help build-agent lint-agent test-agent \
         build-relay lint-relay test-relay \
-        lint-server test-server lint-shell \
+        lint-server test-server lint-shell test-bats \
         lint-web test-web build-web \
         package-linux sbom \
         test test-pg test-e2e-stack scan-trivy \
         backup-pg restore-pg \
         generate-pki bundle-lynis validate-compose \
+        qa-lint qa-unit qa-parity qa-orphans qa-contracts \
+        qa-bdd qa-mutation qa-dast qa-perf qa-chaos \
+        qa-calm qa-ast qa-all certify clean-cache qa-clean \
         up down logs clean
 
 help: ## Muestra los comandos disponibles de HostGrid
@@ -49,7 +56,7 @@ build-agent: ## Compila hostgrid-agent estático (CGO_ENABLED=0) para amd64, arm
 		"$(GO_IMAGE)" sh -c '\
 			set -eu; \
 			for arch in amd64 arm64 386; do \
-				GOOS=linux GOARCH="$$arch" go build -trimpath \
+				GOOS=linux GOARCH="$$arch" go build -mod=readonly -trimpath \
 					-ldflags="-s -w -X main.version=$(VERSION)" \
 					-o "/workspace/dist/agent/hostgrid-agent-linux-$${arch}" \
 					./cmd/hostgrid-agent; \
@@ -91,7 +98,7 @@ build-relay: ## Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y ar
 		"$(GO_IMAGE)" sh -c '\
 			set -eu; \
 			for arch in amd64 arm64; do \
-				GOOS=linux GOARCH="$$arch" go build -trimpath \
+				GOOS=linux GOARCH="$$arch" go build -mod=readonly -trimpath \
 					-ldflags="-s -w -X main.version=$(VERSION)" \
 					-o "/workspace/dist/relay/hostgrid-relay-linux-$${arch}" \
 					./cmd/hostgrid-relay; \
@@ -124,32 +131,33 @@ test-relay: ## Ejecuta pruebas unitarias del nodo Relay DMZ en contenedor efíme
 lint-server: ## Ejecuta ruff y mypy --strict sobre el backend Python
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
-		-e PIP_CACHE_DIR=/tmp/pip-cache \
+		-e UV_CACHE_DIR=/tmp/uv-cache \
+		-e UV_PROJECT_ENVIRONMENT=/tmp/qa-venv \
+		-e RUFF_CACHE_DIR=/tmp/ruff-cache \
+		-e PYTHONDONTWRITEBYTECODE=1 \
 		-v "$(SERVER_DIR):/src:ro" \
 		-w /src \
-		"$(PY_IMAGE)" sh -c '\
+		"$(PY_UV_IMAGE)" bash -c '\
 			set -eu; \
-			mkdir -p /tmp/build_pkg && cp /src/pyproject.toml /tmp/build_pkg/ && cp -r /src/app /tmp/build_pkg/; \
-			python3 -m venv /tmp/venv; \
-			/tmp/venv/bin/pip install --quiet "/tmp/build_pkg[dev]"; \
-			/tmp/venv/bin/pip uninstall -y --quiet hostgrid-server; \
-			PYTHONPATH=/src /tmp/venv/bin/ruff check --cache-dir=/tmp/ruff-cache app tests; \
-			PYTHONPATH=/src /tmp/venv/bin/mypy --strict --cache-dir=/tmp/mypy app tests'
+			mkdir -p /tmp/srv_work && cp /src/pyproject.toml /src/uv.lock /tmp/srv_work/ && cp -r /src/app /tmp/srv_work/; \
+			cd /tmp/srv_work && uv sync --frozen --all-extras --no-install-project -q; \
+			PYTHONPATH=/src /tmp/qa-venv/bin/ruff check --cache-dir=/tmp/ruff-cache /src/app /src/tests; \
+			PYTHONPATH=/src /tmp/qa-venv/bin/mypy --strict --cache-dir=/tmp/mypy /src/app /src/tests'
 
 test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
-		-e PIP_CACHE_DIR=/tmp/pip-cache \
+		-e UV_CACHE_DIR=/tmp/uv-cache \
+		-e UV_PROJECT_ENVIRONMENT=/tmp/qa-venv \
 		-e COVERAGE_FILE=/tmp/.coverage \
+		-e PYTHONDONTWRITEBYTECODE=1 \
 		-v "$(SERVER_DIR):/src:ro" \
 		-w /src \
-		"$(PY_IMAGE)" sh -c '\
+		"$(PY_UV_IMAGE)" bash -c '\
 			set -eu; \
-			mkdir -p /tmp/build_pkg && cp /src/pyproject.toml /tmp/build_pkg/ && cp -r /src/app /tmp/build_pkg/; \
-			python3 -m venv /tmp/venv; \
-			/tmp/venv/bin/pip install --quiet "/tmp/build_pkg[dev]"; \
-			/tmp/venv/bin/pip uninstall -y --quiet hostgrid-server; \
-			PYTHONPATH=/src /tmp/venv/bin/pytest -o cache_dir=/tmp/pytest-cache'
+			mkdir -p /tmp/srv_work && cp /src/pyproject.toml /src/uv.lock /tmp/srv_work/ && cp -r /src/app /tmp/srv_work/; \
+			cd /tmp/srv_work && uv sync --frozen --all-extras --no-install-project -q; \
+			cd /src && PYTHONPATH=/src /tmp/qa-venv/bin/pytest -o cache_dir=/tmp/pytest-cache'
 
 lint-shell: ## Valida scripts POSIX con shellcheck -s sh
 	@scripts=""; \
@@ -182,25 +190,32 @@ lint-web: ## Ejecuta typecheck y eslint del frontend en contenedor Node efímero
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e npm_config_cache=/tmp/npm-cache \
-		-v "$(WEB_DIR):/src" \
-		-w /src \
-		"$(NODE_IMAGE)" sh -c 'npm ci --ignore-scripts && npm run typecheck && npm run lint'
+		-v "$(WEB_DIR):/src:ro" \
+		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm run lint'
 
-test-web: ## Ejecuta pruebas unitarias del frontend con Vitest en contenedor Node efímero
+test-web: ## Ejecuta pruebas unitarias y cobertura del frontend con Vitest en contenedor Node efímero
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e npm_config_cache=/tmp/npm-cache \
-		-v "$(WEB_DIR):/src" \
-		-w /src \
-		"$(NODE_IMAGE)" sh -c 'npm ci --ignore-scripts && npm test'
+		-v "$(WEB_DIR):/src:ro" \
+		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run test:coverage'
+
+test-bats: ## Ejecuta pruebas BATS para scripts shell en contenedor rootless sin red
+	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e _USER=qa \
+		-v "$(CURDIR):/app:ro" \
+		-w /app \
+		"$(BASH_QA_IMAGE)" bats test/shell_scripts.bats
 
 build-web: ## Compila bundle de producción del frontend en contenedor Node efímero
+	@mkdir -p "$(WEB_DIR)/dist"
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e npm_config_cache=/tmp/npm-cache \
-		-v "$(WEB_DIR):/src" \
-		-w /src \
-		"$(NODE_IMAGE)" sh -c 'npm ci --ignore-scripts && npm run build'
+		-v "$(WEB_DIR):/src:ro" \
+		-v "$(WEB_DIR)/dist:/out" \
+		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run build && rm -rf /out/* && cp -r /tmp/web/dist/. /out/'
 
 package-linux: build-agent build-relay ## Empaqueta binarios estáticos como .deb y .rpm en contenedor Docker
 	@if ! docker image inspect hostgrid-packager:local >/dev/null 2>&1; then \
@@ -313,7 +328,71 @@ validate-compose: ## Valida sintaxis de docker-compose.yml y docker-compose.inte
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_PKI_DIR=/tmp/ephemeral-pki \
 	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" config --quiet
-	@echo "docker-compose.yml y docker-compose.integration.yml válidos."
+	docker compose -f "$(QA_COMPOSE_FILE)" config --quiet
+	@echo "docker-compose.yml, docker-compose.integration.yml y docker-compose.qa.yml válidos."
+
+qa-lint: lint-agent lint-relay lint-server lint-web lint-shell validate-compose ## Compuerta QA-11X L01-L02 (linters, tipado estricto, secretos e IaC)
+	@"$(CURDIR)/scripts/verificar-secretos.sh"
+
+qa-unit: test-server test-agent test-relay test-web test-bats ## Compuerta QA-11X L03 (pruebas unitarias, cobertura y BATS)
+
+qa-parity: test-pg ## Compuerta QA-11X L04 (paridad ORM/Alembic contra PostgreSQL 17 real)
+
+qa-orphans: ## Compuerta QA-11X L05 (verificación topológica y cero endpoints/vistas huérfanas)
+	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e PYTHONDONTWRITEBYTECODE=1 \
+		-v "$(CURDIR):/app:ro" \
+		-w /app \
+		"$(PY_UV_IMAGE)" python3 .agents/scripts/verify_topological_health.py --metrics
+
+qa-contracts: qa-orphans ## Compuerta QA-11X L05 (contratos y verificación topológica)
+
+qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
+	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd down -v --remove-orphans' EXIT INT TERM; \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 60 api && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs mvn -B -q clean test
+
+qa-mutation: ## Compuerta QA-11X L08 (mutación Mutmut en backend / Stryker en web)
+	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e PYTHONDONTWRITEBYTECODE=1 \
+		-v "$(CURDIR):/app:ro" \
+		-w /app/server \
+		"$(PY_UV_IMAGE)" python3 mutmut_gates.py --check-self
+
+qa-dast: ## Compuerta QA-11X L11 (OWASP ZAP baseline contra Control Plane efímero)
+	@mkdir -p "$(CURDIR)/reports"
+	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile dast down -v --remove-orphans' EXIT INT TERM; \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast up -d --wait --wait-timeout 60 api && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast run --rm -T zap
+
+qa-perf: ## Compuerta QA-11X L10 (k6 smoke/load contra Control Plane efímero)
+	@mkdir -p "$(CURDIR)/reports"
+	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile load down -v --remove-orphans' EXIT INT TERM; \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile load up -d --wait --wait-timeout 60 api && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile load run --rm -T k6-smoke
+
+qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos de red Pumba)
+	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos down -v --remove-orphans' EXIT INT TERM; \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos up -d --wait --wait-timeout 60 api prometheus && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T pumba
+
+qa-calm: ## Valida arquitectura FINOS CALM y controles obligatorios
+	@"$(CURDIR)/.agents/scripts/validate_calm_architecture.sh" --arch architecture/hostgrid.calm.json --profile generic
+
+qa-ast: ## Actualiza el grafo AST Graphify en Docker efímero
+	@"$(CURDIR)/scripts/actualizar-grafos-graphify.sh"
+
+certify: ## Ejecuta compuerta de certificación QA-11X local
+	@"$(CURDIR)/.agents/scripts/certify_task_completion.sh"
+
+clean-cache: ## Limpia cachés técnicas de Nivel 1 (conserva reportes e imágenes Docker)
+	@"$(CURDIR)/scripts/limpieza.sh"
+
+qa-clean: clean-cache ## Alias de limpieza de cachés QA-11X
+
+qa-all: qa-lint qa-unit qa-parity scan-trivy qa-calm certify ## Pirámide QA-11X completa (sin git push)
 
 up: ## Levanta el stack de Control Plane + DB + Frontend con Docker Compose
 	@test -f "$(ENV_FILE)" || { echo "Falta $(ENV_FILE). Copie deploy/.env.example y configure secretos."; exit 1; }

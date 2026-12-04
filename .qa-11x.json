@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 3,
+  "tier": "enterprise",
+  "tierConfirmedByUser": true,
+  "lang": "auto",
+  "stacks": [
+    "go",
+    "fastapi",
+    "react-frontend",
+    "bash-scripts"
+  ],
+  "governanceDocs": {
+    "CHANGELOG.md": "enabled",
+    "ROADMAP.md": "enabled",
+    "TESTING.md": "enabled",
+    "SECURITY.md": "enabled",
+    ".agents/boundaries.json": "enabled",
+    "architecture/calm.json": "enabled",
+    "docs/adr/0001-record-architecture-decisions.md": "enabled",
+    ".github/CODEOWNERS": "enabled"
+  },
+  "ruleZeroEphemeralDocker": true
+}

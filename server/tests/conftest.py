@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.security import hash_password
-from app.db.base import init_schema
 from app.db.models import User
+from app.db.schema import init_schema
 from app.main import create_app
 from app.services.eol.detector import seed_eol_catalog
 

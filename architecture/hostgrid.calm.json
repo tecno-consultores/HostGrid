@@ -1,0 +1,276 @@
+{
+  "unique-id": "hostgrid-enterprise-architecture",
+  "name": "HostGrid Enterprise Architecture (FINOS CALM)",
+  "description": "Declarative FINOS CALM architecture and mandatory security controls for HostGrid offline-first fleet security platform.",
+  "nodes": [
+    {
+      "unique-id": "hostgrid-agent",
+      "node-type": "service",
+      "name": "HostGrid Static Agent (Go)",
+      "description": "Zero-dependency static Go binary (CGO_ENABLED=0) executing read-only capability probes, SBOM/network collectors, isolated Ed25519-verified Lynis runs, and Safe Mode pull patching."
+    },
+    {
+      "unique-id": "hostgrid-relay",
+      "node-type": "service",
+      "name": "HostGrid DMZ Relay (Go)",
+      "description": "Allow-listed HTTPS/mTLS reverse proxy and SHA-256 verified bundle cache for segmented DMZ subnets without holding Ed25519 private keys."
+    },
+    {
+      "unique-id": "hostgrid-web",
+      "node-type": "webclient",
+      "name": "HostGrid Operations Console (React/Nginx)",
+      "description": "WCAG 2.1 AA SPA served over hardened Nginx with OWASP OSHP headers, CSP, rate limiting, and TLS 1.3 upstream proxy."
+    },
+    {
+      "unique-id": "hostgrid-server",
+      "node-type": "service",
+      "name": "HostGrid Control Plane (FastAPI)",
+      "description": "Python 3.12 FastAPI control plane implementing RBAC service layer, distro-aware offline CVE/EOL engines, drift diffing, Maker-Checker patching, MFA TOTP/Step-Up, Vault AES-256-GCM, Prometheus metrics, and signed HMAC webhooks."
+    },
+    {
+      "unique-id": "hostgrid-mcp",
+      "node-type": "service",
+      "name": "HostGrid MCP Adapter (JSON-RPC 2.0)",
+      "description": "RBAC-enforced HTTP and stdio Model Context Protocol adapter exposing read-only audit tools and propose_patch_plan approval gate."
+    },
+    {
+      "unique-id": "hostgrid-postgres",
+      "node-type": "database",
+      "name": "HostGrid PostgreSQL 17 Data Store",
+      "description": "PostgreSQL 17 persistence store with Alembic DDL migrations (0001-0005), WORM SHA-256 hash-chained audit_logs serialized via pg_advisory_xact_lock, and Vault-encrypted secrets."
+    }
+  ],
+  "relationships": [
+    {
+      "unique-id": "rel-agent-to-relay",
+      "description": "Outbound TLS 1.3 / mTLS pull-only channel from DMZ agent to Relay.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-agent"
+          },
+          "destination": {
+            "node": "hostgrid-relay"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-relay-to-server",
+      "description": "Allow-listed TLS 1.3 / mTLS forwarding from DMZ Relay to Control Plane.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-relay"
+          },
+          "destination": {
+            "node": "hostgrid-server"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-agent-to-server",
+      "description": "Direct LAN outbound TLS 1.3 / mTLS snapshot, bundle manifest, and patch-job channel.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-agent"
+          },
+          "destination": {
+            "node": "hostgrid-server"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-web-to-server",
+      "description": "Authenticated JWT + Step-Up MFA REST API v1 channel behind hardened Nginx proxy.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-web"
+          },
+          "destination": {
+            "node": "hostgrid-server"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-mcp-to-server",
+      "description": "JSON-RPC 2.0 MCP invocation routed through ActorContext service-layer RBAC.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-mcp"
+          },
+          "destination": {
+            "node": "hostgrid-server"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-server-to-postgres",
+      "description": "Async SQLAlchemy 2.0 pool over isolated internal network to PostgreSQL 17.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-server"
+          },
+          "destination": {
+            "node": "hostgrid-postgres"
+          }
+        }
+      }
+    }
+  ],
+  "controls": {
+    "rule-zero-ephemeral-docker": {
+      "enabled": true,
+      "description": "All builds, linters, tests, migrations, and security scans execute in non-root ephemeral Docker containers with cap_drop ALL and no-new-privileges.",
+      "requirements": [
+        {
+          "requirement-url": "architecture/schemas/control-requirement.schema.json",
+          "config": {
+            "control-id": "QA-11X-RULE-ZERO",
+            "name": "Rule Zero Ephemeral Isolation",
+            "description": "Non-root read-only containers, zero committed secrets (SEC-10), and frozen lockfiles.",
+            "reference": "OWASP ASVS v4.2"
+          }
+        }
+      ],
+      "nodes": [
+        "hostgrid-server",
+        "hostgrid-web",
+        "hostgrid-relay",
+        "hostgrid-postgres"
+      ]
+    },
+    "tls13-mtls-pull-channel": {
+      "enabled": true,
+      "description": "Agents open outbound TLS 1.3 (optional mTLS) connections only and expose zero listening ports.",
+      "requirements": [
+        {
+          "requirement-url": "architecture/schemas/control-requirement.schema.json",
+          "config": {
+            "control-id": "STIG-TLS13-MTLS",
+            "name": "TLS 1.3 and mTLS Pull-Only Transport",
+            "description": "Strict CA verification, TLS 1.3 minimum, and rotatable per-host Bearer credentials.",
+            "reference": "DISA ASD STIG V6R5"
+          }
+        }
+      ],
+      "relationships": [
+        "rel-agent-to-relay",
+        "rel-relay-to-server",
+        "rel-agent-to-server"
+      ]
+    },
+    "ed25519-tool-supply-chain": {
+      "enabled": true,
+      "description": "Portable tools and SBOMs are verified via Ed25519 signatures and SHA-256 digests before extraction; Relay never holds private keys.",
+      "requirements": [
+        {
+          "requirement-url": "architecture/schemas/control-requirement.schema.json",
+          "config": {
+            "control-id": "STIG-APSC-DV-001430",
+            "name": "Signed Tool Supply Chain and CycloneDX 1.5 SBOM",
+            "description": "Verify Ed25519 + SHA-256 and reject zip-slip/zip-bomb payloads.",
+            "reference": "CycloneDX 1.5 / DISA STIG APSC-DV-001430"
+          }
+        }
+      ],
+      "nodes": [
+        "hostgrid-agent",
+        "hostgrid-relay",
+        "hostgrid-server"
+      ]
+    },
+    "worm-hmac-audit-chain": {
+      "enabled": true,
+      "description": "Immutable SHA-256 hash-chained audit_logs serialized with pg_advisory_xact_lock and verified via /api/v1/audit/verify.",
+      "requirements": [
+        {
+          "requirement-url": "architecture/schemas/control-requirement.schema.json",
+          "config": {
+            "control-id": "QA-11X-WORM-CHAIN",
+            "name": "WORM SHA-256 Audit Chain",
+            "description": "Monotonic seq_num, prev_record_hash linking, and advisory transaction serialization.",
+            "reference": "DISA ASD STIG V6R5"
+          }
+        }
+      ],
+      "nodes": [
+        "hostgrid-server",
+        "hostgrid-postgres"
+      ],
+      "relationships": [
+        "rel-server-to-postgres"
+      ]
+    },
+    "vault-aes-256-gcm": {
+      "enabled": true,
+      "description": "MFA TOTP secrets and outbound webhook HMAC keys are encrypted with VaultCryptoEnvelope AES-256-GCM, versioned keyring (kid), AAD binding, and memory zeroization.",
+      "requirements": [
+        {
+          "requirement-url": "architecture/schemas/control-requirement.schema.json",
+          "config": {
+            "control-id": "QA-11X-VAULT-GCM",
+            "name": "Versioned AES-256-GCM Secret Vault",
+            "description": "Authenticated encryption with key rotation (/api/v1/vault/rotate-secrets) and ephemeral zeroized buffers.",
+            "reference": "OWASP ASVS v4.2"
+          }
+        }
+      ],
+      "nodes": [
+        "hostgrid-server",
+        "hostgrid-postgres"
+      ]
+    },
+    "maker-checker-stepup-mfa": {
+      "enabled": true,
+      "description": "Patching plans require repo precheck, mandatory Dry-Run, Maker-Checker separation (approver != creator), Step-Up MFA, canary waves, and Safe Mode rollback.",
+      "requirements": [
+        {
+          "requirement-url": "architecture/schemas/control-requirement.schema.json",
+          "config": {
+            "control-id": "QA-11X-RBAC-STEPUP",
+            "name": "Service-Layer RBAC, Maker-Checker, and Step-Up MFA",
+            "description": "Enforce ActorContext authorization across REST and MCP with X-HostGrid-StepUp-Code verification.",
+            "reference": "OWASP API Security Top 10"
+          }
+        }
+      ],
+      "nodes": [
+        "hostgrid-server",
+        "hostgrid-web",
+        "hostgrid-mcp"
+      ],
+      "relationships": [
+        "rel-web-to-server",
+        "rel-mcp-to-server"
+      ]
+    },
+    "ssrf-and-strict-input-guard": {
+      "enabled": true,
+      "description": "StrictBaseModel (extra=forbid, NFKC), defusedxml anti-XXE, OWASP OSHP headers, sliding-window 429 rate limiting, and SSRF guard on outbound HMAC webhooks.",
+      "requirements": [
+        {
+          "requirement-url": "architecture/schemas/control-requirement.schema.json",
+          "config": {
+            "control-id": "QA-11X-OSHP-SSRF",
+            "name": "Strict Validation, Anti-XXE, OSHP, and Anti-SSRF",
+            "description": "Block private IP webhooks by default, enforce NFKC/extra=forbid, and emit OWASP secure headers.",
+            "reference": "OWASP Secure Headers Project"
+          }
+        }
+      ],
+      "nodes": [
+        "hostgrid-server",
+        "hostgrid-web"
+      ]
+    }
+  }
+}

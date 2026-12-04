@@ -19,8 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from alembic import command
 from app.core.config import Settings
 from app.core.security import hash_password, sha256_hex
-from app.db.base import create_engine_and_sessionmaker, init_schema
+from app.db.base import create_engine_and_sessionmaker
 from app.db.models import User
+from app.db.schema import init_schema
 from app.main import create_app
 from app.services.eol.detector import seed_eol_catalog
 from app.services.worm import append_audit_log, verify_audit_chain
@@ -587,7 +588,7 @@ async def _verify_pg_mfa_and_vault(
 
     step1 = await client.post(
         "/api/v1/auth/login",
-        json={"username": "pg_approver", "password": approver_password},
+        json={"username": "pg_approver", "password": approver_password},  # qa-secret-fixture-ok
     )
     assert step1.status_code == 200
     assert step1.json()["mfa_required"] is True

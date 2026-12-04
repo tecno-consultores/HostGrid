@@ -260,8 +260,8 @@ async def test_mfa_enrollment_two_step_login_replay_lockout_and_recovery(
 async def test_vault_keyring_status_and_key_rotation(tmp_path: Path) -> None:
     """Verify Vault status reporting and live k1 -> k2 secret envelope rotation across DB."""
     from app.core.security import hash_password
-    from app.db.base import init_schema
     from app.db.models import User
+    from app.db.schema import init_schema
     from app.main import create_app
 
     work_dir = tmp_path
@@ -308,7 +308,7 @@ async def test_vault_keyring_status_and_key_rotation(tmp_path: Path) -> None:
 
     settings_v2 = Settings(
         HOSTGRID_ENV="testing",
-        HOSTGRID_JWT_SECRET=settings_v1.hostgrid_jwt_secret,
+        HOSTGRID_JWT_SECRET=settings_v1.hostgrid_jwt_secret,  # qa-secret-fixture-ok
         DATABASE_URL=f"sqlite+aiosqlite:///{db_file}",
         HOSTGRID_BUNDLES_DIR=str(work_dir / "bundles"),
         HOSTGRID_VAULT_ACTIVE_KID="k2",

@@ -35,14 +35,6 @@ def create_engine_and_sessionmaker(
     return engine, session_factory
 
 
-async def init_schema(engine: AsyncEngine) -> None:
-    """Create all tables (used for SQLite development/testing initialization)."""
-    from app.db import models as _models  # noqa: F401
-
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-
 async def yield_session(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> AsyncIterator[AsyncSession]:

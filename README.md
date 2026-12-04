@@ -315,6 +315,12 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
   - **Ciclo de credenciales y sesiones JWT**: rotación autónoma (`hostgrid-agent rotate-credential`), revocación individual de host, `/auth/logout` con `revoked_tokens`, `/auth/change-password`, `/users/{id}/reset-password` y migraciones Alembic DDL explícitas (`0001`, `0002`).
   - **Servidor MCP + Catálogo EOL Offline + Paquetes `.deb`/`.rpm`**: endpoint `POST /api/v1/mcp` y transporte `app.mcp --stdio` con RBAC por servicio, gestión offline de catálogo EOL (`/api/v1/eol*` + UI) y generación dockerizada `./scripts/make-in-docker.sh package-linux`.
   - **MFA TOTP RFC 6238 y Vault de Secretos AES-256-GCM**: enrolamiento TOTP (`otpauth://` + 8 códigos de recuperación), desafío pre-auth de 2 pasos (`POST /api/v1/auth/mfa/*`), protección anti-replay y keyring AES-256-GCM rotativo (`/api/v1/vault/*`, ceroización en memoria y `HOSTGRID_VAULT_KEYRING_JSON`).
+- **Hito 5 — Endurecimiento de Seguridad y Cadena de Suministro (Completada)**:
+  - Cabeceras HTTP OWASP (OSHP) en FastAPI/Nginx, `proxy_ssl_protocols TLSv1.3;`, parser OVAL migrado a `defusedxml`, **Step-Up MFA** (`X-HostGrid-StepUp-Code`) en aprobaciones/ejecución de parcheo y rotación Vault, historial de contraseñas Argon2id (`HOSTGRID_PASSWORD_HISTORY_DEPTH=5`), bloqueo configurable y SBOM **CycloneDX 1.5** firmado Ed25519 (`make sbom`).
+- **Hito 6 — Operación en Producción, Observabilidad y Alertas (Completada)**:
+  - *Rate limiting* por ventana deslizante (`429` + `Retry-After`) en FastAPI y Nginx, correlación `X-Request-ID`, logs JSON estructurados, métricas Prometheus (`/metrics` y `/api/v1/ops/metrics`), mantenimiento `/api/v1/ops/maintenance/prune`, respaldos verificados PostgreSQL 17 (`scripts/backup-postgres.sh`, `scripts/restore-postgres.sh`), webhooks salientes HMAC-SHA256 con guardia SSRF y panel operativo en consola web (`/operations`) con visor Prometheus e historial de entregas (`/api/v1/alerts/deliveries`).
+- **Gobernanza QA-11X Enterprise (Completada)**:
+  - Conector Thin-Repo (`AGENTS.md`, `.qa-11x.json`), documentación viva (`TESTING.md`, `SECURITY.md`, `ROADMAP.md`, `docs/adr/`), modelo arquitectónico **FINOS CALM** (`architecture/hostgrid.calm.json`), fronteras AST (`.agents/boundaries.json`), pirámide Docker efímera (`docker-compose.qa.yml`), pruebas BATS de scripts shell, hooks locales (`lefthook.yml`) y lockfiles congelados (`server/uv.lock`, `web/package-lock.json`, `web/.npmrc`).
 
 ---
 

@@ -459,6 +459,17 @@ export const hostGridApi = {
     );
   },
 
+  listAlertDeliveries(limit = 50, offset = 0): Promise<PaginatedResponse<AlertDeliveryItem>> {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return apiRequest<PaginatedResponse<AlertDeliveryItem>>(
+      `/api/v1/alerts/deliveries?${params.toString()}`
+    );
+  },
+
+  getOpsMetrics(): Promise<string> {
+    return apiTextRequest("/api/v1/ops/metrics");
+  },
+
   pruneExpiredAuthArtifacts(): Promise<MaintenancePruneResponse> {
     return apiRequest<MaintenancePruneResponse>("/api/v1/ops/maintenance/prune", {
       method: "POST",

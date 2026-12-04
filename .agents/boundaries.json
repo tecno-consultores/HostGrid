@@ -1,0 +1,15 @@
+{
+  "rules_sets": [
+    {
+      "kind": "layers",
+      "root": "server/app",
+      "layers": [
+        "api",
+        "services",
+        "db",
+        "schemas",
+        "core"
+      ]
+    }
+  ]
+}

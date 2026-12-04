@@ -20,8 +20,8 @@ from app.core.observability import JsonLogFormatter, normalize_path_bucket
 from app.core.rate_limit import SlidingWindowRateLimiter, extract_client_ip
 from app.core.security import utc_now
 from app.core.vault import VaultCryptoEnvelope
-from app.db.base import init_schema
 from app.db.models import AlertDelivery, AlertWebhook, Host, MfaChallenge, RevokedToken, User
+from app.db.schema import init_schema
 from app.main import create_app
 from app.services.alerts_service import ALERT_WEBHOOK_VAULT_PURPOSE, compute_webhook_signature
 from tests.conftest import login_as
@@ -213,7 +213,7 @@ async def test_webhook_ssrf_guard_hmac_delivery_rotation_and_lifecycle(
     app_instance.state.webhook_transport = httpx.MockTransport(handler)
     admin_tok = await login_as(api_client, "admin_u", "AdminPass!123")
     headers = {"Authorization": f"Bearer {admin_tok}"}
-    hmac_secret = "webhook-hmac-signing-secret-123456"  # noqa: S105
+    hmac_secret = "placeholder-webhook-hmac-secret-123456"  # noqa: S105
 
     for blocked_url in (
         "http://alerts.example.com/hook",
@@ -379,7 +379,7 @@ async def test_alert_auto_dispatch_on_critical_cve_and_score_drop(
         json={
             "name": "Posture Hook",
             "target_url": "https://siem.example.com/posture",
-            "secret": "auto-dispatch-hmac-secret-999",
+            "secret": "placeholder-auto-dispatch-hmac-secret-999",
             "events": ["cve.critical_exposed", "hardening.score_drop"],
             "is_active": True,
         },
@@ -437,6 +437,6 @@ async def test_alert_auto_dispatch_on_critical_cve_and_score_drop(
                 purpose=ALERT_WEBHOOK_VAULT_PURPOSE,
             )
         )
-        assert plain == b"auto-dispatch-hmac-secret-999"
+        assert plain == b"placeholder-auto-dispatch-hmac-secret-999"
         host = (await session.execute(select(Host).where(Host.id == UUID(host_id)))).scalar_one()
         assert host.hostname == "srv-alert-01.internal"

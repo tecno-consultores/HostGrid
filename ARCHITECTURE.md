@@ -43,7 +43,7 @@ flowchart TB
     end
 
     subgraph CP["Control Plane (FastAPI + Python 3.12)"]
-        API["API REST v1 (OpenAPI 3.1 / Futuro MCP)"]
+        API["API REST v1 (OpenAPI 3.1 + Servidor MCP)"]
         NORM["Normalizador SARIF + Deduplicación"]
         CVE["Motor CVE Offline (OSV/OVAL/Trivy DB)"]
         EOL["Detector EOL Offline"]

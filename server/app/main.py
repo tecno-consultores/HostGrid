@@ -19,7 +19,8 @@ from app.core.config import Settings, get_settings
 from app.core.errors import DomainError, build_problem_response, register_exception_handlers
 from app.core.observability import JsonLogFormatter, MetricsRegistry, resolve_request_id
 from app.core.rate_limit import SlidingWindowRateLimiter, extract_client_ip
-from app.db.base import create_engine_and_sessionmaker, init_schema
+from app.db.base import create_engine_and_sessionmaker
+from app.db.schema import init_schema
 from app.services.auth_service import ensure_bootstrap_admin
 from app.services.eol.detector import seed_eol_catalog
 from app.services.ops_service import collect_db_metrics_gauges

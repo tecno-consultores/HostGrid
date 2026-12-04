@@ -23,6 +23,7 @@ import {
   Users,
 } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
+import { OpsTelemetryPanel } from "../components/OpsTelemetryPanel";
 import { useAuth } from "../context/AuthContext";
 import type {
   AlertEventType,
@@ -244,6 +245,7 @@ export function OperationsPage() {
   const [hookBusy, setHookBusy] = useState(false);
   const [hookError, setHookError] = useState<string | null>(null);
   const [hookNotice, setHookNotice] = useState<string | null>(null);
+  const [telemetryRefreshToken, setTelemetryRefreshToken] = useState(0);
   const [pruneBusy, setPruneBusy] = useState(false);
   const [pruneNotice, setPruneNotice] = useState<MaintenancePruneResponse | null>(null);
   const [pruneError, setPruneError] = useState<string | null>(null);
@@ -268,7 +270,14 @@ export function OperationsPage() {
   const passwordInvalid = newPasswordTouched && passwordBad;
 
   const loadUsers = useCallback(async () => {
-    if (!isAdmin) return;
+    if (!canOperate) return;
+    if (!isAdmin) {
+      const whRes = await hostGridApi.listAlertWebhooks().catch(() => null);
+      if (whRes && Array.isArray(whRes.items)) {
+        setWebhooks(whRes.items);
+      }
+      return;
+    }
     setUsersLoading(true);
     setUsersError(null);
     setVaultError(null);
@@ -295,7 +304,7 @@ export function OperationsPage() {
     } finally {
       setUsersLoading(false);
     }
-  }, [isAdmin]);
+  }, [canOperate, isAdmin]);
 
   const handleResetUserMfa = async (target: UserProfile) => {
     setBusyUserId(target.id);
@@ -376,6 +385,7 @@ export function OperationsPage() {
       setHookNotice(
         `Prueba enviada a "${hook.name}": estado ${delivery.status}${delivery.http_status ? ` (HTTP ${delivery.http_status})` : ""}.`
       );
+      setTelemetryRefreshToken((prev) => prev + 1);
     } catch (err) {
       setHookError(err instanceof ApiError ? err.detail : "Error enviando prueba de webhook.");
     } finally {
@@ -1653,6 +1663,8 @@ export function OperationsPage() {
           </div>
         )}
       </section>
+
+      <OpsTelemetryPanel webhooks={webhooks} refreshToken={telemetryRefreshToken} />
 
       <dialog
         ref={resetDialogRef}

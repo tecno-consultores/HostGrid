@@ -902,7 +902,7 @@ describe("HostGrid Web MVP", () => {
           mockJsonResponse(
             {
               id: "tok-1",
-              enrollment_token: "hg_enroll_secret_token_once",
+              enrollment_token: "hg_enroll_placeholder_token_once",
               label: body.label,
               environment: body.environment,
               expires_at: "2026-11-28T03:00:00.000Z",
@@ -975,11 +975,11 @@ describe("HostGrid Web MVP", () => {
     await user.type(serverUrlInput, "https://relay.dmz.internal:8443");
     await user.click(screen.getByRole("button", { name: /Emitir Token de Enrolamiento/i }));
 
-    expect(await screen.findByText("hg_enroll_secret_token_once")).toBeInTheDocument();
+    expect(await screen.findByText("hg_enroll_placeholder_token_once")).toBeInTheDocument();
     expect(screen.getByText(/hostgrid-agent enroll --server https:\/\/relay\.dmz\.internal:8443/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Copiar comando hostgrid-agent enroll/i }));
     await waitFor(() => {
-      expect(writeTextMock).toHaveBeenCalledWith(expect.stringContaining("hg_enroll_secret_token_once"));
+      expect(writeTextMock).toHaveBeenCalledWith(expect.stringContaining("hg_enroll_placeholder_token_once"));
       expect(screen.getByText(/Copiado/)).toBeInTheDocument();
     });
 
@@ -1120,7 +1120,7 @@ describe("HostGrid Web MVP", () => {
       if (url.endsWith("/api/v1/auth/change-password") && method === "POST") {
         return Promise.resolve(
           mockJsonResponse({
-            access_token: "jwt-rotated-token",
+            access_token: "mock-jwt-rotated-token",
             token_type: "bearer",
             expires_at: "2026-11-29T00:00:00.000Z",
             user: {
@@ -1369,7 +1369,7 @@ describe("HostGrid Web MVP", () => {
         return Promise.resolve(
           mockJsonResponse({
             mfa_required: true,
-            challenge_token: "chal_tok_abcdef1234567890",
+            challenge_token: "mock_chal_tok_abcdef1234567890",
             challenge_expires_at: "2026-11-29T00:00:00.000Z",
             username: "admin_u",
           })
@@ -1396,8 +1396,8 @@ describe("HostGrid Web MVP", () => {
       if (url.endsWith("/api/v1/auth/mfa/enroll") && method === "POST") {
         return Promise.resolve(
           mockJsonResponse({
-            secret_b32: "JBSWY3DPEHPK3PXP",
-            otpauth_uri: "otpauth://totp/HostGrid:admin_u?secret=JBSWY3DPEHPK3PXP&issuer=HostGrid",
+            secret_b32: "JBSWY3DPEHPK3PXP", // qa-secret-fixture-ok
+            otpauth_uri: "otpauth://totp/HostGrid:admin_u?secret=JBSWY3DPEHPK3PXP&issuer=HostGrid", // qa-secret-fixture-ok
             issuer: "HostGrid",
             digits: 6,
             period_sec: 30,
@@ -1646,6 +1646,7 @@ describe("HostGrid Web MVP", () => {
   it("manages signed HMAC webhooks and auth maintenance pruning on OperationsPage", async () => {
     setStoredToken("test-admin-hito6");
     let webhooks: Record<string, unknown>[] = [];
+    let deliveries: Record<string, unknown>[] = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       const url = String(input);
@@ -1667,6 +1668,27 @@ describe("HostGrid Web MVP", () => {
           mockJsonResponse({ items: webhooks, total: webhooks.length, limit: 100, offset: 0 })
         );
       }
+      if (url.includes("/api/v1/alerts/deliveries") && method === "GET") {
+        return Promise.resolve(
+          mockJsonResponse({ items: deliveries, total: deliveries.length, limit: 50, offset: 0 })
+        );
+      }
+      if (url.endsWith("/api/v1/ops/metrics") && method === "GET") {
+        return Promise.resolve(
+          new Response(
+            [
+              "# TYPE hostgrid_hosts_total gauge",
+              "hostgrid_hosts_total 7",
+              "hostgrid_hosts_eol_total 1",
+              "hostgrid_hosts_critical_cves_total 2",
+              "hostgrid_patch_plans_pending_approval_total 0",
+              "hostgrid_audit_logs_total 42",
+              "hostgrid_auth_rate_limited_total 0",
+            ].join("\n"),
+            { status: 200, headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" } }
+          )
+        );
+      }
       if (url.endsWith("/api/v1/alerts/webhooks") && method === "POST") {
         const created = {
           id: "wh-1",
@@ -1682,18 +1704,18 @@ describe("HostGrid Web MVP", () => {
         return Promise.resolve(mockJsonResponse(created, 201));
       }
       if (url.endsWith("/api/v1/alerts/webhooks/wh-1/test") && method === "POST") {
-        return Promise.resolve(
-          mockJsonResponse({
-            id: "del-1",
-            webhook_id: "wh-1",
-            event_type: "ops.test",
-            payload_sha256: "a".repeat(64),
-            status: "delivered",
-            http_status: 200,
-            error_detail: null,
-            delivered_at: "2026-11-28T23:01:00.000Z",
-          })
-        );
+        const receipt = {
+          id: "del-1",
+          webhook_id: "wh-1",
+          event_type: "ops.test",
+          payload_sha256: "a".repeat(64),
+          status: "delivered",
+          http_status: 200,
+          error_detail: null,
+          delivered_at: "2026-11-28T23:01:00.000Z",
+        };
+        deliveries = [receipt];
+        return Promise.resolve(mockJsonResponse(receipt));
       }
       if (url.endsWith("/api/v1/alerts/webhooks/wh-1") && method === "DELETE") {
         webhooks = [];
@@ -1721,17 +1743,24 @@ describe("HostGrid Web MVP", () => {
     );
 
     expect(await screen.findByText(/Webhooks de Alertas Firmados/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Observabilidad Prometheus y Entregas de Alertas/i)
+    ).toBeInTheDocument();
+    expect(await screen.findByText("42")).toBeInTheDocument();
+
     await user.click(screen.getByRole("button", { name: /Purgar tokens y desafíos expirados/i }));
     expect(await screen.findByText(/3 tokens JWT y 2 desafíos MFA expirados purgados/i)).toBeInTheDocument();
 
     await user.type(screen.getByLabelText(/Nombre del webhook/i), "SOC Webhook");
     await user.type(screen.getByLabelText(/URL destino/i), "https://siem.example.com/hook");
-    await user.type(screen.getByLabelText(/Secreto HMAC/i), "super-secret-hmac-key-123");
+    await user.type(screen.getByLabelText(/Secreto HMAC/i), "placeholder-hmac-key-123456");
     await user.click(screen.getByRole("button", { name: /Registrar Webhook/i }));
     expect(await screen.findByText(/Webhook "SOC Webhook" registrado/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Probar webhook SOC Webhook/i }));
     expect(await screen.findByText(/estado delivered \(HTTP 200\)/i)).toBeInTheDocument();
+    expect(await screen.findByText("Total: 1")).toBeInTheDocument();
+    expect(screen.getByText("ops.test")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Eliminar webhook SOC Webhook/i }));
     expect(await screen.findByText(/Webhook "SOC Webhook" eliminado/i)).toBeInTheDocument();

@@ -15,8 +15,8 @@ from sqlalchemy import select
 from app.core.config import Settings
 from app.core.security import utc_now, verify_password_constant_time
 from app.core.totp import compute_totp_code
-from app.db.base import init_schema
 from app.db.models import AuditLog, Host, Snapshot, User
+from app.db.schema import init_schema
 from app.main import create_app
 from app.services.cve.feed_parsers import parse_oval_feed
 from app.services.eol.detector import seed_eol_catalog

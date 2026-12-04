@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-only
+version: "2"
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosec
+    - cyclop
+    - gocognit
+    - bodyclose
+    - noctx
+  settings:
+    cyclop:
+      max-complexity: 10
+    gocognit:
+      min-complexity: 18
+    gosec:
+      confidence: medium
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - cyclop
+          - gocognit
+          - gosec
