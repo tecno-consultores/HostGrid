@@ -1461,6 +1461,8 @@ def _extract_go_file_routes(cleaned: str, rel_file: str) -> list[RawRouteTuple]:
         routes.append((verb, path_val, rel_file, ln, ln))
     for m in _GO_ROUTER_VERB_RE.finditer(cleaned):
         recv, verb, sub = m.group(1), m.group(2).upper(), m.group(3)
+        if not sub.startswith("/"):
+            continue
         ln = _line_of_offset(cleaned, m.start())
         full = join_url_paths(groups.get(recv, ""), sub)
         routes.append((verb, full, rel_file, ln, ln))

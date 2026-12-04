@@ -81,8 +81,14 @@ _FRONT_REQUEST_HEAD_RE = re.compile(
 )
 _FETCH_CALL_HEAD_RE = re.compile(
     r"(?<![.\w$])(?:(?:(?:window|globalThis|event|ctx)\.)?fetch"
-    r"|\$fetch|useFetch|useLazyFetch)\b"
+    r"|\$fetch|useFetch|useLazyFetch|apiRequest|apiTextRequest)\b"
 )
+_GO_CLIENT_CALL_RE = re.compile(
+    r"http\.Method(Get|Post|Put|Patch|Delete)\s*,\s*([^,\n]+)"
+)
+_GO_PATH_ASSIGN_RE = re.compile(r"\bpath\s*:=\s*([^\n]+)")
+_GO_STRING_LIT_RE = re.compile(r'"([^"]*)"')
+_GO_PRINTF_TOKEN_RE = re.compile(r"%[svdq]")
 _FIRST_STRING_ARG_RE = re.compile(r"\s*\(\s*([`'\"])(.*?)\1", re.DOTALL)
 _TWO_STRING_ARGS_RE = re.compile(
     r"\s*\(\s*(['\"`])([A-Za-z]+)\1\s*,\s*(['\"`])(.*?)\3",
@@ -183,6 +189,7 @@ def _has_fastapi_markers(candidate: Path) -> bool:
 
 def _find_fastapi_src(repo_root: Path) -> Path | None:
     candidates = (
+        repo_root / "server" / "app",
         repo_root / "fastapi" / "src",
         repo_root / "backend" / "src",
         repo_root / "src",
@@ -1165,6 +1172,7 @@ def _detect_frontend_dirs(repo_root: Path) -> list[Path]:
     frontend_dirs = [
         d
         for d in (
+            repo_root / "web" / "src",
             repo_root / "vue3" / "src",
             repo_root / "react-frontend" / "src",
             repo_root / "react-frontend" / "app",
@@ -1182,6 +1190,7 @@ def _detect_frontend_dirs(repo_root: Path) -> list[Path]:
 
 def _has_backend_dir(repo_root: Path) -> bool:
     candidates = (
+        repo_root / "server" / "app",
         repo_root / "fastapi",
         repo_root / "node-backend",
         repo_root / "backend",
@@ -1548,7 +1557,11 @@ def _collect_react_fe_dirs(repo_root: Path) -> list[Path]:
 def _collect_generic_fe_dirs(repo_root: Path) -> list[Path]:
     fe_dirs = [
         d
-        for d in (repo_root / "frontend" / "src", repo_root / "frontend" / "app")
+        for d in (
+            repo_root / "web" / "src",
+            repo_root / "frontend" / "src",
+            repo_root / "frontend" / "app",
+        )
         if d.exists()
     ]
     _append_nuxt_fe_dirs(repo_root / "frontend", fe_dirs)
@@ -1609,12 +1622,69 @@ def _collect_generic_framework_routes(repo_root: Path) -> list[_BackendRoute]:
 
 def _find_generic_python_src(repo_root: Path) -> Path | None:
     candidates = (
+        repo_root / "server" / "app",
         repo_root / "backend" / "src",
         repo_root / "python" / "src",
         repo_root / "src",
         repo_root / "backend",
     )
     return next((c for c in candidates if _has_fastapi_markers(c)), None)
+
+
+def _resolve_go_path_expr(expr: str) -> str | None:
+    cleaned = expr.strip()
+    if cleaned.startswith("fmt.Sprintf"):
+        first_lit = _GO_STRING_LIT_RE.search(cleaned)
+        if not first_lit or not first_lit.group(1).startswith("/"):
+            return None
+        return _GO_PRINTF_TOKEN_RE.sub("{param}", first_lit.group(1))
+    parts = [p.strip() for p in cleaned.split("+")]
+    if not parts or not parts[0].startswith('"'):
+        return None
+    segments: list[str] = []
+    for part in parts:
+        lit = _GO_STRING_LIT_RE.fullmatch(part)
+        if lit:
+            segments.append(lit.group(1))
+        else:
+            segments.append("{param}")
+    joined = "".join(segments)
+    return joined if joined.startswith("/") else None
+
+
+def _collect_go_client_calls(repo_root: Path) -> list[_FrontendCall]:
+    calls: list[_FrontendCall] = []
+    for sub in ("agent", "relay"):
+        base = repo_root / sub
+        if not base.is_dir():
+            continue
+        for fpath in sorted(base.rglob("*.go")):
+            if fpath.name.endswith("_test.go"):
+                continue
+            rel_file = fpath.relative_to(repo_root).as_posix()
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+            lines = text.splitlines()
+            last_path_expr: str | None = None
+            for idx, line in enumerate(lines, start=1):
+                assign_m = _GO_PATH_ASSIGN_RE.search(line)
+                if assign_m:
+                    last_path_expr = assign_m.group(1).strip()
+                call_m = _GO_CLIENT_CALL_RE.search(line)
+                if not call_m:
+                    continue
+                verb = call_m.group(1).upper()
+                arg_expr = call_m.group(2).strip()
+                raw_expr = last_path_expr if arg_expr == "path" and last_path_expr else arg_expr
+                resolved = _resolve_go_path_expr(raw_expr)
+                if not resolved:
+                    continue
+                call = _normalize_frontend_call(verb, resolved, rel_file, idx, idx)
+                if call is not None:
+                    calls.append(call)
+    healthcheck_py = repo_root / "server" / "app" / "healthcheck.py"
+    if healthcheck_py.is_file() and "/healthz" in healthcheck_py.read_text(encoding="utf-8", errors="ignore"):
+        calls.append(_FrontendCall("GET", "/healthz", "server/app/healthcheck.py", 1, 1))
+    return calls
 
 
 def _collect_generic_pair(
@@ -1630,6 +1700,7 @@ def _collect_generic_pair(
         be_routes.extend(_extract_node_routes_from_dirs([backend_src], repo_root))
     be_routes.extend(_collect_generic_framework_routes(repo_root))
     fe_calls = _extract_frontend_calls_from_dirs(fe_dirs, repo_root) if fe_dirs else []
+    fe_calls.extend(_collect_go_client_calls(repo_root))
     return _dedupe_backend_routes(be_routes), fe_calls
 
 

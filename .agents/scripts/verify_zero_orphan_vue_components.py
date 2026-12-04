@@ -195,7 +195,7 @@ def _resolve_stack_ui_dirs(stack_dir: Path) -> list[Path]:
 
 def _collect_stack_roots(repo_root: Path) -> list[tuple[Path, Path | None]]:
     roots: list[tuple[Path, Path | None]] = []
-    for stack_name in ("vue3", "react-frontend", "frontend"):
+    for stack_name in ("web", "vue3", "react-frontend", "frontend"):
         stack_dir = repo_root / stack_name
         for ui_dir in _resolve_stack_ui_dirs(stack_dir):
             roots.append((ui_dir, stack_dir))

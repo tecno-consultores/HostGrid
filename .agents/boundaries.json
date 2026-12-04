@@ -5,10 +5,35 @@
       "root": "server/app",
       "layers": [
         "api",
+        "mcp",
         "services",
         "db",
         "schemas",
         "core"
+      ]
+    },
+    {
+      "kind": "layers",
+      "root": "web/src",
+      "layers": [
+        "pages",
+        "components",
+        "context",
+        "api",
+        "utils",
+        "types"
+      ]
+    },
+    {
+      "kind": "layers",
+      "root": "agent/internal",
+      "layers": [
+        "updater",
+        "tools",
+        "collectors",
+        "transport",
+        "probe",
+        "config"
       ]
     }
   ]

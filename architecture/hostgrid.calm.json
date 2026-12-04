@@ -19,13 +19,13 @@
       "unique-id": "hostgrid-web",
       "node-type": "webclient",
       "name": "HostGrid Operations Console (React/Nginx)",
-      "description": "WCAG 2.1 AA SPA served over hardened Nginx with OWASP OSHP headers, CSP, rate limiting, and TLS 1.3 upstream proxy."
+      "description": "WCAG 2.2 AA SPA served over hardened Nginx with OWASP OSHP headers, CSP, rate limiting, and TLS 1.3 upstream proxy."
     },
     {
       "unique-id": "hostgrid-server",
       "node-type": "service",
       "name": "HostGrid Control Plane (FastAPI)",
-      "description": "Python 3.12 FastAPI control plane implementing RBAC service layer, distro-aware offline CVE/EOL engines, drift diffing, Maker-Checker patching, MFA TOTP/Step-Up, Vault AES-256-GCM, Prometheus metrics, and signed HMAC webhooks."
+      "description": "Python 3.12 FastAPI control plane implementing RBAC service layer, distro-aware offline CVE/EOL engines, drift diffing, Maker-Checker patching, MFA TOTP/Step-Up, Vault AES-256-GCM, Prometheus metrics, RFC 5424 Syslog SIEM sink, and signed HMAC webhooks."
     },
     {
       "unique-id": "hostgrid-mcp",
@@ -34,10 +34,28 @@
       "description": "RBAC-enforced HTTP and stdio Model Context Protocol adapter exposing read-only audit tools and propose_patch_plan approval gate."
     },
     {
+      "unique-id": "hostgrid-agentless",
+      "node-type": "service",
+      "name": "HostGrid Agentless Collector (POSIX sh)",
+      "description": "Strict POSIX /bin/sh collector for legacy Linux 2.6.x (CentOS 6), BusyBox, BSD, and Solaris hosts where Go 1.27 static binaries cannot run."
+    },
+    {
       "unique-id": "hostgrid-postgres",
       "node-type": "database",
       "name": "HostGrid PostgreSQL 17 Data Store",
-      "description": "PostgreSQL 17 persistence store with Alembic DDL migrations (0001-0005), WORM SHA-256 hash-chained audit_logs serialized via pg_advisory_xact_lock, and Vault-encrypted secrets."
+      "description": "PostgreSQL 17 persistence store with Alembic DDL migrations (0001-0006), database-enforced WORM BEFORE UPDATE/DELETE trigger, SHA-256 hash-chained audit_logs serialized via pg_advisory_xact_lock, and Vault-encrypted secrets."
+    },
+    {
+      "unique-id": "hostgrid-syslog-siem",
+      "node-type": "system",
+      "name": "Centralized Syslog / SIEM Collector (RFC 5424)",
+      "description": "External or local rsyslog/SIEM collector receiving container logs via deploy/docker-compose.syslog.yml and security/WORM RFC 5424 events."
+    },
+    {
+      "unique-id": "hostgrid-webhook-receiver",
+      "node-type": "system",
+      "name": "External Signed Webhook Receiver",
+      "description": "Outbound HTTPS alert subscriber receiving HMAC-SHA256 signed payloads protected by pinned-IP anti-SSRF transport."
     }
   ],
   "relationships": [
@@ -121,6 +139,48 @@
           },
           "destination": {
             "node": "hostgrid-postgres"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-agentless-to-server",
+      "description": "Offline/SSH POSIX snapshot JSON imported through POST /api/v1/snapshots/import-agentless.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-agentless"
+          },
+          "destination": {
+            "node": "hostgrid-server"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-server-to-syslog",
+      "description": "RFC 5424 Syslog forwarding for container logs and WORM/security audit events.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-server"
+          },
+          "destination": {
+            "node": "hostgrid-syslog-siem"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-server-to-webhook",
+      "description": "Pinned-IP anti-SSRF outbound HTTPS HMAC-SHA256 webhook alerts.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-server"
+          },
+          "destination": {
+            "node": "hostgrid-webhook-receiver"
           }
         }
       }

@@ -18,7 +18,7 @@ cd "${REPO_ROOT}" || exit 1
 DOCKER_NAMESPACE="${DOCKER_NAMESPACE:-sinfallas}"
 PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"
 VERSION="$(awk -F'"' '/^version =/{print $2; exit}' "${REPO_ROOT}/server/pyproject.toml")"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 BINFMT_IMAGE="${BINFMT_IMAGE:-tonistiigi/binfmt:qemu-v9.2.2}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb}"
 BUILDER_NAME="hostgrid-builder"
@@ -131,27 +131,36 @@ docker run --privileged --rm "${BINFMT_IMAGE}" --install all >/dev/null
 docker buildx rm "${BUILDER_NAME}" 2>/dev/null || true
 docker buildx create --name "${BUILDER_NAME}" --driver docker-container --bootstrap --use >/dev/null
 
-echo -e "\n[Paso 2/6] Construyendo server, web y relay multi-arquitectura (sin push aún)..."
-docker buildx build \
-  --platform "${PLATFORMS}" \
-  --build-arg BUILD_DATE="${CURRENT_DATE}" \
-  --build-arg VERSION="${VERSION}" \
-  --builder="${BUILDER_NAME}" \
-  -f server/Dockerfile server
+echo -e "\n[Paso 2/5] Construyendo layouts OCI multi-arquitectura (${PLATFORMS})..."
+TMP_SCAN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hostgrid_build_trivy.XXXXXX")"
+IFS=',' read -r -a TARGET_PLATFORMS <<< "${PLATFORMS}"
 
-docker buildx build \
-  --platform "${PLATFORMS}" \
-  --build-arg BUILD_DATE="${CURRENT_DATE}" \
-  --build-arg VERSION="${VERSION}" \
-  --builder="${BUILDER_NAME}" \
-  -f web/Dockerfile web
+for plat in "${TARGET_PLATFORMS[@]}"; do
+  plat_slug="${plat//\//-}"
+  docker buildx build \
+    --platform "${plat}" \
+    --build-arg BUILD_DATE="${CURRENT_DATE}" \
+    --build-arg VERSION="${VERSION}" \
+    --output "type=oci,dest=${TMP_SCAN_DIR}/server-${plat_slug}.tar" \
+    --builder="${BUILDER_NAME}" \
+    -f server/Dockerfile server
 
-docker buildx build \
-  --platform "${PLATFORMS}" \
-  --build-arg BUILD_DATE="${CURRENT_DATE}" \
-  --build-arg VERSION="${VERSION}" \
-  --builder="${BUILDER_NAME}" \
-  -f relay/Dockerfile relay
+  docker buildx build \
+    --platform "${plat}" \
+    --build-arg BUILD_DATE="${CURRENT_DATE}" \
+    --build-arg VERSION="${VERSION}" \
+    --output "type=oci,dest=${TMP_SCAN_DIR}/web-${plat_slug}.tar" \
+    --builder="${BUILDER_NAME}" \
+    -f web/Dockerfile web
+
+  docker buildx build \
+    --platform "${plat}" \
+    --build-arg BUILD_DATE="${CURRENT_DATE}" \
+    --build-arg VERSION="${VERSION}" \
+    --output "type=oci,dest=${TMP_SCAN_DIR}/relay-${plat_slug}.tar" \
+    --builder="${BUILDER_NAME}" \
+    -f relay/Dockerfile relay
+done
 
 HOST_ARCH="$(uname -m)"
 case "${HOST_ARCH}" in
@@ -160,7 +169,7 @@ case "${HOST_ARCH}" in
   *) DOCKER_HOST_PLATFORM="linux/amd64" ;;
 esac
 
-echo -e "\n[Paso 3/6] Smoke tests no-root y escaneo Trivy image (HIGH/CRITICAL = 0)..."
+echo -e "\n[Paso 3/5] Smoke tests no-root (${DOCKER_HOST_PLATFORM}) y escaneo Trivy en TODAS las arquitecturas (${PLATFORMS})..."
 docker buildx build \
   --platform "${DOCKER_HOST_PLATFORM}" \
   --build-arg BUILD_DATE="${CURRENT_DATE}" \
@@ -197,34 +206,29 @@ docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new
 docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new-privileges:true \
   --entrypoint sh "${RELAY_IMG}:${VERSION}-scan" -c 'set -eu; test "$(id -u)" = "10001"; /usr/local/bin/hostgrid-relay version'
 
-TMP_SCAN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hostgrid_build_trivy.XXXXXX")"
 TRIVY_CACHE_HOST_DIR="${QA11X_TRIVY_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/qa-11x-trivy}"
 mkdir -p "${TRIVY_CACHE_HOST_DIR}"
 TRIVY_DB_REPOS="public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2"
 
-for scan_img in \
-  "${SERVER_IMG}:${VERSION}-scan" \
-  "${WEB_IMG}:${VERSION}-scan" \
-  "${RELAY_IMG}:${VERSION}-scan"; do
-  echo "  -> Trivy image: ${scan_img}"
-  docker save "${scan_img}" -o "${TMP_SCAN_DIR}/image.tar"
+for tar_path in "${TMP_SCAN_DIR}"/*.tar; do
+  tar_name="$(basename "${tar_path}")"
+  echo "  -> Trivy image (OCI): ${tar_name}"
   docker run --rm --restart=no --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache \
     -v "${REPO_ROOT}:/app:ro" \
     -v "${TMP_SCAN_DIR}:/img-scan:ro" \
     -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" \
     -w /app \
-    "${TRIVY_IMAGE}" image --input /img-scan/image.tar --config .trivy.yaml --quiet --scanners vuln --ignore-unfixed --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1
-  rm -f "${TMP_SCAN_DIR}/image.tar"
+    "${TRIVY_IMAGE}" image --input "/img-scan/${tar_name}" --config .trivy.yaml --quiet --scanners vuln --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1
 done
-echo "✔ Trivy image superado con 0 vulnerabilidades HIGH/CRITICAL (con parche disponible) en las 3 imágenes."
+echo "✔ Trivy image superado con 0 vulnerabilidades HIGH/CRITICAL en todas las arquitecturas (${PLATFORMS})."
 
 if [ "${DRY_RUN}" = true ]; then
   echo "✔ Modo --dry-run finalizado correctamente sin publicar en Docker Hub."
   exit 0
 fi
 
-echo -e "\n[Paso 4/6] Publicando ${SERVER_IMG}:${VERSION} y :latest..."
+echo -e "\n[Paso 4/5] Publicando ${SERVER_IMG}:${VERSION} y :latest..."
 docker buildx build \
   --platform "${PLATFORMS}" \
   --build-arg BUILD_DATE="${CURRENT_DATE}" \
@@ -235,7 +239,7 @@ docker buildx build \
   --builder="${BUILDER_NAME}" \
   -f server/Dockerfile server
 
-echo -e "\n[Paso 5/6] Publicando ${WEB_IMG}:${VERSION} y :latest..."
+echo -e "\n[Paso 5/5] Publicando ${WEB_IMG}:${VERSION} y ${RELAY_IMG}:${VERSION} (+ :latest)..."
 docker buildx build \
   --platform "${PLATFORMS}" \
   --build-arg BUILD_DATE="${CURRENT_DATE}" \
@@ -246,7 +250,6 @@ docker buildx build \
   --builder="${BUILDER_NAME}" \
   -f web/Dockerfile web
 
-echo -e "\n[Paso 6/6] Publicando ${RELAY_IMG}:${VERSION} y :latest..."
 docker buildx build \
   --platform "${PLATFORMS}" \
   --build-arg BUILD_DATE="${CURRENT_DATE}" \
@@ -256,8 +259,6 @@ docker buildx build \
   -t "${RELAY_IMG}:latest" \
   --builder="${BUILDER_NAME}" \
   -f relay/Dockerfile relay
-
-docker builder prune -f --filter "until=24h" 2>/dev/null || true
 
 echo "=============================================================================="
 echo -e "\e[32m  🎉 Publicación exitosa de HostGrid ${VERSION} en Docker Hub (${PLATFORMS}) \e[0m"

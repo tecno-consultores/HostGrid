@@ -60,8 +60,12 @@ class _MigrationInfo:
 def _resolve_backend_dir(repo_root: Path | None = None) -> Path:
     """Detecta la carpeta raíz del backend relativa al repositorio."""
     root = repo_root or REPO_ROOT
-    for candidate in (root / "fastapi", root / "backend", root):
-        has_src = (candidate / "src").is_dir() or (candidate / "models").is_dir()
+    for candidate in (root / "server", root / "fastapi", root / "backend", root):
+        has_src = (
+            (candidate / "src").is_dir()
+            or (candidate / "app" / "db").is_dir()
+            or (candidate / "models").is_dir()
+        )
         if candidate.is_dir() and has_src:
             return candidate
     return root
@@ -92,14 +96,22 @@ def _iter_dir_models(models_dir: Path) -> list[Path]:
 
 
 def _resolve_model_files(backend_dir: Path) -> list[Path]:
-    """Localiza recursivamente modelos ORM (src/models/**/*.py o src/models.py)."""
+    """Localiza recursivamente modelos ORM (src/models, app/db/models.py o models/)."""
     files: list[Path] = [
         p
-        for p in (backend_dir / "src" / "models.py", backend_dir / "models.py")
+        for p in (
+            backend_dir / "src" / "models.py",
+            backend_dir / "app" / "db" / "models.py",
+            backend_dir / "models.py",
+        )
         if p.is_file()
     ]
     seen: set[Path] = set(files)
-    for models_dir in (backend_dir / "src" / "models", backend_dir / "models"):
+    for models_dir in (
+        backend_dir / "src" / "models",
+        backend_dir / "app" / "db" / "models",
+        backend_dir / "models",
+    ):
         for py_file in _iter_dir_models(models_dir):
             if py_file not in seen:
                 seen.add(py_file)
@@ -293,9 +305,29 @@ def _extract_upgrade_ops(module: ast.Module) -> tuple[tuple[str, ...], ...]:
     upgrade_node = _find_upgrade_node(module)
     if upgrade_node is None:
         return ()
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        stmt.name: stmt
+        for stmt in module.body
+        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef)
+        and stmt.name != "downgrade"
+    }
     ops: list[tuple[str, ...]] = []
-    for call in _iter_calls_in_order(upgrade_node):
-        ops.extend(_extract_op_call(call))
+    visited: set[str] = {"upgrade"}
+
+    def _walk_func(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for call in _iter_calls_in_order(func_node):
+            extracted = _extract_op_call(call)
+            if extracted:
+                ops.extend(extracted)
+            elif (
+                isinstance(call.func, ast.Name)
+                and call.func.id in helpers
+                and call.func.id not in visited
+            ):
+                visited.add(call.func.id)
+                _walk_func(helpers[call.func.id])
+
+    _walk_func(upgrade_node)
     return tuple(ops)
 
 

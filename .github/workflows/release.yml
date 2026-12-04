@@ -17,15 +17,34 @@ jobs:
   build-and-verify:
     name: Build, Packages, CycloneDX SBOM & Security Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Run quality and Trivy security checks
+      - name: Validate release tag matches repository version coherence
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          VERSION="$(awk -F'"' '/^version =/{print $2; exit}' server/pyproject.toml)"
+          case "$REF_NAME" in
+            v*)
+              TAG_VER="${REF_NAME#v}"
+              if [ "$TAG_VER" != "$VERSION" ]; then
+                echo "ERROR: tag $REF_NAME does not match server/pyproject.toml ($VERSION)" >&2
+                exit 1
+              fi
+              ;;
+          esac
+          ./scripts/build.sh "$VERSION" --check-version-only
+
+      - name: Run quality, PostgreSQL 17, E2E stack, CALM, and Trivy security gates
+        run: |
+          ./scripts/verificar-secretos.sh
           ./scripts/make-in-docker.sh lint-shell
           ./scripts/make-in-docker.sh validate-compose
+          ./scripts/make-in-docker.sh qa-calm
           ./scripts/make-in-docker.sh lint-agent
           ./scripts/make-in-docker.sh test-agent
           ./scripts/make-in-docker.sh lint-relay
@@ -34,18 +53,31 @@ jobs:
           ./scripts/make-in-docker.sh test-server
           ./scripts/make-in-docker.sh lint-web
           ./scripts/make-in-docker.sh test-web
+          ./scripts/make-in-docker.sh test-bats
+          ./scripts/make-in-docker.sh test-pg
+          ./scripts/make-in-docker.sh test-e2e-stack
           ./scripts/make-in-docker.sh scan-trivy
 
-      - name: Build static binaries, .deb/.rpm packages, and CycloneDX 1.5 SBOM
+      - name: Build static binaries, .deb/.rpm packages, and signed CycloneDX 1.5 SBOM
         env:
           REF_NAME: ${{ github.ref_name }}
+          HOSTGRID_SBOM_SIGNING_KEY: ${{ secrets.HOSTGRID_SBOM_SIGNING_KEY }}
         run: |
-          VERSION="0.1.0"
+          VERSION="$(awk -F'"' '/^version =/{print $2; exit}' server/pyproject.toml)"
           case "$REF_NAME" in
             v*) VERSION="${REF_NAME#v}" ;;
           esac
           ./scripts/make-in-docker.sh package-linux VERSION="$VERSION"
-          ./scripts/make-in-docker.sh sbom VERSION="$VERSION"
+          if [ -n "${HOSTGRID_SBOM_SIGNING_KEY:-}" ]; then
+            TMP_KEY="$(mktemp /tmp/hostgrid-sbom-key.XXXXXX.pem)"
+            chmod 0600 "$TMP_KEY"
+            printf '%s\n' "$HOSTGRID_SBOM_SIGNING_KEY" > "$TMP_KEY"
+            trap 'rm -f "$TMP_KEY"' EXIT
+            ./scripts/make-in-docker.sh sbom VERSION="$VERSION" SBOM_PRIVKEY="$TMP_KEY"
+            rm -f "$TMP_KEY"
+          else
+            ./scripts/make-in-docker.sh sbom VERSION="$VERSION"
+          fi
           mkdir -p dist/release
           cp dist/agent/hostgrid-agent-linux-* dist/release/
           cp dist/relay/hostgrid-relay-linux-* dist/release/
@@ -57,12 +89,23 @@ jobs:
           fi
           (cd dist/release && sha256sum ./* > SHA256SUMS)
 
-      - name: Publish GitHub Release on tag
+      - name: Extract release notes for tag and publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          VER="${TAG_NAME#v}"
+          NOTES_FILE="$(mktemp /tmp/release-notes.XXXXXX.md)"
+          awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { printing=1; print; next }
+            printing && /^## \[/ { exit }
+            printing { print }
+          ' CHANGELOG.md > "$NOTES_FILE"
+          if [ ! -s "$NOTES_FILE" ]; then
+            cp CHANGELOG.md "$NOTES_FILE"
+          fi
           gh release create "$TAG_NAME" dist/release/* \
             --title "HostGrid $TAG_NAME" \
-            --notes-file CHANGELOG.md
+            --notes-file "$NOTES_FILE"
+          rm -f "$NOTES_FILE"

@@ -30,6 +30,8 @@ SCOPE_DIR_PARTS: frozenset[str] = frozenset(
     {"cypress", "e2e", "pages", "playwright", "screenplay", "test", "tests"}
 )
 AUTO_DETECT_DIRS: tuple[str, ...] = (
+    "server",
+    "web",
     "vue3",
     "react-frontend",
     "mobile-appium",
@@ -42,6 +44,7 @@ AUTO_DETECT_DIRS: tuple[str, ...] = (
     "frontend",
     "src",
     "tests",
+    "test",
     "e2e",
     "vibe-rescue",
     ".agents/scripts",

@@ -167,7 +167,7 @@ is_active_code_stack() {
 }
 
 STACKS=()
-for s in fastapi python node-backend vue3 react-frontend php mcp-server ai-evals mobile-appium vibe-rescue bash-scripts dotnet java go flutter rust backend frontend; do
+for s in server web agent relay fastapi python node-backend vue3 react-frontend php mcp-server ai-evals mobile-appium vibe-rescue bash-scripts dotnet java go flutter rust backend frontend; do
   if is_active_code_stack "${REPO_ROOT}/${s}"; then
     STACKS+=("${s}")
   fi

@@ -360,15 +360,21 @@ qa-unit: test-server test-agent test-relay test-web test-bats ## Compuerta QA-11
 
 qa-parity: test-pg ## Compuerta QA-11X L04 (paridad ORM/Alembic contra PostgreSQL 17 real)
 
-qa-orphans: ## Compuerta QA-11X L05 (verificación topológica y cero endpoints/vistas huérfanas)
+qa-orphans: ## Compuerta QA-11X L05 (verificación topológica y cero vistas UI huérfanas)
 	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e PYTHONDONTWRITEBYTECODE=1 \
 		-v "$(CURDIR):/app:ro" \
 		-w /app \
-		"$(PY_UV_IMAGE)" python3 .agents/scripts/verify_topological_health.py --metrics
+		"$(PY_UV_IMAGE)" bash -c 'python3 .agents/scripts/verify_topological_health.py --metrics && python3 .agents/scripts/verify_zero_orphan_vue_components.py'
 
-qa-contracts: qa-orphans ## Compuerta QA-11X L05 (contratos y verificación topológica)
+qa-contracts: qa-orphans ## Compuerta QA-11X L05 (paridad API <-> UI y ORM <-> Alembic)
+	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e PYTHONDONTWRITEBYTECODE=1 \
+		-v "$(CURDIR):/app:ro" \
+		-w /app \
+		"$(PY_UV_IMAGE)" bash -c 'python3 .agents/scripts/verify_alembic_orm_parity.py && python3 .agents/scripts/verify_no_orphan_api_endpoints.py'
 
 qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd down -v --remove-orphans' EXIT INT TERM; \
@@ -406,8 +412,8 @@ qa-calm: ## Valida arquitectura FINOS CALM y controles obligatorios
 qa-ast: ## Actualiza el grafo AST Graphify en Docker efímero
 	@"$(CURDIR)/scripts/actualizar-grafos-graphify.sh"
 
-certify: ## Ejecuta compuerta de certificación QA-11X local
-	@"$(CURDIR)/.agents/scripts/certify_task_completion.sh"
+certify: ## Ejecuta compuerta de certificación QA-11X local estricta
+	@"$(CURDIR)/.agents/scripts/certify_task_completion.sh" --strict
 
 clean-cache: ## Limpia cachés técnicas de Nivel 1 (conserva reportes e imágenes Docker)
 	@"$(CURDIR)/scripts/limpieza.sh"

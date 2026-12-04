@@ -15,35 +15,46 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint & Static Checks
+    name: Lint, Governance & Static Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Run linters and compose validation via containerized make
+      - name: Run linters, workflow check, CALM, secrets, and compose validation via containerized make
         run: |
+          ./scripts/verificar-secretos.sh
           ./scripts/make-in-docker.sh lint-agent
           ./scripts/make-in-docker.sh lint-relay
           ./scripts/make-in-docker.sh lint-server
           ./scripts/make-in-docker.sh lint-web
           ./scripts/make-in-docker.sh lint-shell
           ./scripts/make-in-docker.sh validate-compose
+          ./scripts/make-in-docker.sh qa-calm
+          docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new-privileges:true \
+            -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$(pwd):/app:ro" -w /app \
+            sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d \
+            python3 .agents/scripts/lint_workflows.py --workspace /app
 
   unit-tests:
-    name: Unit & Component Suites
+    name: Unit, Component & BATS Suites
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Run unit tests and frontend build via containerized make
+      - name: Run unit tests, BATS, and frontend build via containerized make
         run: |
           ./scripts/make-in-docker.sh test-agent
           ./scripts/make-in-docker.sh test-relay
           ./scripts/make-in-docker.sh test-server
           ./scripts/make-in-docker.sh test-web
+          ./scripts/make-in-docker.sh test-bats
           ./scripts/make-in-docker.sh build-web
 
   postgres-integration:
-    name: PostgreSQL 17 Integration
+    name: PostgreSQL 17 Integration & ORM Parity
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [lint]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -51,8 +62,9 @@ jobs:
         run: ./scripts/make-in-docker.sh test-pg
 
   e2e-stack-mtls:
-    name: Full-Stack Docker TLS 1.3 + mTLS E2E
+    name: Full-Stack Docker TLS 1.3 + mTLS + Syslog E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [lint, unit-tests]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -64,6 +76,7 @@ jobs:
   security-trivy:
     name: Trivy IaC, Secret & Vulnerability Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [lint]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

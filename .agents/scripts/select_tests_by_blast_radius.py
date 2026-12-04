@@ -323,7 +323,7 @@ def classify_suites(union_files: set[str]) -> dict[str, bool]:
         Path(item).name == "lint_test_antipatterns.py" for item in union_files
     )
     run_frontend = (
-        _matches_any_prefix(union_files, ("vue3/", "react-frontend/", "frontend/"))
+        _matches_any_prefix(union_files, ("web/", "vue3/", "react-frontend/", "frontend/"))
         or linter_touched
     )
     run_mobile = (
@@ -334,6 +334,12 @@ def classify_suites(union_files: set[str]) -> dict[str, bool]:
         _matches_any_prefix(
             union_files,
             (
+                "server/",
+                "agent/",
+                "relay/",
+                "agentless/",
+                "deploy/",
+                "tools-packaging/",
                 "fastapi/",
                 "python/",
                 "node-backend/",
