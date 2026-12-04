@@ -75,7 +75,11 @@ def _apply_security_headers(request: Request, response: Response) -> None:
         )
 
 
-def _check_auth_rate_limit(request: Request, client_ip: str) -> JSONResponse | None:
+def _check_auth_rate_limit(
+    request: Request,
+    client_ip: str,
+    request_id: str,
+) -> JSONResponse | None:
     if request.method.upper() != "POST" or request.url.path not in _RATE_LIMITED_PATHS:
         return None
     limiter: SlidingWindowRateLimiter = request.app.state.rate_limiter
@@ -90,9 +94,18 @@ def _check_auth_rate_limit(request: Request, client_ip: str) -> JSONResponse | N
         detail="Authentication rate limit exceeded. Retry later.",
         instance=str(request.url.path),
         error_type="urn:hostgrid:error:rate_limited",
+        trace_id=request_id,
     )
     resp.headers["Retry-After"] = str(retry_after)
     return resp
+
+
+def _resolve_metric_path(request: Request) -> str:
+    route = request.scope.get("route")
+    template = getattr(route, "path", None)
+    if isinstance(template, str) and template:
+        return template
+    return "__unmatched__"
 
 
 def _record_access_event(
@@ -107,7 +120,7 @@ def _record_access_event(
     metrics: MetricsRegistry = request.app.state.metrics
     metrics.record_request(
         method=request.method,
-        path=request.url.path,
+        path=_resolve_metric_path(request),
         status_code=status_code,
         duration_seconds=elapsed_sec,
     )
@@ -137,7 +150,7 @@ def _register_observability_middleware(app: FastAPI) -> None:
         client_ip = extract_client_ip(
             request, trust_proxy_headers=settings.hostgrid_trust_proxy_headers
         )
-        blocked = _check_auth_rate_limit(request, client_ip)
+        blocked = _check_auth_rate_limit(request, client_ip, request_id)
         response = blocked if blocked is not None else await call_next(request)
         response.headers.setdefault("X-Request-ID", request_id)
         _record_access_event(

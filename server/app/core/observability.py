@@ -168,6 +168,7 @@ class MetricsRegistry:
         for status_key, val in sorted(deliveries.items()):
             lines.append(f'hostgrid_webhook_deliveries_total{{status="{status_key}"}} {val}')
         for gauge_name, gauge_val in sorted(db_gauges.items()):
+            lines.append(f"# HELP {gauge_name} HostGrid fleet database gauge.")
             lines.append(f"# TYPE {gauge_name} gauge")
             lines.append(f"{gauge_name} {gauge_val}")
         return "\n".join(lines) + "\n"

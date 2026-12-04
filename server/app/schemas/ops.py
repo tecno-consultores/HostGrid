@@ -38,6 +38,28 @@ class AlertWebhookCreateRequest(StrictBaseModel):
         return list(dict.fromkeys(values))
 
 
+class AlertWebhookUpdateRequest(StrictBaseModel):
+    """Partial update payload for an outbound alert webhook subscription."""
+
+    name: str | None = Field(default=None, min_length=3, max_length=128)
+    target_url: str | None = Field(default=None, min_length=8, max_length=512)
+    secret: str | None = Field(default=None, min_length=16, max_length=256)
+    events: list[AlertEventType] | None = Field(default=None, min_length=1, max_length=10)
+    is_active: bool | None = None
+
+    @field_validator("name", "target_url")
+    @classmethod
+    def _clean_optional_fields(cls, value: str | None) -> str | None:
+        return sanitize_single_line(value).strip() if value is not None else None
+
+    @field_validator("events")
+    @classmethod
+    def _dedupe_optional_events(
+        cls, values: list[AlertEventType] | None
+    ) -> list[AlertEventType] | None:
+        return list(dict.fromkeys(values)) if values is not None else None
+
+
 class AlertWebhookResponse(StrictBaseModel):
     """Metadata view for a registered webhook (never exposes plaintext secret)."""
 

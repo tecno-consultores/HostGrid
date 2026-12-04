@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+import httpx
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import DomainError
+from app.core.observability import MetricsRegistry
 from app.core.rbac import (
     ALL_USER_ROLES,
     APPROVER_OR_ADMIN,
@@ -33,6 +35,7 @@ from app.schemas.patching import (
     PatchPlanResponse,
     WaveHealthReportRequest,
 )
+from app.services.alerts_service import dispatch_alert_event
 from app.services.mfa_service import require_step_up_mfa
 from app.services.patching.governance import (
     build_canary_waves,
@@ -464,12 +467,42 @@ def _apply_dry_run_outcomes(
     return gate.ready_for_approval, meta["dry_run"]
 
 
+async def _dispatch_plan_transition_alert(
+    session: AsyncSession,
+    plan: PatchPlanResponse,
+    *,
+    settings: Settings | None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    metrics: MetricsRegistry | None = None,
+) -> None:
+    if settings is None:
+        return
+    event_map = {
+        PatchPlanStatus.PENDING_APPROVAL.value: "patch_plan.pending_approval",
+        PatchPlanStatus.ROLLED_BACK.value: "patch_plan.rolled_back",
+    }
+    event_type = event_map.get(plan.status)
+    if event_type is None:
+        return
+    await dispatch_alert_event(
+        session,
+        settings=settings,
+        event_type=event_type,
+        payload={"plan_id": str(plan.id), "title": plan.title, "status": plan.status},
+        transport=transport,
+        metrics=metrics,
+    )
+
+
 async def submit_dry_run(
     session: AsyncSession,
     *,
     actor: ActorContext,
     plan_id: UUID,
     payload: PatchDryRunSubmitRequest,
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    metrics: MetricsRegistry | None = None,
 ) -> PatchPlanResponse:
     """Record dry-run simulation outcomes and transition DRY_RUN_READY -> PENDING_APPROVAL."""
     require_roles(actor, OPERATOR_OR_ADMIN)
@@ -502,7 +535,15 @@ async def submit_dry_run(
         details={"ready_for_approval": ready, "status": plan.status, "summary": dry_run_summary},
     )
     await session.commit()
-    return await _serialize_plan(session, plan)
+    serialized = await _serialize_plan(session, plan)
+    await _dispatch_plan_transition_alert(
+        session,
+        serialized,
+        settings=settings,
+        transport=transport,
+        metrics=metrics,
+    )
+    return serialized
 
 
 async def decide_patch_plan(
@@ -646,6 +687,9 @@ async def report_wave_health(
     actor: ActorContext,
     plan_id: UUID,
     payload: WaveHealthReportRequest,
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    metrics: MetricsRegistry | None = None,
 ) -> PatchPlanResponse:
     """Evaluate Safe Mode wave health and advance rollout or trigger automatic rollback."""
     require_roles(actor, OPERATOR_OR_ADMIN)
@@ -706,7 +750,15 @@ async def report_wave_health(
         },
     )
     await session.commit()
-    return await _serialize_plan(session, plan)
+    serialized = await _serialize_plan(session, plan)
+    await _dispatch_plan_transition_alert(
+        session,
+        serialized,
+        settings=settings,
+        transport=transport,
+        metrics=metrics,
+    )
+    return serialized
 
 
 def _find_active_wave(meta: dict[str, Any]) -> dict[str, Any] | None:
@@ -905,6 +957,9 @@ async def report_agent_patch_job_result(
     host_id: UUID,
     plan_id: UUID,
     payload: AgentPatchJobResultRequest,
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    metrics: MetricsRegistry | None = None,
 ) -> PatchPlanResponse:
     """Ingest a pull-based agent dry-run or wave execution outcome and advance state machine."""
     require_agent_host(actor, host_id)
@@ -931,4 +986,12 @@ async def report_agent_patch_job_result(
         details=details,
     )
     await session.commit()
-    return await _serialize_plan(session, plan)
+    serialized = await _serialize_plan(session, plan)
+    await _dispatch_plan_transition_alert(
+        session,
+        serialized,
+        settings=settings,
+        transport=transport,
+        metrics=metrics,
+    )
+    return serialized

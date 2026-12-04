@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
@@ -9,11 +10,11 @@ import json
 import socket
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import ParseResult, urlparse, urlunparse
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import delete, desc, select
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -28,6 +29,7 @@ from app.schemas.ops import (
     AlertDeliveryResponse,
     AlertWebhookCreateRequest,
     AlertWebhookResponse,
+    AlertWebhookUpdateRequest,
 )
 from app.services.worm import append_audit_log
 
@@ -85,11 +87,13 @@ def _ensure_hostname_allowed(host: str, *, allow_private: bool) -> None:
         )
     if _validate_ip_literal(normalized, allow_private=allow_private):
         return
-    if not allow_private and (normalized == "localhost" or normalized.endswith(".local")):
+    if not allow_private and (
+        normalized == "localhost" or normalized.endswith((".localhost", ".local"))
+    ):
         raise DomainError(
             status_code=422,
             title="Blocked Webhook Hostname",
-            detail="Localhost and .local webhook targets are blocked for SSRF protection.",
+            detail="Localhost, .localhost, and .local targets are blocked for SSRF protection.",
             error_type="urn:hostgrid:error:webhook_ssrf_blocked",
         )
 
@@ -113,12 +117,18 @@ def validate_webhook_target_url(target_url: str, *, settings: Settings) -> str:
     return cleaned
 
 
-def _ensure_resolved_ips_safe(target_url: str) -> None:
+async def _resolve_safe_pinned_target(
+    target_url: str,
+    *,
+    allow_private: bool,
+) -> tuple[str, str, str]:
     parsed = urlparse(target_url)
     host = parsed.hostname or ""
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    loop = asyncio.get_running_loop()
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise DomainError(
             status_code=502,
@@ -126,8 +136,34 @@ def _ensure_resolved_ips_safe(target_url: str) -> None:
             detail=f"Failed to resolve webhook host: {exc}",
             error_type="urn:hostgrid:error:webhook_dns_failed",
         ) from exc
+    pinned_ip = _pick_validated_ip(infos, allow_private=allow_private)
+    host_part = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_url = urlunparse(
+        (parsed.scheme, f"{host_part}:{port}", parsed.path or "/", parsed.params, parsed.query, "")
+    )
+    host_header = host if port == default_port else f"{host}:{port}"
+    return pinned_url, host_header, host
+
+
+def _pick_validated_ip(
+    infos: list[Any],
+    *,
+    allow_private: bool,
+) -> str:
+    pinned_ip = ""
     for info in infos:
-        _validate_ip_literal(str(info[4][0]), allow_private=False)
+        ip_str = str(info[4][0])
+        _validate_ip_literal(ip_str, allow_private=allow_private)
+        if not pinned_ip:
+            pinned_ip = ip_str
+    if not pinned_ip:
+        raise DomainError(
+            status_code=502,
+            title="Webhook DNS Failure",
+            detail="DNS resolution returned no usable IP addresses.",
+            error_type="urn:hostgrid:error:webhook_dns_failed",
+        )
+    return pinned_ip
 
 
 def compute_webhook_signature(
@@ -172,15 +208,23 @@ async def list_alert_webhooks(
     *,
     actor: ActorContext,
     settings: Settings,
+    limit: int = 50,
+    offset: int = 0,
 ) -> PaginatedResponse[AlertWebhookResponse]:
     """List configured outbound webhooks without exposing secrets (operator/admin)."""
     require_roles(actor, OPERATOR_OR_ADMIN)
     vault = VaultCryptoEnvelope.from_settings(settings)
+    total = int((await session.execute(select(func.count(AlertWebhook.id)))).scalar_one())
     rows = (
-        await session.execute(select(AlertWebhook).order_by(AlertWebhook.created_at.desc()))
+        await session.execute(
+            select(AlertWebhook)
+            .order_by(AlertWebhook.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
     ).scalars().all()
     items = [_serialize_webhook(row, vault) for row in rows]
-    return PaginatedResponse(items=items, total=len(items), limit=100, offset=0)
+    return PaginatedResponse(items=items, total=total, limit=limit, offset=offset)
 
 
 async def create_alert_webhook(
@@ -231,6 +275,70 @@ async def create_alert_webhook(
     return _serialize_webhook(row, vault)
 
 
+def _apply_webhook_patch_fields(
+    row: AlertWebhook,
+    payload: AlertWebhookUpdateRequest,
+    *,
+    settings: Settings,
+) -> list[str]:
+    changed: list[str] = []
+    if payload.name is not None:
+        row.name = payload.name
+        changed.append("name")
+    if payload.target_url is not None:
+        row.target_url = validate_webhook_target_url(payload.target_url, settings=settings)
+        changed.append("target_url")
+    if payload.events is not None:
+        row.events_json = list(payload.events)
+        changed.append("events")
+    if payload.is_active is not None:
+        row.is_active = payload.is_active
+        changed.append("is_active")
+    return changed
+
+
+async def update_alert_webhook(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    settings: Settings,
+    webhook_id: UUID,
+    payload: AlertWebhookUpdateRequest,
+) -> AlertWebhookResponse:
+    """Partially update webhook settings or rotate secret in Vault (admin only)."""
+    require_roles(actor, ADMIN_ONLY)
+    row = (
+        await session.execute(select(AlertWebhook).where(AlertWebhook.id == webhook_id))
+    ).scalar_one_or_none()
+    if row is None:
+        raise DomainError(
+            status_code=404,
+            title="Not Found",
+            detail="Alert webhook not found.",
+            error_type="urn:hostgrid:error:not_found",
+        )
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    changed = _apply_webhook_patch_fields(row, payload, settings=settings)
+    if payload.secret is not None:
+        row.secret_encrypted = vault.encrypt(
+            payload.secret.encode(),
+            scope=str(row.id),
+            purpose=ALERT_WEBHOOK_VAULT_PURPOSE,
+        )
+        changed.append("secret")
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="alert_webhook.updated",
+        resource_type="alert_webhook",
+        resource_id=str(row.id),
+        details={"changed_fields": changed, "is_active": row.is_active},
+    )
+    await session.commit()
+    return _serialize_webhook(row, vault)
+
+
 async def delete_alert_webhook(
     session: AsyncSession,
     *,
@@ -273,6 +381,7 @@ async def list_alert_deliveries(
 ) -> PaginatedResponse[AlertDeliveryResponse]:
     """List recent outbound webhook delivery receipts (operator/admin)."""
     require_roles(actor, OPERATOR_OR_ADMIN)
+    total = int((await session.execute(select(func.count(AlertDelivery.id)))).scalar_one())
     rows = (
         await session.execute(
             select(AlertDelivery)
@@ -282,7 +391,7 @@ async def list_alert_deliveries(
         )
     ).scalars().all()
     items = [_serialize_delivery(row) for row in rows]
-    return PaginatedResponse(items=items, total=len(items), limit=limit, offset=offset)
+    return PaginatedResponse(items=items, total=total, limit=limit, offset=offset)
 
 
 def _sign_webhook_body(
@@ -303,11 +412,14 @@ def _sign_webhook_body(
 
 async def _post_signed_payload(
     *,
-    webhook: AlertWebhook,
+    request_url: str,
+    host_header: str | None,
+    sni_hostname: str | None,
     event_type: str,
     timestamp: str,
     signature: str,
     body_bytes: bytes,
+    timeout_sec: float,
     transport: httpx.AsyncBaseTransport | None,
 ) -> tuple[str, int | None, str | None]:
     headers = {
@@ -316,13 +428,25 @@ async def _post_signed_payload(
         "X-HostGrid-Timestamp": timestamp,
         "X-HostGrid-Signature-256": signature,
     }
+    if host_header:
+        headers["Host"] = host_header
+    extensions: dict[str, Any] = {}
+    if sni_hostname and request_url.startswith("https://"):
+        extensions["sni_hostname"] = sni_hostname.encode("ascii")
     try:
         async with httpx.AsyncClient(
-            timeout=5.0,
+            timeout=timeout_sec,
             follow_redirects=False,
             transport=transport,
         ) as client:
-            resp = await client.post(webhook.target_url, content=body_bytes, headers=headers)
+            req = client.build_request(
+                "POST",
+                request_url,
+                content=body_bytes,
+                headers=headers,
+                extensions=extensions,
+            )
+            resp = await client.send(req)
         if 200 <= resp.status_code < 300:
             return "delivered", resp.status_code, None
         return "failed", resp.status_code, f"HTTP {resp.status_code}"
@@ -330,19 +454,23 @@ async def _post_signed_payload(
         return "failed", None, str(exc)[:500]
 
 
-def _check_delivery_ssrf(
+async def _prepare_delivery_target(
     webhook: AlertWebhook,
     *,
     settings: Settings,
     has_mock_transport: bool,
-) -> str | None:
+) -> tuple[str, str | None, str | None, str | None]:
     try:
-        validate_webhook_target_url(webhook.target_url, settings=settings)
-        if not has_mock_transport and not settings.hostgrid_allow_private_webhooks:
-            _ensure_resolved_ips_safe(webhook.target_url)
+        safe_url = validate_webhook_target_url(webhook.target_url, settings=settings)
+        if has_mock_transport:
+            return safe_url, None, None, None
+        pinned_url, host_hdr, orig_host = await _resolve_safe_pinned_target(
+            safe_url,
+            allow_private=settings.hostgrid_allow_private_webhooks,
+        )
+        return pinned_url, host_hdr, orig_host, None
     except DomainError as exc:
-        return exc.detail[:500]
-    return None
+        return webhook.target_url, None, None, exc.detail[:500]
 
 
 async def _deliver_one(
@@ -361,7 +489,7 @@ async def _deliver_one(
     body_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode()
     payload_hash = sha256_hex(body_bytes)
 
-    ssrf_err = _check_delivery_ssrf(
+    req_url, host_hdr, sni_host, ssrf_err = await _prepare_delivery_target(
         webhook,
         settings=settings,
         has_mock_transport=(transport is not None),
@@ -374,11 +502,14 @@ async def _deliver_one(
     else:
         sig = _sign_webhook_body(vault, webhook, ts, body_bytes)
         status, http_status, err_detail = await _post_signed_payload(
-            webhook=webhook,
+            request_url=req_url,
+            host_header=host_hdr,
+            sni_hostname=sni_host,
             event_type=event_type,
             timestamp=ts,
             signature=sig,
             body_bytes=body_bytes,
+            timeout_sec=settings.hostgrid_webhook_timeout_sec,
             transport=transport,
         )
 

@@ -13,6 +13,7 @@ from app.schemas.ops import (
     AlertDeliveryResponse,
     AlertWebhookCreateRequest,
     AlertWebhookResponse,
+    AlertWebhookUpdateRequest,
 )
 from app.services.alerts_service import (
     create_alert_webhook,
@@ -20,6 +21,7 @@ from app.services.alerts_service import (
     list_alert_deliveries,
     list_alert_webhooks,
     send_test_webhook,
+    update_alert_webhook,
 )
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
@@ -30,9 +32,13 @@ async def get_webhooks(
     actor: UserActor,
     session: DbSession,
     settings: AppSettings,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PaginatedResponse[AlertWebhookResponse]:
     """List configured HMAC-SHA256 outbound alert webhooks (operator/admin)."""
-    return await list_alert_webhooks(session, actor=actor, settings=settings)
+    return await list_alert_webhooks(
+        session, actor=actor, settings=settings, limit=limit, offset=offset
+    )
 
 
 @router.post(
@@ -51,6 +57,24 @@ async def register_webhook(
         session,
         actor=actor,
         settings=settings,
+        payload=payload,
+    )
+
+
+@router.patch("/webhooks/{webhook_id}", response_model=AlertWebhookResponse)
+async def modify_webhook(
+    webhook_id: UUID,
+    payload: AlertWebhookUpdateRequest,
+    actor: UserActor,
+    session: DbSession,
+    settings: AppSettings,
+) -> AlertWebhookResponse:
+    """Partially update a signed alert webhook subscription (admin only)."""
+    return await update_alert_webhook(
+        session,
+        actor=actor,
+        settings=settings,
+        webhook_id=webhook_id,
         payload=payload,
     )
 

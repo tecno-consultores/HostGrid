@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from app.api.deps import AgentActor, DbSession
 from app.schemas.enrollment import (
@@ -59,6 +59,7 @@ async def agent_patch_job_result(
     host_id: UUID,
     plan_id: UUID,
     payload: AgentPatchJobResultRequest,
+    request: Request,
     actor: AgentActor,
     session: DbSession,
 ) -> PatchPlanResponse:
@@ -69,4 +70,7 @@ async def agent_patch_job_result(
         host_id=host_id,
         plan_id=plan_id,
         payload=payload,
+        settings=request.app.state.settings,
+        transport=getattr(request.app.state, "webhook_transport", None),
+        metrics=getattr(request.app.state, "metrics", None),
     )
