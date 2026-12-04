@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import os
 import re
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -111,6 +113,46 @@ def resolve_bundle_storage_path(
     return candidate
 
 
+def _validate_tar_member(member: tarfile.TarInfo) -> None:
+    name = member.name.removeprefix("./")
+    if (
+        member.issym()
+        or member.islnk()
+        or not (member.isfile() or member.isdir())
+        or name.startswith("/")
+        or "\\" in name
+        or ".." in Path(name).parts
+    ):
+        raise DomainError(
+            status_code=422,
+            title="Unsafe Tool Archive",
+            detail=f"Tool bundle archive contains unsafe member '{member.name}'.",
+            error_type="urn:hostgrid:error:unsafe_tool_bundle",
+        )
+
+
+def _validate_tool_tarball(tarball_bytes: bytes) -> None:
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
+            members = tf.getmembers()
+            if not members:
+                raise DomainError(
+                    status_code=422,
+                    title="Empty Tool Archive",
+                    detail="Tool bundle archive must contain at least one entry.",
+                    error_type="urn:hostgrid:error:invalid_tool_bundle",
+                )
+            for member in members:
+                _validate_tar_member(member)
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise DomainError(
+            status_code=422,
+            title="Invalid Tool Archive",
+            detail="Tool bundle upload must be a valid gzip-compressed tar archive.",
+            error_type="urn:hostgrid:error:invalid_tool_bundle",
+        ) from exc
+
+
 def _write_bundle_file_sync(
     bundles_dir: str,
     tool_name: str,
@@ -118,8 +160,9 @@ def _write_bundle_file_sync(
     arch: str,
     filename: str,
     tarball_bytes: bytes,
-) -> None:
+) -> tuple[Path, bool]:
     target_path = resolve_bundle_storage_path(bundles_dir, tool_name, version, arch, filename)
+    existed_before = target_path.exists()
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".bundle-", suffix=".tmp", dir=str(target_path.parent))
     try:
@@ -129,6 +172,7 @@ def _write_bundle_file_sync(
     except Exception:
         Path(tmp_name).unlink(missing_ok=True)
         raise
+    return target_path, existed_before
 
 
 def _validate_provided_signature(
@@ -184,6 +228,7 @@ async def register_tool_bundle(
     clean_ver = validate_safe_segment(version, "version", max_length=MAX_TOOL_VERSION_LEN)
     clean_arch = validate_bundle_arch(arch)
     clean_file = validate_safe_segment(filename, "filename")
+    await asyncio.to_thread(_validate_tool_tarball, tarball_bytes)
 
     digest = sha256_hex(tarball_bytes)
     size_bytes = len(tarball_bytes)
@@ -199,7 +244,7 @@ async def register_tool_bundle(
     canonical = build_manifest_canonical_json(temp_bundle)
     resolved_sig = _resolve_signature(settings, canonical.encode("utf-8"), signature_b64)
 
-    await asyncio.to_thread(
+    written_path, existed_before = await asyncio.to_thread(
         _write_bundle_file_sync,
         settings.hostgrid_bundles_dir,
         clean_tool,
@@ -209,46 +254,52 @@ async def register_tool_bundle(
         tarball_bytes,
     )
 
-    existing = (
-        await session.execute(
-            select(ToolBundle).where(
-                ToolBundle.tool_name == clean_tool,
-                ToolBundle.version == clean_ver,
-                ToolBundle.arch == clean_arch,
+    try:
+        existing = (
+            await session.execute(
+                select(ToolBundle).where(
+                    ToolBundle.tool_name == clean_tool,
+                    ToolBundle.version == clean_ver,
+                    ToolBundle.arch == clean_arch,
+                )
             )
-        )
-    ).scalar_one_or_none()
-    if existing is None:
-        bundle = ToolBundle(
-            tool_name=clean_tool,
-            version=clean_ver,
-            arch=clean_arch,
-            filename=clean_file,
-            sha256=digest,
-            signature_b64=resolved_sig,
-            size_bytes=size_bytes,
-            is_active=True,
-        )
-        session.add(bundle)
-    else:
-        existing.filename = clean_file
-        existing.sha256 = digest
-        existing.signature_b64 = resolved_sig
-        existing.size_bytes = size_bytes
-        existing.is_active = True
-        existing.published_at = utc_now()
-        bundle = existing
+        ).scalar_one_or_none()
+        if existing is None:
+            bundle = ToolBundle(
+                tool_name=clean_tool,
+                version=clean_ver,
+                arch=clean_arch,
+                filename=clean_file,
+                sha256=digest,
+                signature_b64=resolved_sig,
+                size_bytes=size_bytes,
+                is_active=True,
+            )
+            session.add(bundle)
+        else:
+            existing.filename = clean_file
+            existing.sha256 = digest
+            existing.signature_b64 = resolved_sig
+            existing.size_bytes = size_bytes
+            existing.is_active = True
+            existing.published_at = utc_now()
+            bundle = existing
 
-    await append_audit_log(
-        session,
-        actor_id=actor.actor_id,
-        actor_username=actor.username,
-        action="tool_bundle.registered",
-        resource_type="tool_bundle",
-        resource_id=f"{clean_tool}:{clean_ver}:{clean_arch}",
-        details={"filename": clean_file, "sha256": digest, "size_bytes": size_bytes},
-    )
-    await session.commit()
+        await append_audit_log(
+            session,
+            actor_id=actor.actor_id,
+            actor_username=actor.username,
+            action="tool_bundle.registered",
+            resource_type="tool_bundle",
+            resource_id=f"{clean_tool}:{clean_ver}:{clean_arch}",
+            details={"filename": clean_file, "sha256": digest, "size_bytes": size_bytes},
+        )
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        if not existed_before:
+            written_path.unlink(missing_ok=True)
+        raise
     return _to_manifest_response(bundle)
 
 

@@ -16,6 +16,7 @@ from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.rbac import ActorContext
 from app.core.security import (
+    derive_bundle_hmac_key,
     sha256_hex,
     verify_ed25519_b64,
     verify_hmac_sha256_b64,
@@ -225,7 +226,42 @@ async def _check_signature_valid(
     ).scalar_one_or_none()
     if host is None or not host.credential_hash:
         return False
-    return verify_hmac_sha256_b64(host.credential_hash, manifest_bytes, sig_text)
+    derived_key = derive_bundle_hmac_key(host.credential_hash)
+    return verify_hmac_sha256_b64(derived_key, manifest_bytes, sig_text)
+
+
+async def _guard_against_signature_downgrade(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    manifest: BundleManifest,
+) -> None:
+    existing_host = (
+        await session.execute(
+            select(Host).where(Host.machine_id_hash == manifest.machine_id_hash)
+        )
+    ).scalar_one_or_none()
+    if existing_host is None or not existing_host.credential_hash:
+        return
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="bundle.signature_downgrade_rejected",
+        resource_type="offline_bundle",
+        resource_id=str(manifest.bundle_id),
+        details={"hostname": manifest.hostname, "host_id": str(existing_host.id)},
+    )
+    await session.commit()
+    raise DomainError(
+        status_code=422,
+        title="Signature Downgrade Rejected",
+        detail=(
+            "Enrolled hosts with active credentials cannot import bundles using "
+            "sha256_integrity_only mode."
+        ),
+        error_type="urn:hostgrid:error:signature_downgrade",
+    )
 
 
 async def _verify_bundle_signature(
@@ -238,6 +274,7 @@ async def _verify_bundle_signature(
     sig_bytes: bytes | None,
 ) -> None:
     if manifest.signature_mode == "sha256_integrity_only":
+        await _guard_against_signature_downgrade(session, actor=actor, manifest=manifest)
         return
 
     sig_text = sig_bytes.decode("utf-8", errors="replace").strip() if sig_bytes else ""

@@ -9,7 +9,7 @@ from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import ADMIN_ONLY, ALL_USER_ROLES, ActorContext, require_roles
-from app.db.models import EolCatalog, Finding, Host, Snapshot, SnapshotDriftItem
+from app.db.models import EolCatalog, Finding, Host, HostCveMatch, Snapshot, SnapshotDriftItem
 from app.schemas.common import PaginatedResponse
 from app.schemas.eol import (
     EolCatalogEntryIn,
@@ -29,7 +29,12 @@ from app.services.eol.detector import (
     evaluate_host_eol,
     normalize_os_version_key,
 )
-from app.services.normalizer.scoring import ScoringContext, deduplicate_and_score
+from app.services.normalizer.scoring import (
+    NormalizedFinding,
+    ScoringContext,
+    deduplicate_and_score,
+    score_finding,
+)
 from app.services.worm import append_audit_log
 
 
@@ -151,6 +156,93 @@ async def _recompute_snapshot_drift(session: AsyncSession, snapshot: Snapshot) -
     session.add_all(drift.items)
 
 
+def _extract_cvss_from_factors(factors: list[str]) -> float | None:
+    for item in factors:
+        if item.startswith("base_cvss:"):
+            try:
+                return float(item.split(":", 1)[1])
+            except ValueError:
+                return None
+    return None
+
+
+def _rescore_finding_row(row: Finding, ctx: ScoringContext) -> None:
+    factors = list(row.contextual_factors_json or [])
+    wildcard = any(f.startswith("exposed_wildcard_socket:") for f in factors)
+    loopback = "loopback_only_socket(-10)" in factors
+    raw_ports = (row.evidence_json or {}).get("listening_sockets")
+    ports = [str(p) for p in raw_ports] if isinstance(raw_ports, list) else []
+    rebuilt = NormalizedFinding(
+        fingerprint=row.fingerprint,
+        rule_id=row.rule_id,
+        source_tool=row.source_tool,
+        category=row.category,
+        base_severity=row.base_severity,
+        confidence=row.confidence,
+        title=row.title,
+        description=row.description,
+        evidence=dict(row.evidence_json or {}),
+        remediation=row.remediation,
+        reference_ids=list(row.reference_ids_json or []),
+        exposed_wildcard=wildcard,
+        loopback_only=loopback,
+        exposed_ports=ports,
+        cvss_score=_extract_cvss_from_factors(factors),
+    )
+    rescored = score_finding(rebuilt, ctx)
+    row.severity = rescored.severity
+    row.contextual_score = Decimal(f"{rescored.contextual_score:.2f}")
+    row.contextual_factors_json = rescored.contextual_factors
+
+
+async def _sync_cve_match_scores(
+    session: AsyncSession,
+    host: Host,
+    latest: Snapshot,
+    by_cve_pkg: dict[tuple[str, str], Finding],
+) -> None:
+    cve_matches = (
+        await session.execute(select(HostCveMatch).where(HostCveMatch.snapshot_id == latest.id))
+    ).scalars().all()
+    counts = {"critical": 0, "high": 0}
+    for match in cve_matches:
+        matched_finding = by_cve_pkg.get((match.cve_id, match.package_name))
+        if matched_finding is not None:
+            match.effective_severity = matched_finding.severity
+            match.contextual_score = matched_finding.contextual_score
+        if match.effective_severity in counts:
+            counts[match.effective_severity] += 1
+    latest.critical_cves_count = counts["critical"]
+    latest.high_cves_count = counts["high"]
+    host.critical_cves_count = counts["critical"]
+    host.high_cves_count = counts["high"]
+
+
+async def _rescore_snapshot_existing_findings(
+    session: AsyncSession,
+    host: Host,
+    latest: Snapshot,
+    *,
+    is_eol: bool,
+) -> None:
+    ctx = ScoringContext(is_eol=is_eol, environment=host.environment)
+    rows = (
+        await session.execute(
+            select(Finding).where(
+                Finding.snapshot_id == latest.id,
+                Finding.source_tool != "eol_engine",
+            )
+        )
+    ).scalars().all()
+    by_cve_pkg: dict[tuple[str, str], Finding] = {}
+    for row in rows:
+        _rescore_finding_row(row, ctx)
+        if row.source_tool == "cve_engine":
+            pkg = str((row.evidence_json or {}).get("package", ""))
+            by_cve_pkg[(row.rule_id, pkg)] = row
+    await _sync_cve_match_scores(session, host, latest, by_cve_pkg)
+
+
 async def _refresh_host_eol_findings(
     session: AsyncSession,
     host: Host,
@@ -167,6 +259,8 @@ async def _refresh_host_eol_findings(
     if latest is None:
         return
 
+    is_eol = eol_eval.status == "eol"
+    await _rescore_snapshot_existing_findings(session, host, latest, is_eol=is_eol)
     await session.execute(
         delete(Finding).where(
             Finding.snapshot_id == latest.id,
@@ -174,7 +268,7 @@ async def _refresh_host_eol_findings(
         )
     )
     if eol_eval.finding is not None:
-        ctx = ScoringContext(is_eol=(eol_eval.status == "eol"), environment=host.environment)
+        ctx = ScoringContext(is_eol=is_eol, environment=host.environment)
         scored = deduplicate_and_score([eol_eval.finding], ctx)
         session.add_all(
             [

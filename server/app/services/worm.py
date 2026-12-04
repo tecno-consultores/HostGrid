@@ -142,41 +142,35 @@ async def verify_audit_chain(
     *,
     actor: ActorContext | None = None,
 ) -> AuditVerifyResponse:
-    """Verify full monotonic sequence and SHA-256 chain integrity."""
+    """Verify full monotonic sequence and SHA-256 chain integrity via streaming chunks."""
     if actor is not None:
         require_roles(actor, ALL_USER_ROLES)
-    result = await session.execute(select(AuditLog).order_by(AuditLog.seq_num.asc()))
-    records = list(result.scalars().all())
-    if not records:
-        return AuditVerifyResponse(
-            valid=True,
-            checked_records=0,
-            first_seq_num=None,
-            last_seq_num=None,
-            last_record_hash=None,
-            broken_at_seq_num=None,
-        )
-
+    stmt = select(AuditLog).order_by(AuditLog.seq_num.asc()).execution_options(yield_per=500)
+    stream = await session.stream_scalars(stmt)
+    first_seq: int | None = None
+    last_seq: int | None = None
+    last_hash: str | None = None
+    checked = 0
     expected_prev = GENESIS_HASH
-    for idx, entry in enumerate(records, start=1):
-        if not _is_record_valid(entry, idx, expected_prev):
-            return AuditVerifyResponse(
-                valid=False,
-                checked_records=idx,
-                first_seq_num=records[0].seq_num,
-                last_seq_num=records[-1].seq_num,
-                last_record_hash=records[-1].record_hash,
-                broken_at_seq_num=entry.seq_num,
-            )
+    broken_at: int | None = None
+
+    async for entry in stream:
+        if first_seq is None:
+            first_seq = entry.seq_num
+        checked += 1
+        last_seq = entry.seq_num
+        last_hash = entry.record_hash
+        if broken_at is None and not _is_record_valid(entry, checked, expected_prev):
+            broken_at = entry.seq_num
         expected_prev = entry.record_hash
 
     return AuditVerifyResponse(
-        valid=True,
-        checked_records=len(records),
-        first_seq_num=records[0].seq_num,
-        last_seq_num=records[-1].seq_num,
-        last_record_hash=records[-1].record_hash,
-        broken_at_seq_num=None,
+        valid=(broken_at is None),
+        checked_records=checked,
+        first_seq_num=first_seq,
+        last_seq_num=last_seq,
+        last_record_hash=last_hash,
+        broken_at_seq_num=broken_at,
     )
 
 

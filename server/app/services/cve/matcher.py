@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import delete, desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.core.rbac import ADMIN_ONLY, ALL_USER_ROLES, ActorContext, require_roles
-from app.core.security import format_rfc3339
+from app.core.security import format_rfc3339, sha256_hex, utc_now
 from app.db.models import (
     CveAdvisory,
     Finding,
@@ -349,6 +355,94 @@ def _apply_advisory_update(
     existing.references_json = item.references
 
 
+_SYNC_BATCH_SIZE = 500
+
+
+def _escape_ilike(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _write_atomic_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".cve-", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_name, target)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _archive_raw_cve_feed_sync(
+    cache_dir: str,
+    *,
+    feed_format: str,
+    ecosystem: str | None,
+    raw_text: str,
+    parsed_count: int,
+) -> str:
+    raw_bytes = raw_text.encode("utf-8")
+    digest = sha256_hex(raw_bytes)
+    base = Path(cache_dir)
+    _write_atomic_bytes(base / f"{digest}.feed", raw_bytes)
+    meta_bytes = json.dumps(
+        {
+            "sha256": digest,
+            "feed_format": feed_format,
+            "ecosystem": ecosystem,
+            "parsed_count": parsed_count,
+            "size_bytes": len(raw_bytes),
+            "archived_at": format_rfc3339(utc_now()),
+        },
+        sort_keys=True,
+        indent=2,
+    ).encode("utf-8")
+    _write_atomic_bytes(base / f"{digest}.meta.json", meta_bytes)
+    return digest
+
+
+async def _upsert_advisory_items(
+    session: AsyncSession,
+    unique_items: list[CveAdvisoryIn],
+) -> int:
+    upserted = 0
+    for start in range(0, len(unique_items), _SYNC_BATCH_SIZE):
+        batch = unique_items[start : start + _SYNC_BATCH_SIZE]
+        for item in batch:
+            pkg_lower = item.package_name.lower()
+            existing = (
+                await session.execute(
+                    select(CveAdvisory).where(
+                        CveAdvisory.ecosystem == item.ecosystem,
+                        CveAdvisory.package_name == pkg_lower,
+                        CveAdvisory.cve_id == item.cve_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            cvss = Decimal(f"{item.cvss_score:.1f}") if item.cvss_score is not None else None
+            if existing is None:
+                session.add(
+                    CveAdvisory(
+                        cve_id=item.cve_id,
+                        ecosystem=item.ecosystem,
+                        package_name=pkg_lower,
+                        fixed_version=item.fixed_version,
+                        advisory_status=item.advisory_status,
+                        base_severity=item.base_severity,
+                        cvss_score=cvss,
+                        source_feed=item.source_feed,
+                        summary=item.summary,
+                        references_json=item.references,
+                    )
+                )
+            else:
+                _apply_advisory_update(existing, item, cvss)
+            upserted += 1
+        await session.flush()
+    return upserted
+
+
 async def sync_cve_advisories(
     session: AsyncSession,
     *,
@@ -358,38 +452,7 @@ async def sync_cve_advisories(
     """Upsert offline CVE advisories (admin only) and record WORM audit event."""
     require_roles(actor, ADMIN_ONLY)
     unique_items = _deduplicate_sync_items(payload.advisories)
-    upserted = 0
-    for item in unique_items:
-        pkg_lower = item.package_name.lower()
-        existing = (
-            await session.execute(
-                select(CveAdvisory).where(
-                    CveAdvisory.ecosystem == item.ecosystem,
-                    CveAdvisory.package_name == pkg_lower,
-                    CveAdvisory.cve_id == item.cve_id,
-                )
-            )
-        ).scalar_one_or_none()
-        cvss = Decimal(f"{item.cvss_score:.1f}") if item.cvss_score is not None else None
-        if existing is None:
-            session.add(
-                CveAdvisory(
-                    cve_id=item.cve_id,
-                    ecosystem=item.ecosystem,
-                    package_name=pkg_lower,
-                    fixed_version=item.fixed_version,
-                    advisory_status=item.advisory_status,
-                    base_severity=item.base_severity,
-                    cvss_score=cvss,
-                    source_feed=item.source_feed,
-                    summary=item.summary,
-                    references_json=item.references,
-                )
-            )
-        else:
-            _apply_advisory_update(existing, item, cvss)
-        upserted += 1
-
+    upserted = await _upsert_advisory_items(session, unique_items)
     await append_audit_log(
         session,
         actor_id=actor.actor_id,
@@ -432,8 +495,8 @@ async def _search_installed_packages_fallback(
             .where(
                 SnapshotPackage.snapshot_id.in_(latest_snap_ids),
                 or_(
-                    SnapshotPackage.name.ilike(pattern),
-                    SnapshotPackage.source_package.ilike(pattern),
+                    SnapshotPackage.name.ilike(pattern, escape="\\"),
+                    SnapshotPackage.source_package.ilike(pattern, escape="\\"),
                 ),
             )
             .limit(100)
@@ -476,7 +539,7 @@ async def search_cves_across_fleet(
     if not clean_q or not latest_snap_ids:
         return CveSearchResponse(query=clean_q, total=0, items=[])
 
-    pattern = f"%{clean_q}%"
+    pattern = f"%{_escape_ilike(clean_q)}%"
     rows = (
         await session.execute(
             select(HostCveMatch, Host)
@@ -484,8 +547,8 @@ async def search_cves_across_fleet(
             .where(
                 HostCveMatch.snapshot_id.in_(latest_snap_ids),
                 or_(
-                    HostCveMatch.cve_id.ilike(pattern),
-                    HostCveMatch.package_name.ilike(pattern),
+                    HostCveMatch.cve_id.ilike(pattern, escape="\\"),
+                    HostCveMatch.package_name.ilike(pattern, escape="\\"),
                 ),
             )
             .order_by(desc(HostCveMatch.contextual_score))
@@ -688,8 +751,9 @@ async def import_offline_cve_feed(
     *,
     actor: ActorContext,
     payload: CveFeedImportRequest,
+    settings: Settings | None = None,
 ) -> CveFeedImportResponse:
-    """Parse an offline OSV/Trivy/OVAL feed, upsert advisories, and optionally rescan fleet."""
+    """Parse an offline OSV/Trivy/OVAL feed, archive SHA-256 copy, upsert all, optionally rescan."""
     from app.services.cve.feed_parsers import parse_cve_feed
 
     require_roles(actor, ADMIN_ONLY)
@@ -698,11 +762,33 @@ async def import_offline_cve_feed(
         raw_text=payload.payload,
         default_ecosystem=payload.ecosystem,
     )
-    sync_res = await sync_cve_advisories(
+    feed_sha256: str | None = None
+    if settings is not None and settings.hostgrid_cve_cache_dir.strip():
+        feed_sha256 = await asyncio.to_thread(
+            _archive_raw_cve_feed_sync,
+            settings.hostgrid_cve_cache_dir.strip(),
+            feed_format=payload.feed_format,
+            ecosystem=payload.ecosystem,
+            raw_text=payload.payload,
+            parsed_count=len(advisories),
+        )
+    unique_items = _deduplicate_sync_items(advisories)
+    upserted = await _upsert_advisory_items(session, unique_items)
+    await append_audit_log(
         session,
-        actor=actor,
-        payload=CveSyncRequest(advisories=advisories[:5000]),
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="cve_feed.imported",
+        resource_type="cve_advisories",
+        resource_id=feed_sha256 or payload.feed_format,
+        details={
+            "feed_format": payload.feed_format,
+            "parsed": len(advisories),
+            "upserted": upserted,
+            "feed_sha256": feed_sha256,
+        },
     )
+    await session.commit()
     hosts_rescanned = 0
     total_matches = 0
     if payload.rescan_fleet:
@@ -712,7 +798,7 @@ async def import_offline_cve_feed(
     return CveFeedImportResponse(
         feed_format=payload.feed_format,
         parsed=len(advisories),
-        upserted=sync_res.upserted,
+        upserted=upserted,
         hosts_rescanned=hosts_rescanned,
         total_cve_matches=total_matches,
     )

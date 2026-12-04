@@ -101,9 +101,10 @@ class ServiceItem(StrictBaseModel):
 
 
 class ReposPayload(StrictBaseModel):
-    """Repository reachability and configured sources."""
+    """Repository reachability, GPG trust, and configured sources."""
 
     access_ok: bool | None = None
+    gpg_verified: bool | None = None
     configured_sources: list[str] = Field(default_factory=list)
     check_detail: str = Field(default="", max_length=255)
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.schemas.snapshot import ListeningSocket, NetworkPayload
+from app.schemas.snapshot import ListeningSocket, NetworkPayload, ServiceItem
 from app.services.normalizer.scoring import NormalizedFinding, compute_fingerprint
 
 WILDCARD_ADDRS: frozenset[str] = frozenset({"0.0.0.0", "::", "*", "[::]"})  # noqa: S104
@@ -24,29 +24,90 @@ SENSITIVE_WILDCARD_PORTS: dict[int, str] = {
     27017: "MongoDB expuesto en todas las interfaces",
 }
 
-INSECURE_SYSCTL_CHECKS: tuple[tuple[str, str, str, str, str], ...] = (
+INSECURE_SYSCTL_CHECKS: tuple[tuple[str, frozenset[str], str, str, str], ...] = (
     (
         "net.ipv4.ip_forward",
-        "1",
+        frozenset({"1"}),
         "medium",
         "IPv4 packet forwarding habilitado",
         "Deshabilitar net.ipv4.ip_forward=0 si el host no actúa como router o nodo contenedor.",
     ),
     (
         "kernel.kptr_restrict",
-        "0",
+        frozenset({"0"}),
         "medium",
         "Punteros del kernel expuestos (kernel.kptr_restrict=0)",
         "Configurar kernel.kptr_restrict=2 en /etc/sysctl.d/99-hardening.conf.",
     ),
     (
         "kernel.randomize_va_space",
-        "0",
+        frozenset({"0"}),
         "high",
         "ASLR deshabilitado en kernel (kernel.randomize_va_space=0)",
         "Habilitar ASLR completo configurando kernel.randomize_va_space=2.",
     ),
+    (
+        "net.ipv4.conf.all.accept_redirects",
+        frozenset({"1"}),
+        "medium",
+        "ICMP redirects entrantes permitidos (net.ipv4.conf.all.accept_redirects=1)",
+        "Configurar net.ipv4.conf.all.accept_redirects=0 para mitigar desvío de rutas ICMP.",
+    ),
+    (
+        "net.ipv4.conf.all.send_redirects",
+        frozenset({"1"}),
+        "low",
+        "ICMP redirects salientes permitidos (net.ipv4.conf.all.send_redirects=1)",
+        "Configurar net.ipv4.conf.all.send_redirects=0 en hosts que no enrutan tráfico.",
+    ),
+    (
+        "net.ipv4.tcp_syncookies",
+        frozenset({"0"}),
+        "high",
+        "Protección TCP SYN cookies deshabilitada (net.ipv4.tcp_syncookies=0)",
+        "Habilitar net.ipv4.tcp_syncookies=1 para mitigar inundaciones SYN.",
+    ),
+    (
+        "fs.suid_dumpable",
+        frozenset({"1", "2"}),
+        "medium",
+        "Core dumps habilitados para binarios SUID (fs.suid_dumpable!=0)",
+        "Configurar fs.suid_dumpable=0 para evitar fuga de secretos en volcados de memoria.",
+    ),
 )
+
+INSECURE_SSH_CHECKS: tuple[tuple[str, str, frozenset[str], str, str, str], ...] = (
+    (
+        "ssh.PermitRootLogin",
+        "SSH_PERMIT_ROOT_LOGIN",
+        frozenset({"yes"}),
+        "high",
+        "SSH permite acceso directo como root (PermitRootLogin yes)",
+        "Configurar PermitRootLogin no en /etc/ssh/sshd_config y recargar sshd.",
+    ),
+    (
+        "ssh.PasswordAuthentication",
+        "SSH_PASSWORD_AUTHENTICATION",
+        frozenset({"yes"}),
+        "medium",
+        "SSH permite autenticación por contraseña (PasswordAuthentication yes)",
+        "Deshabilitar PasswordAuthentication no y exigir llaves públicas o MFA/certificados SSH.",
+    ),
+)
+
+INSECURE_SERVICES: dict[str, tuple[str, str]] = {
+    "telnetd": ("Demonio Telnet sin cifrado activo", "high"),
+    "telnet": ("Servicio Telnet sin cifrado activo", "high"),
+    "vsftpd": ("Servidor FTP heredado activo (vsftpd)", "medium"),
+    "rshd": ("Demonio rsh sin cifrado activo", "high"),
+    "rsh": ("Servicio rsh sin cifrado activo", "high"),
+    "tftpd": ("Servidor TFTP sin autenticación activo", "medium"),
+    "tftp": ("Servicio TFTP sin autenticación activo", "medium"),
+    "rlogind": ("Demonio rlogin sin cifrado activo", "high"),
+    "rexecd": ("Demonio rexec sin cifrado activo", "high"),
+}
+
+_ACTIVE_SERVICE_STATES = frozenset({"running", "active", "enabled", "started"})
 
 
 def is_wildcard_address(addr: str) -> bool:
@@ -113,19 +174,43 @@ def analyze_network(network: NetworkPayload) -> list[NormalizedFinding]:
     return findings
 
 
-def analyze_sysctl(sysctl: dict[str, str]) -> list[NormalizedFinding]:
-    """Analyze collected kernel sysctl posture parameters."""
+def _analyze_ssh_directives(sysctl: dict[str, str]) -> list[NormalizedFinding]:
     findings: list[NormalizedFinding] = []
-    for key, bad_val, severity, title, remediation in INSECURE_SYSCTL_CHECKS:
+    for key, rule_id, bad_vals, severity, title, remediation in INSECURE_SSH_CHECKS:
+        raw = sysctl.get(key)
+        if raw is None or raw.strip().lower() not in bad_vals:
+            continue
+        findings.append(
+            NormalizedFinding(
+                fingerprint=compute_fingerprint("native_ssh", "hardening", rule_id, key),
+                rule_id=rule_id,
+                source_tool="native_ssh",
+                category="hardening",
+                base_severity=severity,
+                confidence="high",
+                title=title,
+                description=f"Directiva SSH {key}={raw.strip()} expone acceso administrativo.",
+                evidence={"directive": key, "value": raw.strip()},
+                remediation=remediation,
+                reference_ids=["CIS-SSH", f"SSH:{key}"],
+            )
+        )
+    return findings
+
+
+def analyze_sysctl(sysctl: dict[str, str]) -> list[NormalizedFinding]:
+    """Analyze collected kernel sysctl posture parameters and SSH directives."""
+    findings: list[NormalizedFinding] = []
+    for key, bad_vals, severity, title, remediation in INSECURE_SYSCTL_CHECKS:
         current = sysctl.get(key)
-        if current is None or current.strip() != bad_val:
+        if current is None or current.strip() not in bad_vals:
             continue
         rule_id = f"SYSCTL_{key.upper().replace('.', '_')}"
         findings.append(
             NormalizedFinding(
-                fingerprint=compute_fingerprint("native_systemd", "hardening", rule_id, key),
+                fingerprint=compute_fingerprint("native_sysctl", "hardening", rule_id, key),
                 rule_id=rule_id,
-                source_tool="native_systemd",
+                source_tool="native_sysctl",
                 category="hardening",
                 base_severity=severity,
                 confidence="high",
@@ -134,6 +219,48 @@ def analyze_sysctl(sysctl: dict[str, str]) -> list[NormalizedFinding]:
                 evidence={"parameter": key, "value": current.strip()},
                 remediation=remediation,
                 reference_ids=[f"SYSCTL:{key}"],
+            )
+        )
+    findings.extend(_analyze_ssh_directives(sysctl))
+    return findings
+
+
+def _normalize_service_key(name: str) -> str:
+    cleaned = name.strip().lower()
+    for suffix in (".service", ".socket", ".daemon"):
+        if cleaned.endswith(suffix):
+            return cleaned[: -len(suffix)]
+    return cleaned
+
+
+def analyze_services(services: list[ServiceItem]) -> list[NormalizedFinding]:
+    """Detect active legacy insecure system daemons from init service inventory."""
+    findings: list[NormalizedFinding] = []
+    for svc in services:
+        if svc.state.strip().lower() not in _ACTIVE_SERVICE_STATES:
+            continue
+        svc_key = _normalize_service_key(svc.name)
+        meta = INSECURE_SERVICES.get(svc_key)
+        if meta is None:
+            continue
+        title, severity = meta
+        rule_id = f"INSECURE_SERVICE_{svc_key.upper()}"
+        findings.append(
+            NormalizedFinding(
+                fingerprint=compute_fingerprint("native_systemd", "hardening", rule_id, svc_key),
+                rule_id=rule_id,
+                source_tool="native_systemd",
+                category="hardening",
+                base_severity=severity,
+                confidence="high",
+                title=f"{title} ({svc.name})",
+                description=(
+                    f"El servicio heredado inseguro '{svc.name}' figura '{svc.state}' "
+                    f"bajo {svc.init_system}."
+                ),
+                evidence=svc.model_dump(),
+                remediation=f"Detener y deshabilitar '{svc.name}' y migrar a protocolos cifrados.",
+                reference_ids=["CWE-319"],
             )
         )
     return findings

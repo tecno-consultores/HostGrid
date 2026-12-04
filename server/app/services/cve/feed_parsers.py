@@ -160,23 +160,71 @@ def _parse_json_payload(raw_text: str) -> Any:
         ) from exc
 
 
-def _fixed_from_range(rng: Any) -> str | None:
+def _step_osv_event(
+    event: Any,
+    cur_intro: str | None,
+    pairs: list[tuple[str | None, str | None]],
+) -> str | None:
+    if not isinstance(event, dict):
+        return cur_intro
+    if event.get("introduced") is not None:
+        return _clean_feed_text(event["introduced"], 64) or None
+    if event.get("fixed"):
+        fixed = _clean_feed_text(event["fixed"], 64) or None
+        if fixed:
+            pairs.append((cur_intro, fixed))
+            return None
+    return cur_intro
+
+
+def _pairs_from_osv_range(rng: Any) -> list[tuple[str | None, str | None]]:
     if not isinstance(rng, dict):
-        return None
+        return []
+    pairs: list[tuple[str | None, str | None]] = []
+    cur_intro: str | None = None
     for event in rng.get("events", []):
-        if isinstance(event, dict) and event.get("fixed"):
-            cleaned = _clean_feed_text(event["fixed"], 128)
-            if cleaned:
-                return cleaned
+        cur_intro = _step_osv_event(event, cur_intro, pairs)
+    if cur_intro and cur_intro != "0":
+        pairs.append((cur_intro, None))
+    return pairs
+
+
+def _format_osv_branch(intro: str | None, fixed: str | None, *, multi: bool) -> str | None:
+    has_intro = bool(intro and intro != "0")
+    if has_intro and fixed:
+        return f">={intro},<{fixed}"
+    if has_intro:
+        return f">={intro}"
+    if fixed:
+        return f"<{fixed}" if multi else fixed
     return None
+
+
+def _join_branches_bounded(branches: list[str], max_len: int = 128) -> str | None:
+    selected: list[str] = []
+    total_len = 0
+    for item in branches:
+        sep = 4 if selected else 0
+        if total_len + sep + len(item) > max_len:
+            break
+        selected.append(item)
+        total_len += sep + len(item)
+    return " || ".join(selected) if selected else None
 
 
 def _extract_osv_fixed_version(affected: dict[str, Any]) -> str | None:
+    pairs: list[tuple[str | None, str | None]] = []
     for rng in affected.get("ranges", []):
-        fixed = _fixed_from_range(rng)
-        if fixed is not None:
-            return fixed
-    return None
+        pairs.extend(_pairs_from_osv_range(rng))
+    if not pairs:
+        return None
+    multi = len(pairs) > 1
+    branches = [
+        expr
+        for intro, fixed in pairs
+        if (expr := _format_osv_branch(intro, fixed, multi=multi)) is not None
+    ]
+    return _join_branches_bounded(branches)
 
 
 def _extract_osv_score_entry(
@@ -426,8 +474,10 @@ def _extract_oval_state_evr(node: _XmlNode) -> str | None:
             continue
         op = child.attrib.get("operation", "less than").strip().lower()
         if op in _LESS_THAN_OPS and child.text:
-            cleaned = _clean_feed_text(child.text, 128)
-            return cleaned or None
+            cleaned = _clean_feed_text(child.text, 124)
+            if not cleaned:
+                return None
+            return f"<={cleaned}" if op == "less than or equal" else cleaned
     return None
 
 

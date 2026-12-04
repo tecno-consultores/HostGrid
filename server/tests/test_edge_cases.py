@@ -24,6 +24,7 @@ from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.rbac import ActorContext, Role
 from app.core.security import (
+    derive_bundle_hmac_key,
     sha256_hex,
     verify_ed25519_b64,
     verify_hmac_sha256_b64,
@@ -458,12 +459,16 @@ async def test_enrollment_reenroll_mismatch_filters_and_endpoints(
     assert logs_resp.status_code == 200
     assert logs_resp.json()["total"] >= 1
 
+    v1_tar = _make_tar_gz([("lynis", b"v1-bytes")])
+    v2_tar = _make_tar_gz([("lynis", b"v2-bytes")])
+    v3_tar = _make_tar_gz([("lynis", b"v3-bytes")])
+
     # Agent auth on tool bundle endpoints + signature verification on update
     reg_b = await api_client.post(
         "/api/v1/bundles/register",
         headers=admin_hdr,
         data={"tool_name": "lynis", "version": "3.1.4", "arch": "noarch"},
-        files={"file": ("lynis-3.1.4.tar.gz", b"v1-bytes", "application/gzip")},
+        files={"file": ("lynis-3.1.4.tar.gz", v1_tar, "application/gzip")},
     )
     assert reg_b.status_code == 201
     # Reusing v1 signature for different tarball bytes must be rejected (422)
@@ -476,7 +481,7 @@ async def test_enrollment_reenroll_mismatch_filters_and_endpoints(
             "arch": "noarch",
             "signature_b64": reg_b.json()["signature_b64"],
         },
-        files={"file": ("lynis-3.1.4.tar.gz", b"v2-bytes", "application/gzip")},
+        files={"file": ("lynis-3.1.4.tar.gz", v2_tar, "application/gzip")},
     )
     assert forged_b.status_code == 422
 
@@ -485,7 +490,7 @@ async def test_enrollment_reenroll_mismatch_filters_and_endpoints(
         "/api/v1/bundles/register",
         headers=admin_hdr,
         data={"tool_name": "lynis", "version": "3.1.4", "arch": "noarch"},
-        files={"file": ("lynis-3.1.4.tar.gz", b"v2-bytes", "application/gzip")},
+        files={"file": ("lynis-3.1.4.tar.gz", v2_tar, "application/gzip")},
     )
     assert reg_b2.status_code == 201
 
@@ -499,7 +504,7 @@ async def test_enrollment_reenroll_mismatch_filters_and_endpoints(
             "arch": "noarch",
             "signature_b64": reg_b2.json()["signature_b64"],
         },
-        files={"file": ("lynis-3.1.4.tar.gz", b"v2-bytes", "application/gzip")},
+        files={"file": ("lynis-3.1.4.tar.gz", v2_tar, "application/gzip")},
     )
     assert reg_b2_sig.status_code == 201
 
@@ -513,7 +518,7 @@ async def test_enrollment_reenroll_mismatch_filters_and_endpoints(
             "arch": "noarch",
             "signature_b64": "!!!not-base64!!!",
         },
-        files={"file": ("lynis-3.1.5.tar.gz", b"v3-bytes", "application/gzip")},
+        files={"file": ("lynis-3.1.5.tar.gz", v3_tar, "application/gzip")},
     )
     assert bad_b64.status_code == 422
 
@@ -526,7 +531,7 @@ async def test_enrollment_reenroll_mismatch_filters_and_endpoints(
             "arch": "noarch",
             "signature_b64": base64.b64encode(b"short").decode("ascii"),
         },
-        files={"file": ("lynis-3.1.5.tar.gz", b"v3-bytes", "application/gzip")},
+        files={"file": ("lynis-3.1.5.tar.gz", v3_tar, "application/gzip")},
     )
     assert short_sig.status_code == 422
 
@@ -540,7 +545,7 @@ async def test_enrollment_reenroll_mismatch_filters_and_endpoints(
         headers=agent_hdr,
     )
     assert agent_dl.status_code == 200
-    assert agent_dl.content == b"v2-bytes"
+    assert agent_dl.content == v2_tar
 
     not_found_b = await api_client.get(
         "/api/v1/bundles/lynis/9.9.9/manifest",
@@ -681,7 +686,7 @@ async def test_bundle_importer_all_security_rejections_and_hmac_host(
         }
     ).encode("utf-8")
     mac = base64.b64encode(
-        hmac.new(cred_hash.encode("utf-8"), manifest_bytes, hashlib.sha256).digest()
+        hmac.new(derive_bundle_hmac_key(cred_hash), manifest_bytes, hashlib.sha256).digest()
     )
     hmac_bundle = _make_tar_gz(
         [
@@ -736,7 +741,8 @@ async def test_bundle_importer_all_security_rejections_and_hmac_host(
         )
     ).status_code == 422
 
-    # Invalid snapshot.json content
+    # Invalid snapshot.json content (unenrolled host for schema path)
+    unenrolled_mid = sha256_hex("srv-unenrolled-airgap-01")
     bad_snap_bytes = b"not-json"
     bad_snap_manifest = json.dumps(
         {
@@ -744,7 +750,7 @@ async def test_bundle_importer_all_security_rejections_and_hmac_host(
             "bundle_id": str(uuid4()),
             "created_at": datetime.now(UTC).isoformat(),
             "hostname": "srv-hmac-01",
-            "machine_id_hash": mid,
+            "machine_id_hash": unenrolled_mid,
             "agent_version": "0.1.0",
             "signature_mode": "sha256_integrity_only",
             "files": {
@@ -832,7 +838,7 @@ async def test_bundle_importer_all_security_rejections_and_hmac_host(
             "bundle_id": str(uuid4()),
             "created_at": datetime.now(UTC).isoformat(),
             "hostname": "srv-hmac-01",
-            "machine_id_hash": mid,
+            "machine_id_hash": unenrolled_mid,
             "agent_version": "0.1.0",
             "signature_mode": "sha256_integrity_only",
             "files": {
@@ -863,7 +869,7 @@ async def test_bundle_importer_all_security_rejections_and_hmac_host(
     spoof_host_snap = json.dumps(
         {
             "hostname": "other-host",
-            "machine_id_hash": mid,
+            "machine_id_hash": unenrolled_mid,
             "collected_at": datetime.now(UTC).isoformat(),
             "agent_version": "0.1.0",
             "probe": {
@@ -883,7 +889,7 @@ async def test_bundle_importer_all_security_rejections_and_hmac_host(
             "bundle_id": str(uuid4()),
             "created_at": datetime.now(UTC).isoformat(),
             "hostname": "srv-hmac-01",
-            "machine_id_hash": mid,
+            "machine_id_hash": unenrolled_mid,
             "agent_version": "0.1.0",
             "signature_mode": "sha256_integrity_only",
             "files": {

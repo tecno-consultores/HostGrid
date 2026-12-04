@@ -6,6 +6,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -33,7 +34,11 @@ from app.services.drift.engine import (
 )
 from app.services.eol.detector import EolEvaluation, evaluate_host_eol
 from app.services.normalizer.lynis_parser import ParsedLynisReport, parse_lynis_report
-from app.services.normalizer.native_analyzers import analyze_network, analyze_sysctl
+from app.services.normalizer.native_analyzers import (
+    analyze_network,
+    analyze_services,
+    analyze_sysctl,
+)
 from app.services.normalizer.scoring import (
     NormalizedFinding,
     ScoredFinding,
@@ -114,6 +119,24 @@ async def _resolve_or_upsert_host(
     return host
 
 
+def _apply_host_lynis_and_repo_fields(
+    *,
+    host: Host,
+    payload: SnapshotIngestRequest,
+    lynis_parsed: ParsedLynisReport,
+    prev_snapshot: Snapshot | None,
+) -> None:
+    host.repo_access_ok = payload.repos.access_ok
+    if payload.repos.gpg_verified is not None:
+        host.gpg_verified = payload.repos.gpg_verified
+    if lynis_parsed.hardening_index is not None:
+        prev_idx = prev_snapshot.hardening_index if prev_snapshot is not None else None
+        host.last_hardening_index = lynis_parsed.hardening_index
+        host.last_hardening_delta = compute_hardening_delta(lynis_parsed.hardening_index, prev_idx)
+    if lynis_parsed.lynis_version or payload.lynis.lynis_version:
+        host.last_lynis_version = lynis_parsed.lynis_version or payload.lynis.lynis_version
+
+
 def _update_host_posture(
     *,
     host: Host,
@@ -133,19 +156,21 @@ def _update_host_posture(
     host.connectivity_mode = payload.connectivity_mode
     host.eol_status = eol.status
     host.eol_date = eol.eol_date
-    host.repo_access_ok = payload.repos.access_ok
+    if payload.hostname:
+        host.hostname = payload.hostname
+    host.environment = payload.environment
     host.capabilities_json = {
         key: val.model_dump() for key, val in payload.probe.capabilities.items()
     }
     host.critical_cves_count = critical_cves
     host.high_cves_count = high_cves
     host.last_seen_at = utc_now()
-    if lynis_parsed.hardening_index is not None:
-        prev_idx = prev_snapshot.hardening_index if prev_snapshot is not None else None
-        host.last_hardening_index = lynis_parsed.hardening_index
-        host.last_hardening_delta = compute_hardening_delta(lynis_parsed.hardening_index, prev_idx)
-    if lynis_parsed.lynis_version or payload.lynis.lynis_version:
-        host.last_lynis_version = lynis_parsed.lynis_version or payload.lynis.lynis_version
+    _apply_host_lynis_and_repo_fields(
+        host=host,
+        payload=payload,
+        lynis_parsed=lynis_parsed,
+        prev_snapshot=prev_snapshot,
+    )
 
 
 def _build_finding_models(
@@ -262,6 +287,7 @@ async def _persist_snapshot_pipeline(
         *lynis_parsed.findings,
         *analyze_network(payload.network),
         *analyze_sysctl(payload.sysctl),
+        *analyze_services(payload.services),
         *cve_result.findings,
     ]
     if eol.finding is not None:
@@ -335,6 +361,19 @@ async def _persist_snapshot_pipeline(
         drift_summary=drift.summary,
         bundle_sha256=bundle_sha256,
     )
+    return await _commit_with_idempotency_race_guard(
+        session,
+        response=response,
+        idempotency_meta=idempotency_meta,
+    )
+
+
+async def _commit_with_idempotency_race_guard(
+    session: AsyncSession,
+    *,
+    response: SnapshotCreatedResponse,
+    idempotency_meta: tuple[str, str, str] | None,
+) -> SnapshotCreatedResponse:
     if idempotency_meta is not None:
         key_val, endpoint_val, scope_val = idempotency_meta
         session.add(
@@ -346,7 +385,18 @@ async def _persist_snapshot_pipeline(
                 response_json=response.model_dump(mode="json"),
             )
         )
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        if idempotency_meta is not None:
+            key_val, endpoint_val, scope_val = idempotency_meta
+            cached = await _lookup_idempotent_snapshot(
+                session, key=key_val, endpoint=endpoint_val, actor_scope=scope_val
+            )
+            if cached is not None:
+                return cached
+        raise
     return response
 
 

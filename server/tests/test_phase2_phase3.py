@@ -966,9 +966,20 @@ async def test_tool_bundle_arch_query_disambiguation(api_client: httpx.AsyncClie
     oper_jwt = await login_as(api_client, "operator_u", "OperPass!123")
     oper_hdr = {"Authorization": f"Bearer {oper_jwt}"}
 
-    amd64_payload = b"amd64-lynis-portable-bytes"
-    arm64_payload = b"arm64-lynis-portable-bytes"
-    noarch_payload = b"noarch-lynis-portable-bytes"
+    def _tiny_tar(label: bytes) -> bytes:
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="lynis")
+            info.size = len(label)
+            tf.addfile(info, io.BytesIO(label))
+        return buf.getvalue()
+
+    amd64_payload = _tiny_tar(b"amd64-lynis-portable-bytes")
+    arm64_payload = _tiny_tar(b"arm64-lynis-portable-bytes")
+    noarch_payload = _tiny_tar(b"noarch-lynis-portable-bytes")
 
     for arch, fname, content in (
         ("amd64", "lynis-3.2.0-amd64.tar.gz", amd64_payload),
@@ -1045,8 +1056,8 @@ async def test_tool_bundle_arch_query_disambiguation(api_client: httpx.AsyncClie
     ).status_code == 400
 
     # Two architectures sharing the SAME filename MUST NOT overwrite each other on disk
-    shared_amd = b"shared-name-amd64-payload"
-    shared_arm = b"shared-name-arm64-payload"
+    shared_amd = _tiny_tar(b"shared-name-amd64-payload")
+    shared_arm = _tiny_tar(b"shared-name-arm64-payload")
     for arch, payload in (("amd64", shared_amd), ("arm64", shared_arm)):
         reg_shared = await api_client.post(
             "/api/v1/bundles/register",

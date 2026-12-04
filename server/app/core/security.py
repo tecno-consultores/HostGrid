@@ -15,10 +15,12 @@ import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import Argon2Error, InvalidHashError
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from app.core.errors import DomainError
 
@@ -137,9 +139,29 @@ def verify_ed25519_b64(pubkey_b64: str, message: bytes, signature_b64: str) -> b
         return False
 
 
-def verify_hmac_sha256_b64(key_material: str, message: bytes, signature_b64: str) -> bool:
+_BUNDLE_HMAC_HKDF_SALT = b"hostgrid-bundle-hmac-v1"
+_BUNDLE_HMAC_HKDF_INFO = b"hostgrid:bundle:hmac_host:v1"
+
+
+def derive_bundle_hmac_key(credential_hash: str) -> bytes:
+    """Derive a domain-separated 256-bit HMAC key from host credential_hash via HKDF-SHA256."""
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=_BUNDLE_HMAC_HKDF_SALT,
+        info=_BUNDLE_HMAC_HKDF_INFO,
+    )
+    return hkdf.derive(credential_hash.encode("utf-8"))
+
+
+def verify_hmac_sha256_b64(
+    key_material: bytes | str,
+    message: bytes,
+    signature_b64: str,
+) -> bool:
     """Verify a base64 HMAC-SHA256 digest in constant time."""
-    expected = hmac.new(key_material.encode("utf-8"), message, hashlib.sha256).digest()
+    raw_key = key_material.encode("utf-8") if isinstance(key_material, str) else key_material
+    expected = hmac.new(raw_key, message, hashlib.sha256).digest()
     try:
         provided = base64.b64decode(signature_b64.strip(), validate=True)
     except ValueError:

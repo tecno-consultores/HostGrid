@@ -5,6 +5,17 @@ from __future__ import annotations
 import re
 
 _TOKEN_RE = re.compile(r"(\d+|~|\D)")
+_APK_PRE_RE = re.compile(r"_(alpha|beta|pre|rc)(?=\d|$)", re.IGNORECASE)
+_APK_PRE_MAP = {
+    "alpha": "~0alpha",
+    "beta": "~1beta",
+    "pre": "~2pre",
+    "rc": "~3rc",
+}
+
+
+def _normalize_apk_prerelease(version: str) -> str:
+    return _APK_PRE_RE.sub(lambda m: _APK_PRE_MAP[m.group(1).lower()], version)
 
 
 def _split_epoch(version: str) -> tuple[int, str]:
@@ -69,8 +80,8 @@ def _compare_segment(left: str, right: str) -> int:
 
 def compare_distro_versions(installed: str, fixed: str) -> int:
     """Compare two distro package versions returning -1 (<), 0 (==), or 1 (>)."""
-    epoch_l, body_l = _split_epoch(installed.strip())
-    epoch_r, body_r = _split_epoch(fixed.strip())
+    epoch_l, body_l = _split_epoch(_normalize_apk_prerelease(installed.strip()))
+    epoch_r, body_r = _split_epoch(_normalize_apk_prerelease(fixed.strip()))
     if epoch_l != epoch_r:
         return -1 if epoch_l < epoch_r else 1
 
@@ -82,8 +93,29 @@ def compare_distro_versions(installed: str, fixed: str) -> int:
     return _compare_segment(rev_l, rev_r)
 
 
+def _matches_atom(installed: str, atom: str) -> bool:
+    clean = atom.strip()
+    if clean.startswith("<="):
+        return compare_distro_versions(installed, clean[2:]) <= 0
+    if clean.startswith(">="):
+        return compare_distro_versions(installed, clean[2:]) >= 0
+    if clean.startswith("<"):
+        return compare_distro_versions(installed, clean[1:]) < 0
+    if clean.startswith(">"):
+        return compare_distro_versions(installed, clean[1:]) > 0
+    return compare_distro_versions(installed, clean) < 0
+
+
+def _matches_branch(installed: str, branch: str) -> bool:
+    atoms = [part.strip() for part in branch.split(",") if part.strip()]
+    if not atoms:
+        return False
+    return all(_matches_atom(installed, atom) for atom in atoms)
+
+
 def is_version_vulnerable(installed: str, fixed_version: str | None) -> bool:
-    """Return True if installed version is strictly older than fixed_version (or no fix exists)."""
+    """Return True if installed matches a vulnerable version or range expression."""
     if fixed_version is None or not fixed_version.strip():
         return True
-    return compare_distro_versions(installed, fixed_version) < 0
+    branches = [b.strip() for b in fixed_version.split("||") if b.strip()]
+    return any(_matches_branch(installed, branch) for branch in branches)

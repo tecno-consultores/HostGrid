@@ -55,11 +55,14 @@ def test_settings(tmp_path: Path, ed25519_keys: tuple[str, str]) -> Settings:
     db_file = tmp_path / "test_hostgrid.db"
     bundles_dir = tmp_path / "bundles"
     bundles_dir.mkdir(parents=True, exist_ok=True)
+    cve_cache_dir = tmp_path / "cve-cache"
+    cve_cache_dir.mkdir(parents=True, exist_ok=True)
     return Settings(
         HOSTGRID_ENV="testing",
         HOSTGRID_JWT_SECRET=secrets.token_hex(32),
         DATABASE_URL=f"sqlite+aiosqlite:///{db_file}",
         HOSTGRID_BUNDLES_DIR=str(bundles_dir),
+        HOSTGRID_CVE_CACHE_DIR=str(cve_cache_dir),
         HOSTGRID_BUNDLE_SIGNING_PRIVKEY_B64=priv_b64,
         HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64=pub_b64,
         HOSTGRID_MAX_BUNDLE_SIZE_MB=2,

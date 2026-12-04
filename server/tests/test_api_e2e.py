@@ -430,7 +430,13 @@ async def test_airgapped_bundle_security_and_tool_bundles(
     assert agentless_resp.status_code == 201
     assert agentless_resp.json()["eol_status"] == "eol"
 
-    tar_payload = b"fake-lynis-portable-tarball-content"
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        body = b"#!/bin/sh\necho ok\n"
+        info = tarfile.TarInfo(name="lynis/lynis")
+        info.size = len(body)
+        tf.addfile(info, io.BytesIO(body))
+    tar_payload = tar_buf.getvalue()
     reg_bundle = await api_client.post(
         "/api/v1/bundles/register",
         headers=oper_hdr,

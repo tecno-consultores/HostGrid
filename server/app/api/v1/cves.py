@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import DbSession, UserActor
+from app.api.deps import AppSettings, DbSession, UserActor
 from app.schemas.host import (
     CveFeedImportRequest,
     CveFeedImportResponse,
@@ -50,9 +50,15 @@ async def import_feed(
     payload: CveFeedImportRequest,
     actor: UserActor,
     session: DbSession,
+    settings: AppSettings,
 ) -> CveFeedImportResponse:
     """Import raw offline OSV JSON, Trivy JSON, or OVAL XML vulnerability feeds (admin only)."""
-    return await import_offline_cve_feed(session, actor=actor, payload=payload)
+    return await import_offline_cve_feed(
+        session,
+        actor=actor,
+        payload=payload,
+        settings=settings,
+    )
 
 
 @router.post("/rescan-fleet", response_model=FleetRescanResponse)
