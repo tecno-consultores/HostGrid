@@ -42,7 +42,7 @@ services:
       retries: 5
 
   server:
-    image: <your-namespace>/hostgrid-server:0.1.0
+    image: sinfallas/hostgrid-server:0.1.0
     restart: unless-stopped
     read_only: true
     tmpfs:

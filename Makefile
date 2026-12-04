@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 
 VERSION ?= 0.1.0
-GO_IMAGE ?= golang:1.22-alpine
+GO_IMAGE ?= golang:1.27-alpine
 PY_IMAGE ?= python:3.12-slim
 NODE_IMAGE ?= node:22-alpine
 PG_IMAGE ?= postgres:17-alpine
@@ -30,7 +30,7 @@ DOCKER_HARDEN := --rm --restart=no --init --cpus=2 --memory=2g --pids-limit=256 
         build-relay lint-relay test-relay \
         lint-server test-server lint-shell test-bats \
         lint-web test-web build-web \
-        package-linux sbom \
+        package-linux sbom publish-images \
         test test-pg test-e2e-stack scan-trivy \
         backup-pg restore-pg \
         generate-pki bundle-lynis validate-compose \
@@ -330,6 +330,9 @@ validate-compose: ## Valida sintaxis de docker-compose.yml y docker-compose.inte
 	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" config --quiet
 	docker compose -f "$(QA_COMPOSE_FILE)" config --quiet
 	@echo "docker-compose.yml, docker-compose.integration.yml y docker-compose.qa.yml válidos."
+
+publish-images: ## Compila multi-arch (amd64, arm64), escanea con Trivy y publica en Docker Hub
+	@"$(CURDIR)/scripts/build.sh" "$(VERSION)"
 
 qa-lint: lint-agent lint-relay lint-server lint-web lint-shell validate-compose ## Compuerta QA-11X L01-L02 (linters, tipado estricto, secretos e IaC)
 	@"$(CURDIR)/scripts/verificar-secretos.sh"

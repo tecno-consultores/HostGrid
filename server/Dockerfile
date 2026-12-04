@@ -19,12 +19,24 @@ RUN uv sync --frozen --no-dev --no-editable --no-cache
 
 FROM python:3.12-slim AS runtime
 
+ARG BUILD_DATE="unknown"
+ARG VERSION="0.1.0"
+LABEL org.opencontainers.image.title="HostGrid Server (Control Plane)" \
+      org.opencontainers.image.description="Offline-first Linux security control plane: distro-aware CVEs, drift, WORM audit & governed patching API." \
+      org.opencontainers.image.source="https://github.com/tecno-consultores/HostGrid" \
+      org.opencontainers.image.licenses="GPL-3.0-only" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
     HOME="/tmp"
 
-RUN addgroup --system --gid 10001 hostgrid \
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && addgroup --system --gid 10001 hostgrid \
     && adduser --system --uid 10001 --ingroup hostgrid --home /tmp --no-create-home hostgrid \
     && mkdir -p /var/lib/hostgrid/bundles /var/lib/hostgrid/cve-cache \
     && chown -R hostgrid:hostgrid /var/lib/hostgrid

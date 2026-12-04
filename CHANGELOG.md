@@ -5,6 +5,7 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 ## [Unreleased]
 
 ### Añadido
+- **Publicación Multi-Arquitectura en Docker Hub (`scripts/build.sh`)**: compilación `linux/amd64,linux/arm64` con `docker buildx`, verificación de coherencia de versión, smoke tests no-root, escaneo obligatorio `Trivy image` (`0 HIGH/CRITICAL`) y publicación de `sinfallas/hostgrid-{server,web,relay}:{0.1.0,latest}` + target `make publish-images`.
 - **Documentación Docker Hub por imagen**: creados `README.hostgrid-server.md`, `README.hostgrid-web.md` y `README.hostgrid-relay.md` en la raíz con especificaciones de puertos, variables de entorno, volúmenes, endurecimiento y ejemplos Compose.
 - **Consola Web Hito 6 (Paridad API ↔ UI)**: panel `OpsTelemetryPanel` en `/operations` con visor de métricas Prometheus 0.0.4 (`GET /api/v1/ops/metrics`), historial responsivo accesible de entregas de webhooks HMAC-SHA256 (`GET /api/v1/alerts/deliveries`) y pruebas unitarias dedicadas (`Badges`, `ScoreTrendChart`, `OpsTelemetryPanel`, `prometheus.ts`) con soporte de cobertura `@vitest/coverage-v8`.
 - **Endurecimiento de Builds y Reproducibilidad**: `web/.npmrc` (`ignore-scripts=true`, `engine-strict=true`), lockfile congelado `server/uv.lock` en `server/Dockerfile` (`uv export --frozen --no-dev`), bandera `-mod=readonly` en `relay/Dockerfile` y compilación Go, más configuración `.golangci.yml` y `web/stryker.conf.json`.
@@ -15,6 +16,7 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 - Desacoplado `init_schema` en `server/app/db/schema.py` eliminando la dependencia cíclica `base.py <-> models.py` (`0` violaciones topológicas AST).
 
 ### Seguridad
+- Actualizado el compilador Go en `relay/Dockerfile` y `Makefile` (`golang:1.22-alpine -> golang:1.27-alpine`, Go `1.27.4`) resolviendo 26 CVEs (`25 HIGH`, `1 CRITICAL`) de la biblioteca estándar de Go detectados por `Trivy image`.
 - Actualizada `cryptography` (`45.0.7 -> 51.0.1`) y `react-router-dom` (`6.x -> 7.18.7`) resolviendo 5 CVEs `HIGH` (`CVE-2026-26007`, `CVE-2026-69247`, `CVE-2026-69249`, `GHSA-537c-gmf6-5ccf`, `CVE-2026-139998`) y fijada `opentelemetry-api<1.46.0` en `server/uv.lock` (`Trivy: 0 HIGH/CRITICAL`).
 
 ## [0.1.0] — 2026-11-28

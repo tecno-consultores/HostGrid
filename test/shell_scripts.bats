@@ -98,3 +98,16 @@
   run sh tools-packaging/build_linux_packages.sh --version "1.0;rm -rf /"
   [ "$status" -eq 2 ]
 }
+
+@test "scripts/build.sh prints usage, validates version coherence, and rejects unknown flags" {
+  run bash scripts/build.sh --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Uso: ./scripts/build.sh"* ]]
+
+  run bash scripts/build.sh --check-version-only
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Coherencia de versión"* ]]
+
+  run bash scripts/build.sh --unknown-flag
+  [ "$status" -eq 2 ]
+}

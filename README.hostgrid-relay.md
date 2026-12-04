@@ -25,7 +25,7 @@ Zero-dependency static Go (`CGO_ENABLED=0`) DMZ Relay node for **HostGrid**. Ope
 ```yaml
 services:
   relay:
-    image: <your-namespace>/hostgrid-relay:0.1.0
+    image: sinfallas/hostgrid-relay:0.1.0
     restart: unless-stopped
     read_only: true
     tmpfs:

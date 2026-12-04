@@ -35,7 +35,7 @@ Operations web console for **HostGrid** (React + TypeScript + Vite + Tailwind CS
 ```yaml
 services:
   web:
-    image: <your-namespace>/hostgrid-web:0.1.0
+    image: sinfallas/hostgrid-web:0.1.0
     restart: unless-stopped
     read_only: true
     tmpfs:
