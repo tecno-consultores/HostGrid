@@ -63,4 +63,36 @@ describe("ScoreTrendChart", () => {
     expect(screen.getByText("Inicio: 2026-11-20")).toBeInTheDocument();
     expect(screen.getByText("Último: 2026-11-25")).toBeInTheDocument();
   });
+
+  it("sorts snapshots chronologically by collected_at even when input order is unsorted", () => {
+    const { container } = render(
+      <ScoreTrendChart
+        snapshots={[
+          makeSnapshot("s-mid", 60, "2026-11-22"),
+          makeSnapshot("s-last", 88, "2026-11-25"),
+          makeSnapshot("s-first", 45, "2026-11-20"),
+        ]}
+      />
+    );
+    expect(screen.getByText("Inicio: 2026-11-20")).toBeInTheDocument();
+    expect(screen.getByText("Último: 2026-11-25")).toBeInTheDocument();
+    const circles = Array.from(container.querySelectorAll("circle"));
+    expect(circles).toHaveLength(3);
+    const yValues = circles.map((el) => Number(el.getAttribute("cy")));
+    // Higher score means smaller SVG y coordinate (45 -> 60 -> 88 => y descends strictly)
+    expect(yValues[0]).toBeGreaterThan(yValues[1] ?? 0);
+    expect(yValues[1]).toBeGreaterThan(yValues[2] ?? 0);
+  });
+
+  it("spaces score labels when rendering 50 snapshots so text elements do not collide", () => {
+    const fifty = Array.from({ length: 50 }, (_, idx) => {
+      const day = String((idx % 28) + 1).padStart(2, "0");
+      const month = idx < 28 ? "10" : "11";
+      return makeSnapshot(`s-${idx}`, 50 + (idx % 40), `2026-${month}-${day}`);
+    });
+    const { container } = render(<ScoreTrendChart snapshots={fifty} />);
+    const pointLabels = container.querySelectorAll("text[data-point-label='true']");
+    expect(pointLabels.length).toBeGreaterThan(0);
+    expect(pointLabels.length).toBeLessThanOrEqual(10);
+  });
 });

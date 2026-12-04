@@ -266,3 +266,41 @@ EOF
   run bash scripts/build.sh --unknown-flag
   [ "$status" -eq 2 ]
 }
+
+@test "web/docker-entrypoint.sh renders global OSHP headers without unsafe-inline, proxy timeouts, and fail-closed HTTPS verify" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-nginx-test.XXXXXX)"
+  conf_http="$tmpdir/http.conf"
+  hdr_http="$tmpdir/http-headers.conf"
+  conf_https="$tmpdir/https.conf"
+  hdr_https="$tmpdir/https-headers.conf"
+
+  run env HOSTGRID_WEB_UPSTREAM_URL="http://server:8000" \
+    HOSTGRID_NGINX_CONF_OUT="$conf_http" \
+    HOSTGRID_NGINX_HEADERS_OUT="$hdr_http" \
+    sh web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 0 ]
+  [ -f "$conf_http" ]
+  [ -f "$hdr_http" ]
+
+  grep -Fq 'Cross-Origin-Opener-Policy' "$hdr_http"
+  grep -Fq 'Cross-Origin-Resource-Policy' "$hdr_http"
+  grep -Fq 'Content-Security-Policy' "$hdr_http"
+  ! grep -Fq "unsafe-inline" "$hdr_http"
+  ! grep -Fq "unsafe-inline" "$conf_http"
+  grep -Fq 'proxy_connect_timeout 5s;' "$conf_http"
+  grep -Fq 'proxy_send_timeout 120s;' "$conf_http"
+  grep -Fq 'proxy_read_timeout 120s;' "$conf_http"
+  grep -Fq 'Cache-Control "no-cache"' "$conf_http"
+  grep -Fq 'Cache-Control "public, max-age=31536000, immutable"' "$conf_http"
+  grep -Fq "include $hdr_http;" "$conf_http"
+
+  run env HOSTGRID_WEB_UPSTREAM_URL="https://server:8443" \
+    HOSTGRID_NGINX_CONF_OUT="$conf_https" \
+    HOSTGRID_NGINX_HEADERS_OUT="$hdr_https" \
+    sh web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 0 ]
+  grep -Fq 'proxy_ssl_verify on;' "$conf_https"
+  grep -Fq 'proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;' "$conf_https"
+
+  rm -rf "$tmpdir"
+}

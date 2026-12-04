@@ -108,6 +108,7 @@ export interface HostListItem {
   readonly eol_status: EolStatus;
   readonly eol_date: string | null;
   readonly repo_access_ok: boolean | null;
+  readonly gpg_verified?: boolean | null;
   readonly last_hardening_index: number | null;
   readonly last_hardening_delta: number | null;
   readonly last_lynis_version: string | null;
@@ -123,6 +124,23 @@ export interface HostDetailResponse extends HostListItem {
   readonly latest_snapshot_at: string | null;
   readonly total_snapshots: number;
   readonly has_active_credential?: boolean;
+}
+
+export interface FleetKpiSummary {
+  readonly total_hosts: number;
+  readonly eol_hosts: number;
+  readonly total_critical_cves: number;
+  readonly avg_hardening_index: number | null;
+}
+
+export interface HostListResponse extends PaginatedResponse<HostListItem> {
+  readonly summary?: FleetKpiSummary;
+}
+
+export interface HostUpdateRequest {
+  readonly hostname?: string;
+  readonly environment?: EnvironmentType;
+  readonly connectivity_mode?: ConnectivityMode;
 }
 
 export interface SnapshotSummary {
@@ -257,6 +275,27 @@ export interface AuditLogItem {
 
 export type CveFeedFormat = "osv" | "trivy" | "oval";
 
+export interface CveAdvisoryIn {
+  readonly cve_id: string;
+  readonly ecosystem: string;
+  readonly package_name: string;
+  readonly fixed_version?: string | null;
+  readonly advisory_status?: "affected" | "fixed" | "not_affected" | "wontfix";
+  readonly base_severity?: "critical" | "high" | "medium" | "low";
+  readonly cvss_score?: number | null;
+  readonly source_feed?: "osv" | "oval" | "trivy";
+  readonly summary?: string;
+  readonly references?: readonly string[];
+}
+
+export interface CveSyncRequest {
+  readonly advisories: readonly CveAdvisoryIn[];
+}
+
+export interface CveSyncResponse {
+  readonly upserted: number;
+}
+
 export interface CveFeedImportRequest {
   readonly feed_format: CveFeedFormat;
   readonly ecosystem?: string | null;
@@ -284,13 +323,19 @@ export type PatchPlanStatus =
   | "REPO_PRECHECK"
   | "FAILED_PRECHECK"
   | "DRY_RUN_READY"
+  | "FAILED_DRY_RUN"
   | "PENDING_APPROVAL"
   | "APPROVED"
   | "REJECTED"
+  | "CANCELLED"
   | "CANARY_WAVE"
   | "ROLLOUT_IN_PROGRESS"
   | "COMPLETED"
   | "ROLLED_BACK";
+
+export interface PatchPlanCancelRequest {
+  readonly rationale: string;
+}
 
 export interface PatchApprovalItem {
   readonly id: string;
@@ -390,6 +435,18 @@ export interface EnrollmentTokenResponse {
   readonly expires_at: string;
 }
 
+export interface EnrollmentTokenListItem {
+  readonly id: string;
+  readonly label: string;
+  readonly environment: EnvironmentType;
+  readonly created_by: string;
+  readonly expires_at: string;
+  readonly used_at: string | null;
+  readonly used_by_host_id: string | null;
+  readonly status: "active" | "used" | "expired";
+  readonly created_at: string;
+}
+
 export interface ToolBundleRegisterInput {
   readonly tool_name: string;
   readonly version: string;
@@ -408,6 +465,23 @@ export interface ToolBundleManifestResponse {
   readonly manifest_canonical_json: string;
   readonly signature_b64: string;
   readonly download_url: string;
+}
+
+export interface ToolBundleListItem {
+  readonly id: string;
+  readonly tool_name: string;
+  readonly version: string;
+  readonly arch: string;
+  readonly filename: string;
+  readonly sha256: string;
+  readonly size_bytes: number;
+  readonly is_active: boolean;
+  readonly published_at: string;
+  readonly download_url: string;
+}
+
+export interface ToolBundleUpdateRequest {
+  readonly is_active: boolean;
 }
 
 export interface EolCatalogItem {
@@ -474,6 +548,14 @@ export interface AlertWebhookCreateRequest {
   readonly secret: string;
   readonly events: readonly AlertEventType[];
   readonly is_active: boolean;
+}
+
+export interface AlertWebhookUpdateRequest {
+  readonly name?: string;
+  readonly target_url?: string;
+  readonly secret?: string;
+  readonly events?: readonly AlertEventType[];
+  readonly is_active?: boolean;
 }
 
 export interface AlertDeliveryItem {

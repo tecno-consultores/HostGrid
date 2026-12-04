@@ -132,6 +132,14 @@ export function CapabilityBadge({ cap }: { readonly cap: CapabilityItem }) {
       </span>
     );
   }
+  if (cap.status === "error") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-red-700 bg-red-950 px-2 py-0.5 text-xs font-medium text-red-200">
+        <span aria-hidden="true">✕</span>
+        <span>Error de sonda</span>
+      </span>
+    );
+  }
   return (
     <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-200">
       <span aria-hidden="true">■</span>

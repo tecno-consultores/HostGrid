@@ -1,13 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 import type { SnapshotSummary } from "../types/api";
 
 interface ScoreTrendChartProps {
   readonly snapshots: readonly SnapshotSummary[];
 }
 
+function shouldRenderPointLabel(idx: number, total: number, step: number): boolean {
+  if (total <= 8) return true;
+  if (idx === 0 || idx === total - 1) return true;
+  if (idx % step !== 0) return false;
+  return total - 1 - idx >= Math.ceil(step / 2);
+}
+
 export function ScoreTrendChart({ snapshots }: ScoreTrendChartProps) {
   const points = [...snapshots]
-    .reverse()
-    .filter((s): s is SnapshotSummary & { hardening_index: number } => s.hardening_index !== null);
+    .filter((s): s is SnapshotSummary & { hardening_index: number } => s.hardening_index !== null)
+    .sort((a, b) => Date.parse(a.collected_at) - Date.parse(b.collected_at));
 
   if (points.length === 0) {
     return (
@@ -34,6 +43,7 @@ export function ScoreTrendChart({ snapshots }: ScoreTrendChartProps) {
     return { x, y, score: clamped, date: snap.collected_at.slice(0, 10) };
   });
 
+  const labelStep = Math.max(1, Math.ceil(coords.length / 8));
   const polyline = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
 
   return (
@@ -70,21 +80,35 @@ export function ScoreTrendChart({ snapshots }: ScoreTrendChartProps) {
             points={polyline}
           />
         )}
-        {coords.map((c, idx) => (
-          <g key={`${c.date}-${idx}`}>
-            <circle cx={c.x} cy={c.y} r="4" fill="#38bdf8" stroke="#090e1a" strokeWidth="1.5" />
-            <text
-              x={c.x}
-              y={c.y - 8}
-              textAnchor="middle"
-              fontSize="10"
-              fill="#f8fafc"
-              className="font-mono"
-            >
-              {c.score}
-            </text>
-          </g>
-        ))}
+        {coords.map((c, idx) => {
+          const showLabel = shouldRenderPointLabel(idx, coords.length, labelStep);
+          return (
+            <g key={`${c.date}-${idx}`}>
+              <title>{`${c.date}: ${c.score}/100`}</title>
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={coords.length > 25 ? "3" : "4"}
+                fill="#38bdf8"
+                stroke="#090e1a"
+                strokeWidth="1.5"
+              />
+              {showLabel && (
+                <text
+                  data-point-label="true"
+                  x={c.x}
+                  y={Math.max(12, c.y - 8)}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill="#f8fafc"
+                  className="font-mono"
+                >
+                  {c.score}
+                </text>
+              )}
+            </g>
+          );
+        })}
       </svg>
       <div className="flex flex-wrap justify-between text-xs text-slate-400 tabular-nums">
         <span>Inicio: {coords[0]?.date}</span>

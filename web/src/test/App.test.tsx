@@ -1663,7 +1663,7 @@ describe("HostGrid Web MVP", () => {
           })
         );
       }
-      if (url.endsWith("/api/v1/alerts/webhooks") && method === "GET") {
+      if (url.startsWith("/api/v1/alerts/webhooks") && method === "GET") {
         return Promise.resolve(
           mockJsonResponse({ items: webhooks, total: webhooks.length, limit: 100, offset: 0 })
         );

@@ -59,4 +59,22 @@ describe("parsePrometheusMetrics", () => {
     expect(parsed.webhookDeliveriesByStatus).toEqual({});
     expect(parsed.seriesCount).toBe(0);
   });
+
+  it("parses labels containing {id} route templates, escaped quotes, and optional timestamps", () => {
+    const raw = [
+      'hostgrid_http_requests_total{method="GET",path="/api/v1/hosts/{id}",status="200"} 11',
+      'hostgrid_http_requests_total{method="GET",path="/api/v1/hosts/{id}/snapshots",status="500"} 2 1733340000123',
+      'hostgrid_http_requests_total{method="POST",path="/api/v1/patching/plans/{id}/cancel",status="200"} 1 1733340000999',
+      'hostgrid_webhook_deliveries_total{status="delivered",note="quote \\"{ok}\\""} 3 1733340001000',
+      "hostgrid_hosts_total 7 1733340001000",
+    ].join("\n");
+
+    const parsed = parsePrometheusMetrics(raw);
+
+    expect(parsed.hostsTotal).toBe(7);
+    expect(parsed.httpRequestsTotal).toBe(14);
+    expect(parsed.httpServerErrorsTotal).toBe(2);
+    expect(parsed.webhookDeliveriesByStatus).toEqual({ delivered: 3 });
+    expect(parsed.seriesCount).toBe(5);
+  });
 });

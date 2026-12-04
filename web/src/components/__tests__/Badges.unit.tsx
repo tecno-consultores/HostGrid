@@ -66,6 +66,9 @@ describe("Badges components", () => {
         <CapabilityBadge
           cap={{ status: "not_supported_on_os", reason: "sysvinit", fallback_used: false }}
         />
+        <CapabilityBadge
+          cap={{ status: "error", reason: "probe_timeout", fallback_used: false }}
+        />
       </div>
     );
     expect(screen.getByText("OK")).toBeInTheDocument();
@@ -74,5 +77,6 @@ describe("Badges components", () => {
     expect(screen.getByText("Fallback (netstat)")).toBeInTheDocument();
     expect(screen.getByText("Soportado (ss)")).toBeInTheDocument();
     expect(screen.getByText("not_supported_on_os")).toBeInTheDocument();
+    expect(screen.getByText("Error de sonda")).toBeInTheDocument();
   });
 });

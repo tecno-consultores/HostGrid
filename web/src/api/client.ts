@@ -1,17 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 import type {
   AdminResetPasswordRequest,
   AlertDeliveryItem,
   AlertWebhookCreateRequest,
   AlertWebhookItem,
+  AlertWebhookUpdateRequest,
   AuditLogItem,
   AuditVerifyResponse,
   ChangePasswordRequest,
   CveFeedImportRequest,
   CveFeedImportResponse,
   CveSearchResponse,
+  CveSyncRequest,
+  CveSyncResponse,
   DriftResponse,
   DryRunOutcomeInput,
   EnrollmentTokenCreateRequest,
+  EnrollmentTokenListItem,
   EnrollmentTokenResponse,
   EolCatalogImportRequest,
   EolCatalogImportResponse,
@@ -21,7 +27,8 @@ import type {
   FleetRescanResponse,
   HostCredentialRevokeResponse,
   HostDetailResponse,
-  HostListItem,
+  HostListResponse,
+  HostUpdateRequest,
   LoginResponse,
   LogoutResponse,
   MaintenancePruneResponse,
@@ -34,8 +41,10 @@ import type {
   SnapshotCreatedResponse,
   SnapshotSummary,
   TokenResponse,
+  ToolBundleListItem,
   ToolBundleManifestResponse,
   ToolBundleRegisterInput,
+  ToolBundleUpdateRequest,
   UserCreateRequest,
   UserProfile,
   UserUpdateRequest,
@@ -45,6 +54,9 @@ import type {
 } from "../types/api";
 
 const TOKEN_STORAGE_KEY = "hostgrid_access_token";
+export const DEFAULT_TIMEOUT_MS = 15_000;
+export const UPLOAD_TIMEOUT_MS = 120_000;
+
 let unauthorizedListener: (() => void) | null = null;
 
 function stepUpHeaders(stepUpCode?: string): Record<string, string> {
@@ -59,12 +71,14 @@ export function registerUnauthorizedHandler(handler: (() => void) | null): void 
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  readonly retryAfterSeconds: number | null;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, retryAfterSeconds: number | null = null) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -95,7 +109,111 @@ const AUTH_NO_AUTO_LOGOUT_PATHS = new Set([
   "/api/v1/auth/change-password",
 ]);
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+interface RequestOptions extends RequestInit {
+  readonly timeoutMs?: number;
+}
+
+function parseRetryAfter(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) && secs >= 0 ? secs : null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+  }
+  return null;
+}
+
+function formatProblemDetail(problem: unknown, fallback: string): string {
+  if (!problem || typeof problem !== "object") {
+    return fallback;
+  }
+  const rec = problem as { detail?: unknown; title?: unknown };
+  if (typeof rec.detail === "string" && rec.detail.trim()) {
+    return rec.detail.trim();
+  }
+  if (Array.isArray(rec.detail) && rec.detail.length > 0) {
+    const parts = rec.detail
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object") {
+          const item = entry as { msg?: unknown; loc?: unknown };
+          const loc = Array.isArray(item.loc) ? item.loc.join(".") : "";
+          const msg = typeof item.msg === "string" ? item.msg : "";
+          if (loc && msg) return `${loc}: ${msg}`;
+          if (msg) return msg;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return parts.join("; ");
+    }
+  }
+  if (typeof rec.title === "string" && rec.title.trim()) {
+    return rec.title.trim();
+  }
+  return fallback;
+}
+
+async function fetchWithTimeout(path: string, options: RequestOptions = {}): Promise<Response> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...init } = options;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timerId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetch(path, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(408, "Tiempo de espera agotado al contactar el Control Plane.");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timerId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
+async function handleErrorResponse(path: string, resp: Response): Promise<never> {
+  if (resp.status === 401 && !AUTH_NO_AUTO_LOGOUT_PATHS.has(path) && unauthorizedListener) {
+    unauthorizedListener();
+  }
+  const retryAfter = resp.status === 429 ? parseRetryAfter(resp.headers?.get("Retry-After") ?? null) : null;
+  let detail = `Error HTTP ${resp.status}`;
+  try {
+    const problem: unknown = await resp.json();
+    detail = formatProblemDetail(problem, detail);
+  } catch {
+    // Non-JSON error body.
+  }
+  if (resp.status === 429 && retryAfter !== null && !detail.includes(`${retryAfter}`)) {
+    detail = `${detail} (Reintenta en ${retryAfter}s)`;
+  }
+  throw new ApiError(resp.status, detail, retryAfter);
+}
+
+async function apiRequest<T>(path: string, init: RequestOptions = {}): Promise<T> {
   const token = getStoredToken();
   const headers = new Headers(init.headers);
   if (token && !headers.has("Authorization")) {
@@ -105,19 +223,9 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set("Content-Type", "application/json");
   }
 
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetchWithTimeout(path, { ...init, headers });
   if (!resp.ok) {
-    if (resp.status === 401 && !AUTH_NO_AUTO_LOGOUT_PATHS.has(path) && unauthorizedListener) {
-      unauthorizedListener();
-    }
-    let detail = `Error HTTP ${resp.status}`;
-    try {
-      const problem = (await resp.json()) as { detail?: string; title?: string };
-      detail = problem.detail || problem.title || detail;
-    } catch {
-      // Non-JSON error body.
-    }
-    throw new ApiError(resp.status, detail);
+    await handleErrorResponse(path, resp);
   }
   if (resp.status === 204 || resp.status === 205) {
     return undefined as T;
@@ -125,27 +233,35 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await resp.json()) as T;
 }
 
-async function apiTextRequest(path: string, init: RequestInit = {}): Promise<string> {
+async function apiTextRequest(path: string, init: RequestOptions = {}): Promise<string> {
   const token = getStoredToken();
   const headers = new Headers(init.headers);
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetchWithTimeout(path, { ...init, headers });
   if (!resp.ok) {
-    if (resp.status === 401 && unauthorizedListener) {
-      unauthorizedListener();
-    }
-    let detail = `Error HTTP ${resp.status}`;
-    try {
-      const problem = (await resp.json()) as { detail?: string; title?: string };
-      detail = problem.detail || problem.title || detail;
-    } catch {
-      // Non-JSON error body.
-    }
-    throw new ApiError(resp.status, detail);
+    await handleErrorResponse(path, resp);
   }
   return await resp.text();
+}
+
+async function apiBlobRequest(
+  path: string,
+  init: RequestOptions = {}
+): Promise<{ readonly blob: Blob; readonly sha256: string | null }> {
+  const token = getStoredToken();
+  const headers = new Headers(init.headers);
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetchWithTimeout(path, { timeoutMs: UPLOAD_TIMEOUT_MS, ...init, headers });
+  if (!resp.ok) {
+    await handleErrorResponse(path, resp);
+  }
+  const blob = await resp.blob();
+  const sha256 = resp.headers?.get("X-HostGrid-SHA256") ?? null;
+  return { blob, sha256 };
 }
 
 export interface HostFilters {
@@ -156,7 +272,13 @@ export interface HostFilters {
   readonly repo_access_ok?: string;
 }
 
-function createIdempotencyKey(): string {
+export interface HostListOptions {
+  readonly limit?: number;
+  readonly offset?: number;
+  readonly signal?: AbortSignal;
+}
+
+export function createIdempotencyKey(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") {
     return globalThis.crypto.randomUUID();
   }
@@ -185,14 +307,24 @@ export const hostGridApi = {
     });
   },
 
-  enrollMfa(): Promise<MfaEnrollResponse> {
-    return apiRequest<MfaEnrollResponse>("/api/v1/auth/mfa/enroll", { method: "POST" });
+  enrollMfa(stepUpCode?: string): Promise<MfaEnrollResponse> {
+    return apiRequest<MfaEnrollResponse>("/api/v1/auth/mfa/enroll", {
+      method: "POST",
+      headers: stepUpHeaders(stepUpCode),
+    });
   },
 
   confirmMfa(code: string): Promise<MfaConfirmResponse> {
     return apiRequest<MfaConfirmResponse>("/api/v1/auth/mfa/confirm", {
       method: "POST",
       body: JSON.stringify({ code }),
+    });
+  },
+
+  regenerateRecoveryCodes(stepUpCode?: string): Promise<MfaConfirmResponse> {
+    return apiRequest<MfaConfirmResponse>("/api/v1/auth/mfa/recovery-codes/regenerate", {
+      method: "POST",
+      headers: stepUpHeaders(stepUpCode),
     });
   },
 
@@ -207,6 +339,10 @@ export const hostGridApi = {
     return apiRequest<UserProfile>("/api/v1/auth/me");
   },
 
+  refreshSession(): Promise<TokenResponse> {
+    return apiRequest<TokenResponse>("/api/v1/auth/refresh", { method: "POST" });
+  },
+
   logout(): Promise<LogoutResponse> {
     return apiRequest<LogoutResponse>("/api/v1/auth/logout", { method: "POST" });
   },
@@ -218,9 +354,12 @@ export const hostGridApi = {
     });
   },
 
-  listHosts(filters: HostFilters = {}): Promise<PaginatedResponse<HostListItem>> {
+  listHosts(filters: HostFilters = {}, options: HostListOptions = {}): Promise<HostListResponse> {
     const params = new URLSearchParams();
-    params.set("limit", "100");
+    params.set("limit", String(options.limit ?? 100));
+    if (options.offset && options.offset > 0) {
+      params.set("offset", String(options.offset));
+    }
     if (filters.search) params.set("search", filters.search);
     if (filters.os_family) params.set("os_family", filters.os_family);
     if (filters.eol_status) params.set("eol_status", filters.eol_status);
@@ -228,33 +367,65 @@ export const hostGridApi = {
     if (filters.repo_access_ok === "true" || filters.repo_access_ok === "false") {
       params.set("repo_access_ok", filters.repo_access_ok);
     }
-    return apiRequest<PaginatedResponse<HostListItem>>(`/api/v1/hosts?${params.toString()}`);
+    return apiRequest<HostListResponse>(`/api/v1/hosts?${params.toString()}`, {
+      signal: options.signal,
+    });
   },
 
   getHost(hostId: string): Promise<HostDetailResponse> {
     return apiRequest<HostDetailResponse>(`/api/v1/hosts/${encodeURIComponent(hostId)}`);
   },
 
-  listHostSnapshots(hostId: string): Promise<PaginatedResponse<SnapshotSummary>> {
+  updateHost(hostId: string, payload: HostUpdateRequest): Promise<HostDetailResponse> {
+    return apiRequest<HostDetailResponse>(`/api/v1/hosts/${encodeURIComponent(hostId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteHost(hostId: string): Promise<void> {
+    return apiRequest<void>(`/api/v1/hosts/${encodeURIComponent(hostId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  listHostSnapshots(
+    hostId: string,
+    limit = 50,
+    offset = 0
+  ): Promise<PaginatedResponse<SnapshotSummary>> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (offset > 0) params.set("offset", String(offset));
     return apiRequest<PaginatedResponse<SnapshotSummary>>(
-      `/api/v1/hosts/${encodeURIComponent(hostId)}/snapshots?limit=50`
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/snapshots?${params.toString()}`
     );
   },
 
-  listHostPackages(hostId: string, search?: string): Promise<PaginatedResponse<PackageRecord>> {
-    const params = new URLSearchParams({ limit: "100" });
+  listHostPackages(
+    hostId: string,
+    search?: string,
+    limit = 100,
+    offset = 0,
+    signal?: AbortSignal
+  ): Promise<PaginatedResponse<PackageRecord>> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (offset > 0) params.set("offset", String(offset));
     if (search) params.set("search", search);
     return apiRequest<PaginatedResponse<PackageRecord>>(
-      `/api/v1/hosts/${encodeURIComponent(hostId)}/packages?${params.toString()}`
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/packages?${params.toString()}`,
+      { signal }
     );
   },
 
   listSnapshotFindings(
     snapshotId: string,
     severity?: string,
-    category?: string
+    category?: string,
+    limit = 100,
+    offset = 0
   ): Promise<PaginatedResponse<FindingItem>> {
-    const params = new URLSearchParams({ limit: "100" });
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (offset > 0) params.set("offset", String(offset));
     if (severity) params.set("severity", severity);
     if (category) params.set("category", category);
     return apiRequest<PaginatedResponse<FindingItem>>(
@@ -273,12 +444,20 @@ export const hostGridApi = {
     return apiRequest<CveSearchResponse>(`/api/v1/cves/search?${params.toString()}`);
   },
 
+  syncCveAdvisories(payload: CveSyncRequest): Promise<CveSyncResponse> {
+    return apiRequest<CveSyncResponse>("/api/v1/cves/sync-feed", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   importBundle(file: File): Promise<SnapshotCreatedResponse> {
     const form = new FormData();
     form.append("file", file);
     return apiRequest<SnapshotCreatedResponse>("/api/v1/snapshots/import-bundle", {
       method: "POST",
       body: form,
+      timeoutMs: UPLOAD_TIMEOUT_MS,
     });
   },
 
@@ -305,29 +484,42 @@ export const hostGridApi = {
     return apiRequest<CveFeedImportResponse>("/api/v1/cves/import-feed", {
       method: "POST",
       body: JSON.stringify(payload),
+      timeoutMs: UPLOAD_TIMEOUT_MS,
     });
   },
 
   rescanFleetCves(): Promise<FleetRescanResponse> {
     return apiRequest<FleetRescanResponse>("/api/v1/cves/rescan-fleet", {
       method: "POST",
+      timeoutMs: UPLOAD_TIMEOUT_MS,
     });
   },
 
-  listAuditLogs(limit = 50): Promise<PaginatedResponse<AuditLogItem>> {
-    return apiRequest<PaginatedResponse<AuditLogItem>>(`/api/v1/audit/logs?limit=${limit}`);
+  listAuditLogs(limit = 50, offset = 0): Promise<PaginatedResponse<AuditLogItem>> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (offset > 0) params.set("offset", String(offset));
+    return apiRequest<PaginatedResponse<AuditLogItem>>(`/api/v1/audit/logs?${params.toString()}`);
   },
 
   verifyWormAudit(): Promise<AuditVerifyResponse> {
     return apiRequest<AuditVerifyResponse>("/api/v1/audit/verify");
   },
 
-  listPatchPlans(statusFilter?: string): Promise<PaginatedResponse<PatchPlanItem>> {
-    const params = new URLSearchParams({ limit: "50" });
+  listPatchPlans(
+    statusFilter?: string,
+    limit = 50,
+    offset = 0
+  ): Promise<PaginatedResponse<PatchPlanItem>> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (offset > 0) params.set("offset", String(offset));
     if (statusFilter) params.set("status", statusFilter);
     return apiRequest<PaginatedResponse<PatchPlanItem>>(
       `/api/v1/patching/plans?${params.toString()}`
     );
+  },
+
+  getPatchPlan(planId: string): Promise<PatchPlanItem> {
+    return apiRequest<PatchPlanItem>(`/api/v1/patching/plans/${encodeURIComponent(planId)}`);
   },
 
   createPatchPlan(payload: PatchPlanCreateRequest, idempotencyKey?: string): Promise<PatchPlanItem> {
@@ -336,6 +528,16 @@ export const hostGridApi = {
       headers: { "Idempotency-Key": idempotencyKey ?? createIdempotencyKey() },
       body: JSON.stringify(payload),
     });
+  },
+
+  cancelPatchPlan(planId: string, rationale: string): Promise<PatchPlanItem> {
+    return apiRequest<PatchPlanItem>(
+      `/api/v1/patching/plans/${encodeURIComponent(planId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify({ rationale }),
+      }
+    );
   },
 
   submitPatchDryRun(
@@ -435,8 +637,11 @@ export const hostGridApi = {
     });
   },
 
-  listAlertWebhooks(): Promise<PaginatedResponse<AlertWebhookItem>> {
-    return apiRequest<PaginatedResponse<AlertWebhookItem>>("/api/v1/alerts/webhooks");
+  listAlertWebhooks(limit = 50, offset = 0): Promise<PaginatedResponse<AlertWebhookItem>> {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return apiRequest<PaginatedResponse<AlertWebhookItem>>(
+      `/api/v1/alerts/webhooks?${params.toString()}`
+    );
   },
 
   createAlertWebhook(payload: AlertWebhookCreateRequest): Promise<AlertWebhookItem> {
@@ -444,6 +649,19 @@ export const hostGridApi = {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  },
+
+  updateAlertWebhook(
+    webhookId: string,
+    payload: AlertWebhookUpdateRequest
+  ): Promise<AlertWebhookItem> {
+    return apiRequest<AlertWebhookItem>(
+      `/api/v1/alerts/webhooks/${encodeURIComponent(webhookId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   deleteAlertWebhook(webhookId: string): Promise<void> {
@@ -489,6 +707,16 @@ export const hostGridApi = {
     );
   },
 
+  listEnrollmentTokens(
+    limit = 50,
+    offset = 0
+  ): Promise<PaginatedResponse<EnrollmentTokenListItem>> {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return apiRequest<PaginatedResponse<EnrollmentTokenListItem>>(
+      `/api/v1/enrollments/tokens?${params.toString()}`
+    );
+  },
+
   createEnrollmentToken(
     payload: EnrollmentTokenCreateRequest
   ): Promise<EnrollmentTokenResponse> {
@@ -496,6 +724,45 @@ export const hostGridApi = {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  },
+
+  deleteEnrollmentToken(tokenId: string): Promise<void> {
+    return apiRequest<void>(`/api/v1/enrollments/tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  listToolBundles(limit = 50, offset = 0): Promise<PaginatedResponse<ToolBundleListItem>> {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return apiRequest<PaginatedResponse<ToolBundleListItem>>(
+      `/api/v1/bundles?${params.toString()}`
+    );
+  },
+
+  updateToolBundle(
+    bundleId: string,
+    payload: ToolBundleUpdateRequest
+  ): Promise<ToolBundleListItem> {
+    return apiRequest<ToolBundleListItem>(
+      `/api/v1/bundles/${encodeURIComponent(bundleId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  downloadToolBundle(
+    tool: string,
+    version: string,
+    arch?: string
+  ): Promise<{ readonly blob: Blob; readonly sha256: string | null }> {
+    const params = new URLSearchParams();
+    if (arch) params.set("arch", arch);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return apiBlobRequest(
+      `/api/v1/bundles/${encodeURIComponent(tool)}/${encodeURIComponent(version)}/download${qs}`
+    );
   },
 
   registerToolBundle(input: ToolBundleRegisterInput): Promise<ToolBundleManifestResponse> {
@@ -510,11 +777,17 @@ export const hostGridApi = {
     return apiRequest<ToolBundleManifestResponse>("/api/v1/bundles/register", {
       method: "POST",
       body: form,
+      timeoutMs: UPLOAD_TIMEOUT_MS,
     });
   },
 
-  listEolCatalog(osFamily?: string): Promise<PaginatedResponse<EolCatalogItem>> {
-    const params = new URLSearchParams({ limit: "100" });
+  listEolCatalog(
+    osFamily?: string,
+    limit = 100,
+    offset = 0
+  ): Promise<PaginatedResponse<EolCatalogItem>> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (offset > 0) params.set("offset", String(offset));
     if (osFamily && osFamily.trim()) params.set("os_family", osFamily.trim().toLowerCase());
     return apiRequest<PaginatedResponse<EolCatalogItem>>(`/api/v1/eol?${params.toString()}`);
   },

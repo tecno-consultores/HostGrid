@@ -5,7 +5,7 @@ import { useAuth } from "../context/AuthContext";
 import type { MfaChallengeResponse } from "../types/api";
 
 export function LoginPage() {
-  const { login, verifyMfa } = useAuth();
+  const { login, verifyMfa, idleNotice, clearIdleNotice } = useAuth();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [mfaChallenge, setMfaChallenge] = useState<MfaChallengeResponse | null>(null);
@@ -16,6 +16,7 @@ export function LoginPage() {
 
   const handleSubmit = async (evt: FormEvent<HTMLFormElement>) => {
     evt.preventDefault();
+    clearIdleNotice();
     setError(null);
     setSubmitting(true);
     try {
@@ -60,6 +61,15 @@ export function LoginPage() {
             </p>
           </div>
         </div>
+
+        {idleNotice && !mfaChallenge && (
+          <div
+            role="alert"
+            className="mb-4 rounded-md border border-amber-700 bg-amber-950 px-3 py-2 text-xs text-amber-200"
+          >
+            {idleNotice}
+          </div>
+        )}
 
         {mfaChallenge ? (
           <form method="post" onSubmit={(e) => void handleMfaSubmit(e)} className="space-y-4">
