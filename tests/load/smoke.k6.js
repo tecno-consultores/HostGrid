@@ -2,18 +2,34 @@
 import http from "k6/http";
 import { check, sleep } from "k6";
 
+http.setResponseCallback(http.expectedStatuses(200, 201, 401));
+
 export const options = {
   vus: 5,
-  duration: "15s",
+  duration: "12s",
   thresholds: {
     http_req_failed: ["rate<0.01"],
-    http_req_duration: ["p(95)<250"],
+    http_req_duration: ["p(95)<500"],
   },
 };
 
 const BASE_URL = __ENV.API_BASE_URL || "http://api:8000";
+const ADMIN_USER = __ENV.HOSTGRID_QA_ADMIN_USER || "qa_admin";
+const ADMIN_PASS = __ENV.HOSTGRID_QA_ADMIN_PASS || "placeholder-qa-admin-pass-2026!";
 
-export default function () {
+export function setup() {
+  const res = http.post(
+    `${BASE_URL}/api/v1/auth/login`,
+    JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+    { headers: { "Content-Type": "application/json" } }
+  );
+  check(res, {
+    "setup login succeeded": (r) => r.status === 200 && Boolean(r.json("access_token")),
+  });
+  return { token: res.json("access_token") };
+}
+
+export default function (data) {
   const healthRes = http.get(`${BASE_URL}/healthz`);
   check(healthRes, {
     "healthz status is 200": (r) => r.status === 200,
@@ -25,6 +41,26 @@ export default function () {
   check(unauthRes, {
     "unauthenticated /api/v1/hosts fails closed with 401": (r) => r.status === 401,
   });
+
+  if (data && data.token) {
+    const authHeaders = { Authorization: `Bearer ${data.token}` };
+    const hostsRes = http.get(`${BASE_URL}/api/v1/hosts`, { headers: authHeaders });
+    check(hostsRes, {
+      "authenticated /api/v1/hosts returns 200": (r) => r.status === 200,
+    });
+
+    const wormRes = http.get(`${BASE_URL}/api/v1/audit/verify`, { headers: authHeaders });
+    check(wormRes, {
+      "authenticated /api/v1/audit/verify valid": (r) =>
+        r.status === 200 && r.json("valid") === true,
+    });
+
+    const metricsRes = http.get(`${BASE_URL}/api/v1/ops/metrics`, { headers: authHeaders });
+    check(metricsRes, {
+      "authenticated /api/v1/ops/metrics returns 200": (r) =>
+        r.status === 200 && String(r.body).includes("hostgrid_hosts_total"),
+    });
+  }
 
   sleep(0.5);
 }

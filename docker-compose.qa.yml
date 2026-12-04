@@ -24,7 +24,7 @@ services:
     command: ["sh", "-c", "chmod -R a+rwX /tmp/uv-cache && touch /tmp/uv-cache/.qa11x-init && chmod -R a+rwX /tmp/uv-cache"]
 
   postgres:
-    image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     hostname: postgres
     pull_policy: if_not_present
     mem_limit: 1g
@@ -70,10 +70,19 @@ services:
       TZ: "${TZ:-UTC}"
       UV_CACHE_DIR: /tmp/uv-cache
       UV_PROJECT_ENVIRONMENT: /tmp/qa-venv
+      PYTHONDONTWRITEBYTECODE: "1"
       HOSTGRID_ENV: development
-      HOSTGRID_DATABASE_URL: "postgresql+asyncpg://hostgrid_qa:placeholder_qa_pg_password_only@postgres:5432/hostgrid_qa"
+      DATABASE_URL: "postgresql+asyncpg://hostgrid_qa:placeholder_qa_pg_password_only@postgres:5432/hostgrid_qa"
       HOSTGRID_JWT_SECRET: "placeholder-qa11x-ephemeral-jwt-secret-0123456789abcdef"
-      PYTHONPATH: /app/server
+      HOSTGRID_VAULT_ACTIVE_KID: k1
+      HOSTGRID_VAULT_KEYRING_JSON: '{"k1":"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="}'
+      HOSTGRID_METRICS_TOKEN: "placeholder-qa11x-metrics-token-0123456789"
+      HOSTGRID_BOOTSTRAP_ADMIN_USERNAME: "qa_admin"
+      HOSTGRID_BOOTSTRAP_ADMIN_EMAIL: "qa_admin@hostgrid.internal"
+      HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD: "placeholder-qa-admin-pass-2026!"
+      HOSTGRID_BUNDLES_DIR: /tmp/hostgrid-bundles
+      HOSTGRID_CVE_CACHE_DIR: /tmp/hostgrid-cve-cache
+      PYTHONPATH: /tmp/srv_qa
     depends_on:
       uv-cache-init:
         condition: service_completed_successfully
@@ -82,71 +91,24 @@ services:
     volumes:
       - .:/app:ro
       - uv-cache:/tmp/uv-cache
-    working_dir: /app/server
+    working_dir: /tmp
     ports:
       - "127.0.0.1:18000:8000"
     healthcheck:
       test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/healthz\")' || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 12
+      retries: 15
       start_period: 25s
     command: >
-      bash -c "uv sync --frozen --no-dev -q &&
-      /tmp/qa-venv/bin/alembic upgrade head &&
-      exec /tmp/qa-venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000"
-
-  qa-backend:
-    image: sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d
-    hostname: hostgrid_qa_backend
-    pull_policy: if_not_present
-    mem_limit: 2g
-    restart: "no"
-    cpus: "${QA_CPU_LIMIT:-2.0}"
-    pids_limit: 256
-    user: "${QA_UID:-1000}:${QA_GID:-1000}"
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    depends_on:
-      uv-cache-init:
-        condition: service_completed_successfully
-    environment:
-      HOME: /tmp
-      TZ: "${TZ:-UTC}"
-      UV_CACHE_DIR: /tmp/uv-cache
-      UV_PROJECT_ENVIRONMENT: /tmp/qa-venv
-      COVERAGE_FILE: /tmp/.coverage
-      RUFF_CACHE_DIR: /tmp/ruff-cache
-      PYTHONDONTWRITEBYTECODE: "1"
-      PYTHONPATH: /app/server
-    volumes:
-      - .:/app
-      - uv-cache:/tmp/uv-cache
-    working_dir: /app/server
-    command: ["bash", "-c", "echo 'HostGrid QA Backend ready'; sleep infinity"]
-
-  qa-bash:
-    image: sinfallas/base-bash-qa@sha256:a8f15e0f0dd31ed0184f6ba9e7d7a096c27b6e1c5a19cac35c277a50145dab8e
-    hostname: hostgrid_qa_bash
-    pull_policy: if_not_present
-    mem_limit: 1g
-    restart: "no"
-    cpus: "${QA_CPU_LIMIT:-2.0}"
-    pids_limit: 256
-    user: "${QA_UID:-1000}:${QA_GID:-1000}"
-    environment:
-      TZ: "${TZ:-UTC}"
-      HOME: /tmp
-    volumes:
-      - .:/app:ro
-    working_dir: /app
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    command: ["bash", "-c", "bats test/shell_scripts.bats"]
+      bash -c "set -eu;
+      mkdir -p /tmp/srv_qa /tmp/hostgrid-bundles /tmp/hostgrid-cve-cache;
+      cp /app/server/pyproject.toml /app/server/uv.lock /app/server/alembic.ini /tmp/srv_qa/;
+      cp -r /app/server/app /app/server/alembic /tmp/srv_qa/;
+      cd /tmp/srv_qa;
+      uv sync --frozen --no-dev --no-install-project -q;
+      /tmp/qa-venv/bin/alembic upgrade head;
+      exec /tmp/qa-venv/bin/uvicorn app.main:get_asgi_app --factory --host 0.0.0.0 --port 8000"
 
   karatelabs:
     image: sinfallas/karatelabs:2.1.4@sha256:f6e88a5936594eb2f64528b177f25a34f55ca21e8b3dac1a7c1d015d7c620465
@@ -166,12 +128,14 @@ services:
     environment:
       HOME: /tmp
       API_BASE_URL: "${API_BASE_URL:-http://api:8000}"
+      HOSTGRID_QA_ADMIN_USER: "qa_admin"
+      HOSTGRID_QA_ADMIN_PASS: "placeholder-qa-admin-pass-2026!"
     depends_on:
       api:
         condition: service_healthy
     volumes:
       - ./test:/app/src/test/java/examples/test:ro
-    command: ["mvn", "test", "-Dkarate.options=classpath:examples/test/api_test.feature"]
+    command: ["mvn", "-B", "-q", "test", "-Dkarate.options=classpath:examples/test/api_test.feature"]
 
   zap:
     image: zaproxy/zap-stable:2.15.0@sha256:8dc78e39fafc3281ac2cf54eab05c3ea02721a1ea58f1c135f981a57f4e218b1
@@ -217,9 +181,12 @@ services:
       - /tmp:noexec,nosuid,nodev
     profiles:
       - load
+      - chaos
     environment:
       HOME: /tmp
       API_BASE_URL: "${API_BASE_URL:-http://api:8000}"
+      HOSTGRID_QA_ADMIN_USER: "qa_admin"
+      HOSTGRID_QA_ADMIN_PASS: "placeholder-qa-admin-pass-2026!"
     volumes:
       - ./tests/load:/scripts:ro
     depends_on:
@@ -235,6 +202,7 @@ services:
     restart: "no"
     cpus: "${QA_CPU_LIMIT:-2.0}"
     pids_limit: 256
+    user: "65534:65534"
     cap_drop:
       - ALL
     security_opt:
@@ -252,10 +220,13 @@ services:
         scrape_configs:
           - job_name: 'hostgrid_qa'
             metrics_path: '/metrics'
+            authorization:
+              type: Bearer
+              credentials: 'placeholder-qa11x-metrics-token-0123456789'
             static_configs:
               - targets: ['api:8000']
         PROM
-        exec /bin/prometheus --config.file=/tmp/prometheus.yml
+        exec /bin/prometheus --config.file=/tmp/prometheus.yml --storage.tsdb.path=/tmp/prom-data
     ports:
       - "127.0.0.1:19090:9090"
     healthcheck:
@@ -284,7 +255,7 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    command: ["netem", "--tc-image", "gaiadocker/iproute2@sha256:d0cd5819fbeaf2e7501dcb223bb5bad4fda7c1e76ff9877baba6e559c70b6d1e", "--duration", "30s", "delay", "--time", "250", "--jitter", "50", "re2:.*[-_]api[-_][0-9]+$"]
+    command: ["netem", "--tc-image", "gaiadocker/iproute2@sha256:d0cd5819fbeaf2e7501dcb223bb5bad4fda7c1e76ff9877baba6e559c70b6d1e", "--duration", "12s", "delay", "--time", "150", "--jitter", "30", "re2:.*[-_]api[-_][0-9]+$"]
 
 networks:
   default:

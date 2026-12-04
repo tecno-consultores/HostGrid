@@ -67,3 +67,22 @@ Feature: HostGrid Control Plane REST API v1 Black-Box Contracts (Karate BDD)
     When method get
     Then status 200
     And match response.items == '#[]'
+
+    Given path '/api/v1/hosts'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And match response.items == '#[]'
+
+    Given path '/api/v1/eol'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And assert response.total >= 1
+
+    Given path '/api/v1/cves/search'
+    And param q = 'CVE-2024-6387'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And match response.items == '#[]'

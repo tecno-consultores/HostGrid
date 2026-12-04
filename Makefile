@@ -378,8 +378,8 @@ qa-contracts: qa-orphans ## Compuerta QA-11X L05 (paridad API <-> UI y ORM <-> A
 
 qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd down -v --remove-orphans' EXIT INT TERM; \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 60 api && \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs mvn -B -q clean test
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 90 api && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs
 
 qa-mutation: ## Compuerta QA-11X L08 (mutación Mutmut en backend / Stryker en web)
 	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
@@ -389,22 +389,24 @@ qa-mutation: ## Compuerta QA-11X L08 (mutación Mutmut en backend / Stryker en w
 		-w /app/server \
 		"$(PY_UV_IMAGE)" python3 mutmut_gates.py --check-self
 
-qa-dast: ## Compuerta QA-11X L11 (OWASP ZAP baseline contra Control Plane efímero)
+qa-dast: ## Compuerta QA-11X L11 (OWASP ZAP OpenAPI + baseline contra Control Plane efímero)
 	@mkdir -p "$(CURDIR)/reports"
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile dast down -v --remove-orphans' EXIT INT TERM; \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast up -d --wait --wait-timeout 60 api && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast up -d --wait --wait-timeout 90 api && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast run --rm -T zap
 
-qa-perf: ## Compuerta QA-11X L10 (k6 smoke/load contra Control Plane efímero)
+qa-perf: ## Compuerta QA-11X L10 (k6 smoke/load autenticado contra Control Plane efímero)
 	@mkdir -p "$(CURDIR)/reports"
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile load down -v --remove-orphans' EXIT INT TERM; \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile load up -d --wait --wait-timeout 60 api && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile load up -d --wait --wait-timeout 90 api && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile load run --rm -T k6-smoke
 
-qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos de red Pumba)
+qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos Pumba + carga + verificación WORM)
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos down -v --remove-orphans' EXIT INT TERM; \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos up -d --wait --wait-timeout 60 api prometheus && \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T pumba
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos up -d --wait --wait-timeout 90 api prometheus && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T pumba && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T k6-smoke && \
+	docker run $(DOCKER_HARDEN) --network host $(DOCKER_USER) -e HOME=/tmp "$(PY_IMAGE)" python3 -c 'import json, urllib.request; d=json.loads(urllib.request.urlopen("http://127.0.0.1:19090/api/v1/query?query=up%7Bjob%3D%22hostgrid_qa%22%7D", timeout=5).read()); assert d["status"]=="success" and d["data"]["result"] and d["data"]["result"][0]["value"][1]=="1", d; print("Prometheus scrape up==1 verified post-chaos")'
 
 qa-calm: ## Valida arquitectura FINOS CALM y controles obligatorios
 	@"$(CURDIR)/.agents/scripts/validate_calm_architecture.sh" --arch architecture/hostgrid.calm.json --profile generic

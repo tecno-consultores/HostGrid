@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# OWASP ZAP Automation Framework baseline for HostGrid Control Plane
+# OWASP ZAP Automation Framework OpenAPI + Baseline Scan for HostGrid Control Plane
 env:
   contexts:
     - name: hostgrid-api
       urls:
-        - http://api:8000
+        - http://api:8000/healthz
       includePaths:
         - http://api:8000/.*
       excludePaths: []
@@ -18,6 +18,11 @@ jobs:
     parameters:
       maxAlertsPerRule: 10
       scanOnlyInScope: true
+  - type: openapi
+    parameters:
+      apiUrl: http://api:8000/openapi.json
+      targetUrl: http://api:8000
+      context: hostgrid-api
   - type: spider
     parameters:
       context: hostgrid-api
@@ -32,10 +37,10 @@ jobs:
       template: traditional-json
       reportDir: /reports
       reportFile: zap-report.json
-      reportTitle: HostGrid OWASP ZAP Baseline Report
+      reportTitle: HostGrid OWASP ZAP OpenAPI Baseline Report
   - type: report
     parameters:
       template: traditional-html
       reportDir: /reports
       reportFile: zap-report.html
-      reportTitle: HostGrid OWASP ZAP Baseline Report
+      reportTitle: HostGrid OWASP ZAP OpenAPI Baseline Report
