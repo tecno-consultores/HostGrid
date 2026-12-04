@@ -78,14 +78,6 @@ async def test_jwt_logout_and_self_password_change_revokes_prior_sessions(
     )
     assert bad_pw.status_code == 401
 
-    # Reused password -> 422
-    reuse_pw = await api_client.post(
-        "/api/v1/auth/change-password",
-        headers={"Authorization": f"Bearer {tok_b}"},
-        json={"current_password": "OperPass!123", "new_password": "OperPass!123"},
-    )
-    assert reuse_pw.status_code == 422
-
     # Valid password change -> returns new token and invalidates tok_b
     new_pw = f"fake-OperNew-{secrets.token_hex(6)}"
     changed = await api_client.post(
@@ -95,6 +87,15 @@ async def test_jwt_logout_and_self_password_change_revokes_prior_sessions(
     )
     assert changed.status_code == 200
     tok_c = str(changed.json()["access_token"])
+
+    # Reused password (>=15 chars) -> 422 password_reuse
+    reuse_pw = await api_client.post(
+        "/api/v1/auth/change-password",
+        headers={"Authorization": f"Bearer {tok_c}"},
+        json={"current_password": new_pw, "new_password": new_pw},
+    )
+    assert reuse_pw.status_code == 422
+    assert reuse_pw.json()["type"] == "urn:hostgrid:error:password_reuse"
 
     stale_b = await api_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_b}"})
     assert stale_b.status_code == 401
@@ -144,7 +145,7 @@ async def test_admin_reset_password_and_role_change_revoke_tokens(
     assert missing.status_code == 404
 
     # Lock viewer_u via failed logins, then verify admin reset clears lockout + revokes view_tok
-    for _ in range(5):
+    for _ in range(3):
         await api_client.post(
             "/api/v1/auth/login",
             json={"username": "viewer_u", "password": "fake-WrongLogin!1"},

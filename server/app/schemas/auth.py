@@ -105,18 +105,29 @@ class MfaDisableRequest(StrictBaseModel):
         return sanitize_single_line(value).strip()
 
 
+def _validate_stig_password(value: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("Password cannot contain ASCII control characters.")
+    return value
+
+
 class UserCreateRequest(StrictBaseModel):
-    """Admin-only user provisioning payload (SPEC.md 1.2)."""
+    """Admin-only user provisioning payload (SPEC.md 1.2, STIG V6R5 >= 15 chars)."""
 
     username: str = Field(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9._-]+$")
     email: str = Field(min_length=5, max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    password: str = Field(min_length=12, max_length=256)
+    password: str = Field(min_length=15, max_length=256)
     role: Literal["admin", "approver", "operator", "viewer"] = "viewer"
 
     @field_validator("username", "email")
     @classmethod
     def _clean_user_fields(cls, value: str) -> str:
         return sanitize_single_line(value).strip()
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, value: str) -> str:
+        return _validate_stig_password(value)
 
 
 class UserUpdateRequest(StrictBaseModel):
@@ -135,13 +146,23 @@ class LogoutResponse(StrictBaseModel):
 
 
 class ChangePasswordRequest(StrictBaseModel):
-    """Authenticated user self-service password rotation payload."""
+    """Authenticated user self-service password rotation payload (STIG V6R5 >= 15 chars)."""
 
     current_password: str = Field(min_length=1, max_length=256)
-    new_password: str = Field(min_length=12, max_length=256)
+    new_password: str = Field(min_length=15, max_length=256)
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_new_password(cls, value: str) -> str:
+        return _validate_stig_password(value)
 
 
 class AdminResetPasswordRequest(StrictBaseModel):
-    """Admin-only password reset payload."""
+    """Admin-only password reset payload (STIG V6R5 >= 15 chars)."""
 
-    new_password: str = Field(min_length=12, max_length=256)
+    new_password: str = Field(min_length=15, max_length=256)
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_reset_password(cls, value: str) -> str:
+        return _validate_stig_password(value)

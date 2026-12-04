@@ -19,6 +19,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import DomainError, build_problem_response, register_exception_handlers
 from app.core.observability import JsonLogFormatter, MetricsRegistry, resolve_request_id
 from app.core.rate_limit import SlidingWindowRateLimiter, extract_client_ip
+from app.core.syslog_sink import configure_syslog_sink
 from app.db.base import create_engine_and_sessionmaker
 from app.db.schema import init_schema
 from app.services.auth_service import ensure_bootstrap_admin
@@ -29,7 +30,13 @@ _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
 _RATE_LIMITED_PATHS = frozenset({
     "/api/v1/auth/login",
+    "/api/v1/auth/refresh",
     "/api/v1/auth/mfa/verify",
+    "/api/v1/auth/mfa/enroll",
+    "/api/v1/auth/mfa/confirm",
+    "/api/v1/auth/mfa/disable",
+    "/api/v1/auth/mfa/recovery-codes/regenerate",
+    "/api/v1/auth/change-password",
     "/api/v1/enrollments/register",
 })
 _ACCESS_LOGGER = logging.getLogger("hostgrid.access")
@@ -202,6 +209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure a HostGrid FastAPI application instance."""
     resolved_settings = settings or get_settings()
     _configure_structured_logging()
+    configure_syslog_sink(resolved_settings.hostgrid_syslog_siem_url)
     engine, session_factory = create_engine_and_sessionmaker(resolved_settings.database_url)
 
     @asynccontextmanager

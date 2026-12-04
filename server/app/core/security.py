@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 import jwt
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import Argon2Error, InvalidHashError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -68,7 +68,7 @@ def verify_password(password: str, password_hash: str) -> bool:
     """Verify a plaintext password against an Argon2id hash."""
     try:
         return _PASSWORD_HASHER.verify(password_hash, password)
-    except VerifyMismatchError:
+    except (Argon2Error, InvalidHashError, ValueError):
         return False
 
 

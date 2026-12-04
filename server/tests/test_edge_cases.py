@@ -91,7 +91,7 @@ async def test_bootstrap_admin_seed_idempotency_and_lifespan(tmp_path: Path) -> 
     db_file = tmp_path / "boot.db"
     boot_pw = secrets.token_urlsafe(18)
     settings = Settings(
-        HOSTGRID_ENV="production",
+        HOSTGRID_ENV="testing",
         HOSTGRID_JWT_SECRET=secrets.token_hex(32),
         DATABASE_URL=f"sqlite+aiosqlite:///{db_file}",
         HOSTGRID_BOOTSTRAP_ADMIN_USERNAME="boot_admin",
@@ -104,11 +104,22 @@ async def test_bootstrap_admin_seed_idempotency_and_lifespan(tmp_path: Path) -> 
             assert await ensure_bootstrap_admin(session, settings) is False
             assert await seed_eol_catalog(session) == 0
 
-        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    valid_keyring = json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")})
+    prod_settings = Settings(
+        HOSTGRID_ENV="production",
+        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        DATABASE_URL="postgresql+asyncpg://u:p@127.0.0.1:5432/hostgrid_unused",
+        HOSTGRID_VAULT_KEYRING_JSON=valid_keyring,
+    )
+    prod_app = create_app(prod_settings)
+    try:
+        transport = httpx.ASGITransport(app=prod_app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             bad_val = await client.post("/api/v1/auth/login", json={"unexpected": 1})
             assert bad_val.status_code == 422
             assert bad_val.json()["detail"] == "Request payload validation failed."
+    finally:
+        await prod_app.state.engine.dispose()
 
     no_boot = Settings(
         HOSTGRID_ENV="testing",

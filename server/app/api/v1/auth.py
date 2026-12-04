@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from typing import Annotated
+
+from fastapi import APIRouter, Header
 
 from app.api.deps import AppSettings, BearerTokenStr, CurrentUserPair, DbSession
 from app.schemas.auth import (
@@ -22,11 +24,14 @@ from app.services.auth_service import (
     authenticate_user,
     change_own_password,
     logout_user,
+    refresh_user_session,
     to_user_profile,
 )
 from app.services.mfa_service import (
+    STEP_UP_HEADER,
     confirm_mfa_enrollment,
     disable_own_mfa,
+    regenerate_recovery_codes,
     start_mfa_enrollment,
     verify_mfa_challenge,
 )
@@ -64,6 +69,7 @@ async def mfa_enroll(
     user_and_actor: CurrentUserPair,
     session: DbSession,
     settings: AppSettings,
+    step_up_code: Annotated[str | None, Header(alias=STEP_UP_HEADER)] = None,
 ) -> MfaEnrollResponse:
     """Initialize encrypted TOTP secret enrollment for authenticated user."""
     return await start_mfa_enrollment(
@@ -71,6 +77,24 @@ async def mfa_enroll(
         settings=settings,
         user=user_and_actor[0],
         actor=user_and_actor[1],
+        step_up_code=step_up_code,
+    )
+
+
+@router.post("/mfa/recovery-codes/regenerate", response_model=MfaConfirmResponse)
+async def mfa_regenerate_recovery_codes(
+    user_and_actor: CurrentUserPair,
+    session: DbSession,
+    settings: AppSettings,
+    step_up_code: Annotated[str | None, Header(alias=STEP_UP_HEADER)] = None,
+) -> MfaConfirmResponse:
+    """Regenerate single-use MFA recovery codes with Step-Up verification."""
+    return await regenerate_recovery_codes(
+        session,
+        settings=settings,
+        user=user_and_actor[0],
+        actor=user_and_actor[1],
+        step_up_code=step_up_code,
     )
 
 
@@ -112,6 +136,23 @@ async def mfa_disable(
 async def me(user_and_actor: CurrentUserPair) -> UserProfile:
     """Return profile and role of current authenticated user."""
     return to_user_profile(user_and_actor[0])
+
+
+@router.post("/refresh", response_model=TokenResponse)
+async def refresh(
+    user_and_actor: CurrentUserPair,
+    raw_token: BearerTokenStr,
+    session: DbSession,
+    settings: AppSettings,
+) -> TokenResponse:
+    """Rotate active JWT session with sliding TTL and revoke the previous JTI."""
+    return await refresh_user_session(
+        session,
+        settings=settings,
+        user=user_and_actor[0],
+        actor=user_and_actor[1],
+        raw_token=raw_token,
+    )
 
 
 @router.post("/logout", response_model=LogoutResponse)

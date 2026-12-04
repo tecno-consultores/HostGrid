@@ -14,6 +14,7 @@ import httpx
 import pytest
 from alembic.config import Config
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from alembic import command
@@ -138,9 +139,16 @@ def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatc
     assert "password_history_json" in asyncio.run(_fetch_user_columns(pg_url))
     assert "alert_webhooks" not in asyncio.run(_fetch_public_tables(pg_url))
 
+    command.upgrade(cfg, "0005_alert_webhooks")
+    tables_0005 = asyncio.run(_fetch_public_tables(pg_url))
+    assert EXPECTED_TABLES.issubset(tables_0005)
+
     command.upgrade(cfg, "head")
     tables_head = asyncio.run(_fetch_public_tables(pg_url))
     assert EXPECTED_TABLES.issubset(tables_head)
+
+    command.downgrade(cfg, "0005_alert_webhooks")
+    assert EXPECTED_TABLES.issubset(asyncio.run(_fetch_public_tables(pg_url)))
 
     command.downgrade(cfg, "0004_password_history")
     assert "alert_webhooks" not in asyncio.run(_fetch_public_tables(pg_url))
@@ -180,6 +188,56 @@ async def _append_concurrent_worm_entry(
             details={"worker": idx},
         )
         await session.commit()
+
+
+async def _assert_worm_trigger_blocks_mutations(pg_url: str) -> None:
+    engine, session_factory = create_engine_and_sessionmaker(pg_url)
+    try:
+        await _truncate_all_tables(engine)
+        async with session_factory() as session:
+            entry = await append_audit_log(
+                session,
+                actor_id=None,
+                actor_username="pg_worm_tester",
+                action="pg.worm_trigger_check",
+                resource_type="audit",
+                resource_id="row-1",
+                details={"ok": True},
+            )
+            await session.commit()
+            seq = entry.seq_num
+
+        with pytest.raises(DBAPIError, match="append-only WORM"):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE audit_logs SET action = 'tampered' WHERE seq_num = :seq"),
+                    {"seq": seq},
+                )
+
+        with pytest.raises(DBAPIError, match="append-only WORM"):
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("DELETE FROM audit_logs WHERE seq_num = :seq"),
+                    {"seq": seq},
+                )
+
+        async with session_factory() as session:
+            verification = await verify_audit_chain(session)
+        assert verification.valid is True
+        assert verification.checked_records == 1
+    finally:
+        await engine.dispose()
+
+
+def test_postgres_worm_trigger_blocks_update_and_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PG17 trigger trg_audit_logs_worm_immutable aborts UPDATE and DELETE on audit_logs."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    cfg = _alembic_config()
+    command.upgrade(cfg, "head")
+    asyncio.run(_assert_worm_trigger_blocks_mutations(pg_url))
 
 
 async def test_postgres_worm_concurrent_advisory_lock() -> None:

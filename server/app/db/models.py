@@ -78,7 +78,12 @@ class EnrollmentToken(Base):
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    used_by_host_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    used_by_host_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("hosts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -103,6 +108,7 @@ class Host(Base):
     eol_status: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
     eol_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     repo_access_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    gpg_verified: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     last_hardening_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_hardening_delta: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_lynis_version: Mapped[str | None] = mapped_column(String(32), nullable=True)

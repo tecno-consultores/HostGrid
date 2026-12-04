@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import secrets
 import time
-from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -16,7 +17,6 @@ from app.core.config import Settings
 from app.core.security import utc_now, verify_password_constant_time
 from app.core.totp import compute_totp_code
 from app.db.models import AuditLog, Host, Snapshot, User
-from app.db.schema import init_schema
 from app.main import create_app
 from app.services.cve.feed_parsers import parse_oval_feed
 from app.services.eol.detector import seed_eol_catalog
@@ -24,33 +24,39 @@ from app.services.worm import verify_audit_chain
 from tests.conftest import login_as
 
 
-async def test_oshp_security_headers_and_production_openapi(tmp_path: Path) -> None:
+async def test_oshp_security_headers_and_production_openapi(
+    api_client: httpx.AsyncClient,
+) -> None:
     """Verify OSHP response headers, HSTS gate, and production OpenAPI disablement."""
+    health = await api_client.get("/healthz")
+    assert health.status_code == 200
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert health.headers["x-frame-options"] == "DENY"
+    assert health.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert "camera=()" in health.headers["permissions-policy"]
+    assert "default-src 'none'" in health.headers["content-security-policy"]
+    assert "strict-transport-security" not in health.headers
+
+    https_health = await api_client.get(
+        "/healthz",
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert https_health.headers["strict-transport-security"].startswith("max-age=31536000")
+
+    valid_keyring = json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")})
     prod_settings = Settings(
         HOSTGRID_ENV="production",
         HOSTGRID_JWT_SECRET=secrets.token_hex(32),
-        DATABASE_URL=f"sqlite+aiosqlite:///{tmp_path / 'prod_oshp.db'}",
-        HOSTGRID_BUNDLES_DIR=str(tmp_path / "bundles"),
+        DATABASE_URL="postgresql+asyncpg://u:p@127.0.0.1:5432/hostgrid_unused",
+        HOSTGRID_VAULT_KEYRING_JSON=valid_keyring,
     )
     prod_app = create_app(prod_settings)
-    await init_schema(prod_app.state.engine)
     try:
         transport = httpx.ASGITransport(app=prod_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            health = await client.get("/healthz")
-            assert health.status_code == 200
-            assert health.headers["x-content-type-options"] == "nosniff"
-            assert health.headers["x-frame-options"] == "DENY"
-            assert health.headers["referrer-policy"] == "strict-origin-when-cross-origin"
-            assert "camera=()" in health.headers["permissions-policy"]
-            assert "default-src 'none'" in health.headers["content-security-policy"]
-            assert "strict-transport-security" not in health.headers
-
-            https_health = await client.get(
-                "/healthz",
-                headers={"X-Forwarded-Proto": "https"},
-            )
-            assert https_health.headers["strict-transport-security"].startswith("max-age=31536000")
+            unauth = await client.get("/api/v1/auth/me")
+            assert unauth.status_code == 401
+            assert unauth.headers["x-frame-options"] == "DENY"
             assert (await client.get("/openapi.json")).status_code == 404
             assert (await client.get("/docs")).status_code == 404
     finally:
@@ -149,12 +155,22 @@ async def test_constant_time_verify_and_password_history_depth_5(
 
     op_tok = await login_as(api_client, "operator_u", "OperPass!123")
     current_pw = "OperPass!123"
+    seed_pw = "OperPassSeed00!16"
+    first_rot = await api_client.post(
+        "/api/v1/auth/change-password",
+        headers={"Authorization": f"Bearer {op_tok}"},
+        json={"current_password": current_pw, "new_password": seed_pw},
+    )
+    assert first_rot.status_code == 200, first_rot.text
+    op_tok = first_rot.json()["access_token"]
+    current_pw = seed_pw
+
     rotated_pws = [
-        "OperPassRot1!1",
-        "OperPassRot2!2",
-        "OperPassRot3!3",
-        "OperPassRot4!4",
-        "OperPassRot5!5",
+        "OperPassRot01!16",
+        "OperPassRot02!16",
+        "OperPassRot03!16",
+        "OperPassRot04!16",
+        "OperPassRot05!16",
     ]
     for next_pw in rotated_pws:
         res = await api_client.post(
@@ -176,11 +192,11 @@ async def test_constant_time_verify_and_password_history_depth_5(
         assert reuse.status_code == 422, f"{blocked_pw} should be blocked"
         assert reuse.json()["type"] == "urn:hostgrid:error:password_reuse"
 
-    # Initial password is now 6 generations old -> allowed again after window shifts
+    # Seed password is now 6 generations old -> allowed again after window shifts
     allow_old = await api_client.post(
         "/api/v1/auth/change-password",
         headers={"Authorization": f"Bearer {op_tok}"},
-        json={"current_password": current_pw, "new_password": "OperPass!123"},
+        json={"current_password": current_pw, "new_password": seed_pw},
     )
     assert allow_old.status_code == 200
 

@@ -18,7 +18,11 @@ from app.schemas.auth import (
     UserUpdateRequest,
 )
 from app.schemas.common import PaginatedResponse
-from app.services.auth_service import push_password_history, to_user_profile
+from app.services.auth_service import (
+    DEFAULT_PASSWORD_HISTORY_DEPTH,
+    push_password_history,
+    to_user_profile,
+)
 from app.services.mfa_service import clear_user_mfa_state
 from app.services.worm import append_audit_log
 
@@ -160,6 +164,7 @@ async def reset_user_password(
     actor: ActorContext,
     user_id: UUID,
     payload: AdminResetPasswordRequest,
+    history_depth: int = DEFAULT_PASSWORD_HISTORY_DEPTH,
 ) -> UserProfile:
     """Admin-only password reset that unlocks account and revokes active JWT sessions."""
     require_roles(actor, ADMIN_ONLY)
@@ -175,7 +180,7 @@ async def reset_user_password(
     new_hash = hash_password(payload.new_password)
     user.password_hash = new_hash
     user.password_history_json = push_password_history(
-        user.password_history_json, previous_hash, new_hash
+        user.password_history_json, previous_hash, new_hash, depth=history_depth
     )
     user.failed_attempts = 0
     user.locked_until = None

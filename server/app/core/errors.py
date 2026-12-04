@@ -8,6 +8,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.core.syslog_sink import emit_syslog_event
+
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 
 
@@ -84,6 +86,11 @@ def register_exception_handlers(app: FastAPI, is_production: bool) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        emit_syslog_event(
+            severity=3,
+            msgid="server.unhandled_500",
+            message=f"path={request.url.path} error={type(exc).__name__}",
+        )
         detail = (
             "An internal error occurred while processing the request."
             if is_production

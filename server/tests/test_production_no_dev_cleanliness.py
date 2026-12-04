@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import secrets
 import tomllib
 from pathlib import Path
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_app
@@ -30,21 +32,27 @@ def test_pyproject_production_dependencies_exclude_dev_packages() -> None:
     assert normalized.isdisjoint(DEV_ONLY_PACKAGES)
 
 
-def test_production_app_hides_openapi_docs_and_rejects_unauthenticated_endpoints(
+async def test_production_app_hides_openapi_docs_and_rejects_unauthenticated_endpoints(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify production profile disables OpenAPI docs and enforces 401 on protected routes."""
+    valid_keyring = json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")})
     monkeypatch.setenv("HOSTGRID_ENV", "production")
-    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@127.0.0.1:5432/hostgrid_unused")
     monkeypatch.setenv("HOSTGRID_JWT_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("HOSTGRID_VAULT_KEYRING_JSON", valid_keyring)
     monkeypatch.setenv("HOSTGRID_METRICS_TOKEN", "")
     prod_settings = Settings()
     app = create_app(prod_settings)
-    with TestClient(app) as client:
-        assert client.get("/docs").status_code == 404
-        assert client.get("/openapi.json").status_code == 404
-        assert client.get("/metrics").status_code == 404
-        resp = client.get("/api/v1/hosts")
-        assert resp.status_code == 401
-        assert resp.headers.get("x-content-type-options") == "nosniff"
-        assert resp.headers.get("x-frame-options") == "DENY"
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            assert (await client.get("/docs")).status_code == 404
+            assert (await client.get("/openapi.json")).status_code == 404
+            assert (await client.get("/metrics")).status_code == 404
+            resp = await client.get("/api/v1/hosts")
+            assert resp.status_code == 401
+            assert resp.headers.get("x-content-type-options") == "nosniff"
+            assert resp.headers.get("x-frame-options") == "DENY"
+    finally:
+        await app.state.engine.dispose()

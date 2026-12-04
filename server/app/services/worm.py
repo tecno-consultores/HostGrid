@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import ALL_USER_ROLES, ActorContext, require_roles
 from app.core.security import canonical_json_bytes, format_rfc3339, sha256_hex, utc_now
+from app.core.syslog_sink import emit_syslog_event
 from app.db.models import AuditLog
 from app.schemas.host import AuditLogItem, AuditVerifyResponse
 
@@ -46,6 +48,13 @@ async def _acquire_worm_lock(session: AsyncSession) -> None:
     bind = session.get_bind()
     if bind.dialect.name == "postgresql":
         await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('hostgrid_worm_audit'))"))
+
+
+def _syslog_severity_for_action(action: str) -> int:
+    lowered = action.lower()
+    if any(token in lowered for token in ("failed", "locked", "tamper", "rollback", "revoked")):
+        return 4
+    return 5
 
 
 async def append_audit_log(
@@ -93,6 +102,22 @@ async def append_audit_log(
     )
     session.add(entry)
     await session.flush()
+    emit_syslog_event(
+        severity=_syslog_severity_for_action(action),
+        msgid=action,
+        message=json.dumps(
+            {
+                "seq_num": seq_num,
+                "actor": actor_username,
+                "action": action,
+                "resource_type": resource_type,
+                "resource_id": resource_id,
+                "record_hash": record_hash,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
     return entry
 
 

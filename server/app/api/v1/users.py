@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, status
 
-from app.api.deps import DbSession, UserActor
+from app.api.deps import AppSettings, DbSession, UserActor
 from app.schemas.auth import (
     AdminResetPasswordRequest,
     UserCreateRequest,
@@ -64,9 +64,16 @@ async def admin_reset_password(
     payload: AdminResetPasswordRequest,
     actor: UserActor,
     session: DbSession,
+    settings: AppSettings,
 ) -> UserProfile:
     """Reset a user's password, clear lockout, and invalidate existing sessions (admin only)."""
-    return await reset_user_password(session, actor=actor, user_id=user_id, payload=payload)
+    return await reset_user_password(
+        session,
+        actor=actor,
+        user_id=user_id,
+        payload=payload,
+        history_depth=settings.hostgrid_password_history_depth,
+    )
 
 
 @router.post("/{user_id}/reset-mfa", response_model=UserProfile)

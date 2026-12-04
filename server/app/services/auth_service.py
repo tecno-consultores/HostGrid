@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -32,9 +32,16 @@ from app.schemas.auth import (
 from app.services.mfa_service import issue_mfa_challenge
 from app.services.worm import append_audit_log
 
-MAX_FAILED_ATTEMPTS = 5
+MAX_FAILED_ATTEMPTS = 3
 LOCKOUT_MINUTES = 15
 DEFAULT_PASSWORD_HISTORY_DEPTH = 5
+
+
+async def _load_user_for_login(session: AsyncSession, username: str) -> User | None:
+    stmt = select(User).where(User.username == username)
+    if session.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def _ensure_token_active(
@@ -159,8 +166,45 @@ async def _record_failed_attempt(
     lockout_minutes: int,
 ) -> None:
     user.failed_attempts += 1
+    await append_audit_log(
+        session,
+        actor_id=user.id,
+        actor_username=user.username,
+        action="auth.login_failed",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"failed_attempts": user.failed_attempts, "max_attempts": max_attempts},
+    )
     if user.failed_attempts >= max_attempts:
         user.locked_until = utc_now() + timedelta(minutes=lockout_minutes)
+        await append_audit_log(
+            session,
+            actor_id=user.id,
+            actor_username=user.username,
+            action="auth.account_locked",
+            resource_type="user",
+            resource_id=str(user.id),
+            details={"lockout_minutes": lockout_minutes, "failed_attempts": user.failed_attempts},
+        )
+    await session.commit()
+
+
+async def _audit_rejected_login(
+    session: AsyncSession,
+    *,
+    username: str,
+    user: User | None,
+    reason: str,
+) -> None:
+    await append_audit_log(
+        session,
+        actor_id=user.id if user is not None else None,
+        actor_username=username,
+        action="auth.login_failed",
+        resource_type="user",
+        resource_id=str(user.id) if user is not None else username,
+        details={"reason": reason},
+    )
     await session.commit()
 
 
@@ -172,11 +216,12 @@ async def authenticate_user(
     password: str,
 ) -> TokenResponse | MfaChallengeResponse:
     """Authenticate human user via constant-time Argon2id and return JWT or MFA challenge."""
-    user = (
-        await session.execute(select(User).where(User.username == username))
-    ).scalar_one_or_none()
+    user = await _load_user_for_login(session, username)
     if user is None or not user.is_active:
         verify_password_constant_time(password, None)
+        await _audit_rejected_login(
+            session, username=username, user=user, reason="inactive_or_unknown"
+        )
         raise DomainError(
             status_code=401,
             title="Unauthorized",
@@ -184,6 +229,7 @@ async def authenticate_user(
             error_type="urn:hostgrid:error:auth",
         )
     if _is_locked(user):
+        await _audit_rejected_login(session, username=username, user=user, reason="account_locked")
         raise DomainError(
             status_code=423,
             title="Account Locked",
@@ -238,12 +284,14 @@ async def ensure_bootstrap_admin(session: AsyncSession, settings: Settings) -> b
     """Create initial admin strictly from environment variables if configured and absent."""
     username = settings.hostgrid_bootstrap_admin_username.strip()
     password = settings.hostgrid_bootstrap_admin_password
-    email = settings.hostgrid_bootstrap_admin_email.strip()
+    email = settings.hostgrid_bootstrap_admin_email.strip().lower()
     if not username or not password or not email:
         return False
 
     existing = (
-        await session.execute(select(User).where(User.username == username))
+        await session.execute(
+            select(User).where(or_(User.username == username, User.email == email))
+        )
     ).scalar_one_or_none()
     if existing is not None:
         return False
@@ -272,15 +320,14 @@ async def ensure_bootstrap_admin(session: AsyncSession, settings: Settings) -> b
     return True
 
 
-async def logout_user(
+async def _revoke_token_jti(
     session: AsyncSession,
     *,
     settings: Settings,
-    user: User,
-    actor: ActorContext,
+    user_id: UUID,
     raw_token: str,
-) -> LogoutResponse:
-    """Revoke current JWT JTI in persistent store and record WORM logout event."""
+    reason: str,
+) -> tuple[str, datetime]:
     claims = decode_access_token(raw_token, settings.hostgrid_jwt_secret)
     jti = str(claims.get("jti", ""))
     exp_ts = int(claims.get("exp", int(utc_now().timestamp())))
@@ -294,12 +341,31 @@ async def logout_user(
             session.add(
                 RevokedToken(
                     jti=jti,
-                    user_id=user.id,
+                    user_id=user_id,
                     expires_at=exp_dt,
                     revoked_at=now,
-                    reason="logout",
+                    reason=reason,
                 )
             )
+    return jti, now
+
+
+async def logout_user(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+    raw_token: str,
+) -> LogoutResponse:
+    """Revoke current JWT JTI in persistent store and record WORM logout event."""
+    jti, now = await _revoke_token_jti(
+        session,
+        settings=settings,
+        user_id=user.id,
+        raw_token=raw_token,
+        reason="logout",
+    )
     await append_audit_log(
         session,
         actor_id=actor.actor_id,
@@ -311,6 +377,47 @@ async def logout_user(
     )
     await session.commit()
     return LogoutResponse(revoked_at=format_rfc3339(now))
+
+
+async def refresh_user_session(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+    raw_token: str,
+) -> TokenResponse:
+    """Rotate active JWT with sliding 15m TTL and revoke the previous JTI."""
+    previous_jti, _ = await _revoke_token_jti(
+        session,
+        settings=settings,
+        user_id=user.id,
+        raw_token=raw_token,
+        reason="refresh",
+    )
+    token, expires_at = create_access_token(
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        secret=settings.hostgrid_jwt_secret,
+        expire_minutes=settings.hostgrid_jwt_expire_minutes,
+        token_version=user.token_version,
+    )
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.token_refreshed",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"previous_jti": previous_jti},
+    )
+    await session.commit()
+    return TokenResponse(
+        access_token=token,
+        expires_at=format_rfc3339(expires_at),
+        user=to_user_profile(user),
+    )
 
 
 async def change_own_password(

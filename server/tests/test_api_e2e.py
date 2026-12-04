@@ -162,7 +162,7 @@ async def test_health_auth_lockout_and_rbac(api_client: httpx.AsyncClient) -> No
     assert denied.status_code == 403
     assert denied.headers["content-type"].startswith("application/problem+json")
 
-    for _ in range(5):
+    for _ in range(3):
         bad = await api_client.post(
             "/api/v1/auth/login",
             json={"username": "viewer_u", "password": "wrong-password"},

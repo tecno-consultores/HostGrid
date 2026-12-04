@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -134,14 +135,26 @@ async def issue_mfa_challenge(
     )
 
 
+async def _fetch_challenge_locked(session: AsyncSession, chal_hash: str) -> MfaChallenge | None:
+    stmt = select(MfaChallenge).where(MfaChallenge.challenge_hash == chal_hash)
+    if session.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def _fetch_user_locked(session: AsyncSession, user_id: UUID) -> User | None:
+    stmt = select(User).where(User.id == user_id)
+    if session.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 async def _load_valid_challenge(
     session: AsyncSession,
     challenge_token: str,
 ) -> tuple[MfaChallenge, User]:
     chal_hash = sha256_hex(challenge_token)
-    challenge = (
-        await session.execute(select(MfaChallenge).where(MfaChallenge.challenge_hash == chal_hash))
-    ).scalar_one_or_none()
+    challenge = await _fetch_challenge_locked(session, chal_hash)
     now = utc_now()
     if (
         challenge is None
@@ -155,9 +168,7 @@ async def _load_valid_challenge(
             detail="MFA challenge is invalid, expired, or exhausted.",
             error_type="urn:hostgrid:error:mfa_challenge_invalid",
         )
-    user = (
-        await session.execute(select(User).where(User.id == challenge.user_id))
-    ).scalar_one_or_none()
+    user = await _fetch_user_locked(session, challenge.user_id)
     if user is None or not user.is_active or not user.mfa_enabled or not user.mfa_secret_encrypted:
         raise DomainError(
             status_code=401,
@@ -166,6 +177,26 @@ async def _load_valid_challenge(
             error_type="urn:hostgrid:error:auth",
         )
     return challenge, user
+
+
+async def _record_mfa_challenge_failure(
+    session: AsyncSession,
+    challenge: MfaChallenge,
+    user: User,
+) -> None:
+    challenge.attempts += 1
+    if challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS:
+        challenge.consumed_at = utc_now()
+    await append_audit_log(
+        session,
+        actor_id=user.id,
+        actor_username=user.username,
+        action="auth.mfa_failed",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"challenge_id": str(challenge.id), "attempts": challenge.attempts},
+    )
+    await session.commit()
 
 
 async def verify_mfa_challenge(
@@ -185,10 +216,7 @@ async def verify_mfa_challenge(
         allow_recovery=True,
     )
     if not ok:
-        challenge.attempts += 1
-        if challenge.attempts >= MAX_MFA_CHALLENGE_ATTEMPTS:
-            challenge.consumed_at = utc_now()
-        await session.commit()
+        await _record_mfa_challenge_failure(session, challenge, user)
         raise DomainError(
             status_code=401,
             title="Unauthorized",
@@ -224,8 +252,19 @@ async def start_mfa_enrollment(
     settings: Settings,
     user: User,
     actor: ActorContext,
+    step_up_code: str | None = None,
 ) -> MfaEnrollResponse:
-    """Provision a Vault-encrypted pending TOTP secret for an authenticated user."""
+    """Provision a Vault-encrypted pending TOTP secret; require Step-Up if MFA is active."""
+    if user.mfa_enabled:
+        await require_step_up_mfa(
+            session,
+            actor=actor,
+            settings=settings,
+            step_up_code=step_up_code,
+            action_name="auth.mfa_reenroll",
+            resource_type="user",
+            resource_id=str(user.id),
+        )
     vault = VaultCryptoEnvelope.from_settings(settings)
     secret_b32 = generate_totp_secret()
     user.mfa_pending_secret_encrypted = vault.encrypt(
@@ -240,12 +279,55 @@ async def start_mfa_enrollment(
         action="auth.mfa_enrollment_started",
         resource_type="user",
         resource_id=str(user.id),
-        details={"vault_kid": vault.active_kid},
+        details={"vault_kid": vault.active_kid, "reenroll": user.mfa_enabled},
     )
     await session.commit()
     return MfaEnrollResponse(
         secret_b32=secret_b32,
         otpauth_uri=build_otpauth_uri(secret_b32=secret_b32, username=user.username),
+    )
+
+
+async def regenerate_recovery_codes(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    user: User,
+    actor: ActorContext,
+    step_up_code: str | None,
+) -> MfaConfirmResponse:
+    """Regenerate one-time MFA recovery codes under Step-Up MFA enforcement."""
+    if not user.mfa_enabled or not user.mfa_secret_encrypted:
+        raise DomainError(
+            status_code=422,
+            title="MFA Disabled",
+            detail="MFA must be enabled before regenerating recovery codes.",
+            error_type="urn:hostgrid:error:mfa_not_enabled",
+        )
+    await require_step_up_mfa(
+        session,
+        actor=actor,
+        settings=settings,
+        step_up_code=step_up_code,
+        action_name="auth.mfa_recovery_regenerate",
+        resource_type="user",
+        resource_id=str(user.id),
+    )
+    recovery_codes = generate_recovery_codes()
+    user.mfa_recovery_hashes_json = [hash_recovery_code(user.id, c) for c in recovery_codes]
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.mfa_recovery_regenerated",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"count": len(recovery_codes)},
+    )
+    await session.commit()
+    return MfaConfirmResponse(
+        recovery_codes=recovery_codes,
+        session=_issue_session_response(user, settings),
     )
 
 
@@ -378,6 +460,39 @@ def _apply_step_up_consumption(
         ]
 
 
+async def _audit_step_up_failure(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    action_name: str,
+    resource_type: str,
+    resource_id: str,
+    reason: str,
+) -> None:
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.step_up_mfa_failed",
+        resource_type=resource_type,
+        resource_id=resource_id,
+        details={"protected_action": action_name, "reason": reason},
+    )
+    await session.commit()
+
+
+async def _load_mfa_user_for_step_up(
+    session: AsyncSession,
+    actor: ActorContext,
+) -> User | None:
+    if actor.actor_id is None:
+        return None
+    user = await _fetch_user_locked(session, actor.actor_id)
+    if user is None or not user.mfa_enabled or not user.mfa_secret_encrypted:
+        return None
+    return user
+
+
 async def require_step_up_mfa(
     session: AsyncSession,
     *,
@@ -389,16 +504,20 @@ async def require_step_up_mfa(
     resource_id: str,
 ) -> None:
     """Enforce fresh Step-Up TOTP/recovery code on critical mutations when actor uses MFA."""
-    if actor.actor_id is None:
-        return
-    user = (
-        await session.execute(select(User).where(User.id == actor.actor_id))
-    ).scalar_one_or_none()
-    if user is None or not user.mfa_enabled or not user.mfa_secret_encrypted:
+    user = await _load_mfa_user_for_step_up(session, actor)
+    if user is None or not user.mfa_secret_encrypted:
         return
 
     cleaned_code = (step_up_code or "").strip()
     if not cleaned_code:
+        await _audit_step_up_failure(
+            session,
+            actor=actor,
+            action_name=action_name,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            reason="missing_code",
+        )
         raise DomainError(
             status_code=403,
             title="Step-Up MFA Required",
@@ -417,6 +536,14 @@ async def require_step_up_mfa(
         allow_recovery=True,
     )
     if not ok:
+        await _audit_step_up_failure(
+            session,
+            actor=actor,
+            action_name=action_name,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            reason="invalid_code",
+        )
         raise DomainError(
             status_code=403,
             title="Step-Up MFA Invalid",

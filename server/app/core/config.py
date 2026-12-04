@@ -29,7 +29,7 @@ class Settings(BaseSettings):
         alias="HOSTGRID_JWT_SECRET",
     )
     hostgrid_jwt_expire_minutes: int = Field(
-        default=480,
+        default=15,
         alias="HOSTGRID_JWT_EXPIRE_MINUTES",
         ge=5,
         le=1440,
@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     hostgrid_bundles_dir: str = Field(
         default="/var/lib/hostgrid/bundles",
         alias="HOSTGRID_BUNDLES_DIR",
+    )
+    hostgrid_cve_cache_dir: str = Field(
+        default="/var/lib/hostgrid/cve-cache",
+        alias="HOSTGRID_CVE_CACHE_DIR",
     )
     hostgrid_bundle_signing_pubkey_b64: str = Field(
         default="",
@@ -87,7 +91,7 @@ class Settings(BaseSettings):
         alias="HOSTGRID_VAULT_KEYRING_JSON",
     )
     hostgrid_max_failed_logins: int = Field(
-        default=5,
+        default=3,
         alias="HOSTGRID_MAX_FAILED_LOGINS",
         ge=3,
         le=20,
@@ -126,6 +130,32 @@ class Settings(BaseSettings):
         default=False,
         alias="HOSTGRID_ALLOW_INSECURE_WEBHOOKS",
     )
+    hostgrid_webhook_timeout_sec: float = Field(
+        default=5.0,
+        alias="HOSTGRID_WEBHOOK_TIMEOUT_SEC",
+        ge=0.5,
+        le=60.0,
+    )
+    hostgrid_syslog_siem_url: str = Field(
+        default="",
+        alias="HOSTGRID_SYSLOG_SIEM_URL",
+    )
+    hostgrid_mcp_token: str = Field(
+        default="",
+        alias="HOSTGRID_MCP_TOKEN",
+    )
+
+    def _validate_production_guards(self) -> None:
+        if self.hostgrid_env != "production":
+            return
+        if self.database_url.strip().lower().startswith("sqlite"):
+            raise ValueError(
+                "Production mode requires PostgreSQL; SQLite is forbidden in production."
+            )
+        if not self.hostgrid_vault_keyring_json.strip():
+            raise ValueError(
+                "HOSTGRID_VAULT_KEYRING_JSON must be configured when HOSTGRID_ENV=production."
+            )
 
     @model_validator(mode="after")
     def _validate_secrets(self) -> Settings:
@@ -133,6 +163,7 @@ class Settings(BaseSettings):
             raise ValueError(
                 "HOSTGRID_JWT_SECRET must be set via environment and be at least 32 characters."
             )
+        self._validate_production_guards()
         if self.hostgrid_vault_keyring_json.strip():
             parse_keyring_json(self.hostgrid_vault_active_kid, self.hostgrid_vault_keyring_json)
         return self
@@ -153,7 +184,7 @@ class Settings(BaseSettings):
         return self.hostgrid_max_bundle_uncompressed_mb * 1024 * 1024
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return cached runtime settings."""
     return Settings()
