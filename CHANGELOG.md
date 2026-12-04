@@ -5,6 +5,7 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 ## [Unreleased]
 
 ### Añadido
+- **Documentación Docker Hub por imagen**: creados `README.hostgrid-server.md`, `README.hostgrid-web.md` y `README.hostgrid-relay.md` en la raíz con especificaciones de puertos, variables de entorno, volúmenes, endurecimiento y ejemplos Compose.
 - **Consola Web Hito 6 (Paridad API ↔ UI)**: panel `OpsTelemetryPanel` en `/operations` con visor de métricas Prometheus 0.0.4 (`GET /api/v1/ops/metrics`), historial responsivo accesible de entregas de webhooks HMAC-SHA256 (`GET /api/v1/alerts/deliveries`) y pruebas unitarias dedicadas (`Badges`, `ScoreTrendChart`, `OpsTelemetryPanel`, `prometheus.ts`) con soporte de cobertura `@vitest/coverage-v8`.
 - **Endurecimiento de Builds y Reproducibilidad**: `web/.npmrc` (`ignore-scripts=true`, `engine-strict=true`), lockfile congelado `server/uv.lock` en `server/Dockerfile` (`uv export --frozen --no-dev`), bandera `-mod=readonly` en `relay/Dockerfile` y compilación Go, más configuración `.golangci.yml` y `web/stryker.conf.json`.
 - **Gobernanza QA-11X Enterprise**: `.qa-11x.json` (`tier: enterprise`), `AGENTS.md`, `TESTING.md`, `SECURITY.md`, `ROADMAP.md`, `.github/CODEOWNERS`, modelo arquitectónico FINOS CALM (`architecture/hostgrid.calm.json`), ADRs en `docs/adr/`, fronteras AST (`.agents/boundaries.json`), `docker-compose.qa.yml` multi-capa (PG17, Karate, ZAP, k6, Locust, Pumba, BATS, Stryker/Mutmut), `lefthook.yml`, `.trivy.yaml`, scripts QA-11X y pruebas BATS para scripts shell.
