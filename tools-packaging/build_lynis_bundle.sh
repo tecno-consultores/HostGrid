@@ -27,17 +27,23 @@ Options:
 EOF
 }
 
+require_opt_arg() {
+    if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
+        printf 'Error: missing value for %s.\n' "$2" >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --source-dir) shift; SOURCE_DIR="${1:-}" ;;
-        --version) shift; VERSION="${1:-}" ;;
-        --out-dir) shift; OUT_DIR="${1:-}" ;;
-        --privkey) shift; PRIVKEY_PEM="${1:-}" ;;
-        --generate-key) GENERATE_KEY=1 ;;
+        --source-dir) require_opt_arg "$#" "$1" "${2:-}"; SOURCE_DIR="$2"; shift 2 ;;
+        --version) require_opt_arg "$#" "$1" "${2:-}"; VERSION="$2"; shift 2 ;;
+        --out-dir) require_opt_arg "$#" "$1" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
+        --privkey) require_opt_arg "$#" "$1" "${2:-}"; PRIVKEY_PEM="$2"; shift 2 ;;
+        --generate-key) GENERATE_KEY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
-    shift
 done
 
 if [ -z "$SOURCE_DIR" ] || [ -z "$VERSION" ]; then

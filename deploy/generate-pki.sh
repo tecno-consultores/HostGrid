@@ -56,32 +56,46 @@ validate_san_csv() {
     esac
 }
 
+require_opt_arg() {
+    if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
+        printf 'Error: missing value for %s.\n' "$2" >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --out-dir)
-            shift
-            OUT_DIR="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            OUT_DIR="$2"
+            shift 2
             ;;
         --days)
-            shift
-            LEAF_DAYS="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            LEAF_DAYS="$2"
+            shift 2
             ;;
         --server-san)
-            shift
-            SERVER_EXTRA_SAN="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            SERVER_EXTRA_SAN="$2"
+            shift 2
             ;;
         --relay-san)
-            shift
-            RELAY_EXTRA_SAN="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            RELAY_EXTRA_SAN="$2"
+            shift 2
             ;;
         --container-readable)
             CONTAINER_READABLE=1
+            shift
             ;;
         --chown-uids)
             CHOWN_UIDS=1
+            shift
             ;;
         --force)
             FORCE=1
+            shift
             ;;
         -h|--help)
             usage
@@ -93,7 +107,6 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
     esac
-    shift
 done
 
 if [ -z "$OUT_DIR" ]; then

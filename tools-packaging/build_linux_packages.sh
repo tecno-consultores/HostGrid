@@ -5,18 +5,27 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
-VERSION="0.1.0"
+VERSION="0.2.0"
 OUT_DIR="$ROOT_DIR/dist/packages"
+
+require_opt_arg() {
+    if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
+        printf 'Error: missing value for %s.\n' "$2" >&2
+        exit 2
+    fi
+}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
-            shift
-            VERSION="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            VERSION="$2"
+            shift 2
             ;;
         --out-dir)
-            shift
-            OUT_DIR="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            OUT_DIR="$2"
+            shift 2
             ;;
         -h|--help)
             printf 'Usage: build_linux_packages.sh [--version <ver>] [--out-dir <dir>]\n'
@@ -27,7 +36,6 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
     esac
-    shift
 done
 
 case "$VERSION" in
@@ -134,7 +142,7 @@ Version: $VERSION
 Section: admin
 Priority: optional
 Architecture: $deb_arch
-Maintainer: HostGrid Maintainers <security@hostgrid.local>
+Maintainer: HostGrid Security <soporte@tecnoconsultores.net>
 Description: $desc
  Static CGO_ENABLED=0 binary and hardened init units for HostGrid.
 EOF
@@ -214,7 +222,7 @@ Name: $pkg_name
 Version: $VERSION
 Release: 1
 Summary: $summary
-License: GPL-3.0-or-later
+License: GPL-3.0-only
 Source0: $pkg_name
 $sources_extra
 

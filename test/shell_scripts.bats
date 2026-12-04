@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # BATS test suite for HostGrid POSIX shell scripts (QA-11X L03 Bash).
 
-@test "all HostGrid POSIX shell scripts pass sh -n syntax check" {
-  scripts=(
+@test "all HostGrid POSIX and Bash shell scripts pass syntax check" {
+  posix_scripts=(
     agentless/collect_posix.sh
     tools-packaging/build_lynis_bundle.sh
     tools-packaging/build_linux_packages.sh
@@ -18,9 +18,66 @@
     scripts/restore-postgres.sh
     scripts/integration-e2e.sh
   )
-  for s in "${scripts[@]}"; do
+  for s in "${posix_scripts[@]}"; do
     run sh -n "$s"
     [ "$status" -eq 0 ]
+  done
+
+  bash_scripts=(
+    scripts/build.sh
+    scripts/limpieza.sh
+    scripts/auditar-infra.sh
+    scripts/verificar-secretos.sh
+    scripts/actualizar-grafos-graphify.sh
+    .agents/scripts/certify_task_completion.sh
+    .agents/scripts/validate_calm_architecture.sh
+  )
+  for s in "${bash_scripts[@]}"; do
+    run bash -n "$s"
+    [ "$status" -eq 0 ]
+  done
+}
+
+@test "orphan template files are absent, root .dockerignore exists, and GPL-3.0-only v0.2.0 is unified" {
+  for orphan in \
+    web/nginx.conf \
+    locustfile.py \
+    scripts/auditar-pagespeed.sh \
+    .agents/scripts/audit_pagespeed_insights.py \
+    scripts/generar-sbom-cyclonedx.sh; do
+    [ ! -e "$orphan" ]
+  done
+  [ -f .dockerignore ]
+  grep -Fq 'GPL-3.0-only' server/pyproject.toml
+  grep -Fq '"license": "GPL-3.0-only"' web/package.json
+  grep -Fq 'version = "0.2.0"' server/pyproject.toml
+  grep -Fq '"version": "0.2.0"' web/package.json
+}
+
+@test "scripts/limpieza.sh --dry-run never touches deploy/docker-compose*.yml" {
+  run bash scripts/limpieza.sh --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"docker-compose.qa.yml"* ]]
+  [[ "$output" != *"deploy/docker-compose.yml"* ]]
+  [[ "$output" != *"deploy/docker-compose.integration.yml"* ]]
+}
+
+@test "POSIX CLI scripts reject trailing option without value cleanly with exit 2" {
+  cases=(
+    "scripts/backup-postgres.sh --user"
+    "scripts/restore-postgres.sh --file"
+    "deploy/install-host.sh --prefix"
+    "deploy/generate-pki.sh --out-dir"
+    "tools-packaging/build_sbom.sh --version"
+    "tools-packaging/build_lynis_bundle.sh --version"
+    "tools-packaging/build_linux_packages.sh --version"
+  )
+  for c in "${cases[@]}"; do
+    # shellcheck disable=SC2086
+    run sh $c
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"missing value"* ]]
+    [[ "$output" != *"shift"* ]]
   done
 }
 

@@ -5,7 +5,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
-VERSION="0.1.0"
+VERSION="0.2.0"
 OUT_DIR="$ROOT_DIR/dist/sbom"
 PRIVKEY=""
 
@@ -14,26 +14,36 @@ usage() {
 Usage: build_sbom.sh [options]
 
 Options:
-  --version <ver>    Release version string (default: 0.1.0)
+  --version <ver>    Release version string (default: 0.2.0)
   --out-dir <dir>    Output directory for SBOM and SHA256SUMS (default: dist/sbom)
   --privkey <pem>    Optional Ed25519 PEM private key to sign hostgrid-sbom.cdx.json
   -h, --help         Show this help message
 EOF
 }
 
+require_opt_arg() {
+    if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
+        printf 'Error: missing value for %s.\n' "$2" >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
-            shift
-            VERSION="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            VERSION="$2"
+            shift 2
             ;;
         --out-dir)
-            shift
-            OUT_DIR="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            OUT_DIR="$2"
+            shift 2
             ;;
         --privkey)
-            shift
-            PRIVKEY="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            PRIVKEY="$2"
+            shift 2
             ;;
         -h|--help)
             usage
@@ -44,7 +54,6 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
     esac
-    shift
 done
 
 case "$VERSION" in
@@ -134,7 +143,7 @@ def parse_go_mod(mod_path: Path, service_name: str) -> None:
             "name": service_name,
             "version": version,
             "purl": f"pkg:golang/{module_name}@v{version}",
-            "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+            "licenses": [{"license": {"id": "GPL-3.0-only"}}],
             "scope": "required",
         })
 
@@ -151,7 +160,7 @@ def parse_python_pyproject(pyproject_path: Path) -> None:
         "name": proj_name,
         "version": version,
         "purl": f"pkg:pypi/{proj_name}@{version}",
-        "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+        "licenses": [{"license": {"id": "GPL-3.0-only"}}],
         "scope": "required",
     })
     for dep in project.get("dependencies", []):
@@ -192,7 +201,7 @@ def parse_npm_lock(lock_path: Path) -> None:
         "name": str(data.get("name", "hostgrid-web")),
         "version": version,
         "purl": f"pkg:npm/hostgrid-web@{version}",
-        "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+        "licenses": [{"license": {"id": "GPL-3.0-only"}}],
         "scope": "required",
     })
     packages = data.get("packages", {})
@@ -253,7 +262,7 @@ sbom = {
             "bom-ref": f"pkg:generic/hostgrid@{version}",
             "name": "HostGrid",
             "version": version,
-            "licenses": [{"license": {"id": "GPL-3.0-or-later"}}],
+            "licenses": [{"license": {"id": "GPL-3.0-only"}}],
         },
     },
     "components": components,

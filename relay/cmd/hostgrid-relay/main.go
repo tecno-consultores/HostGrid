@@ -18,7 +18,7 @@ import (
 	"github.com/tecno-consultores/HostGrid/relay/internal/relay"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 type relayConfig struct {
 	listenAddr         string

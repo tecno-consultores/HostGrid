@@ -11,7 +11,7 @@ RUN npm run build
 FROM nginx:1.27-alpine AS runtime
 
 ARG BUILD_DATE="unknown"
-ARG VERSION="0.1.0"
+ARG VERSION="0.2.0"
 LABEL org.opencontainers.image.title="HostGrid Operations Console" \
       org.opencontainers.image.description="WCAG 2.1 AA React/TS operations dashboard over hardened OSHP Nginx proxy." \
       org.opencontainers.image.source="https://github.com/tecno-consultores/HostGrid" \
@@ -19,7 +19,6 @@ LABEL org.opencontainers.image.title="HostGrid Operations Console" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.created="${BUILD_DATE}"
 
-COPY nginx.conf /etc/nginx/conf.d/default.conf.reference
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=builder /build/dist /usr/share/nginx/html
 

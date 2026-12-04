@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 GO_IMAGE ?= golang:1.27-alpine
 PY_IMAGE ?= python:3.12-slim
 NODE_IMAGE ?= node:22-alpine
@@ -159,8 +159,8 @@ test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
 			cd /tmp/srv_work && uv sync --frozen --all-extras --no-install-project -q; \
 			cd /src && PYTHONPATH=/src /tmp/qa-venv/bin/pytest -o cache_dir=/tmp/pytest-cache'
 
-lint-shell: ## Valida scripts POSIX con shellcheck -s sh
-	@scripts=""; \
+lint-shell: ## Valida scripts POSIX (-s sh) y Bash (-s bash) con shellcheck
+	@posix_scripts=""; \
 	for f in \
 		"$(CURDIR)/agentless/collect_posix.sh" \
 		"$(CURDIR)/tools-packaging/build_lynis_bundle.sh" \
@@ -176,14 +176,28 @@ lint-shell: ## Valida scripts POSIX con shellcheck -s sh
 		"$(CURDIR)/scripts/backup-postgres.sh" \
 		"$(CURDIR)/scripts/restore-postgres.sh" \
 		"$(CURDIR)/scripts/integration-e2e.sh"; do \
-		if [ -f "$$f" ]; then scripts="$$scripts /workspace/$${f#$(CURDIR)/}"; fi; \
+		if [ -f "$$f" ]; then posix_scripts="$$posix_scripts /workspace/$${f#$(CURDIR)/}"; fi; \
 	done; \
-	if [ -z "$$scripts" ]; then \
-		echo "Sin scripts shell implementados."; \
-	else \
+	bash_scripts=""; \
+	for f in \
+		"$(CURDIR)/scripts/build.sh" \
+		"$(CURDIR)/scripts/limpieza.sh" \
+		"$(CURDIR)/scripts/auditar-infra.sh" \
+		"$(CURDIR)/scripts/verificar-secretos.sh" \
+		"$(CURDIR)/scripts/actualizar-grafos-graphify.sh" \
+		"$(CURDIR)/.agents/scripts/certify_task_completion.sh" \
+		"$(CURDIR)/.agents/scripts/validate_calm_architecture.sh"; do \
+		if [ -f "$$f" ]; then bash_scripts="$$bash_scripts /workspace/$${f#$(CURDIR)/}"; fi; \
+	done; \
+	if [ -n "$$posix_scripts" ]; then \
 		docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 			-v "$(CURDIR):/workspace:ro" \
-			"$(SHELLCHECK_IMAGE)" shellcheck -s sh $$scripts; \
+			"$(SHELLCHECK_IMAGE)" shellcheck -s sh $$posix_scripts; \
+	fi; \
+	if [ -n "$$bash_scripts" ]; then \
+		docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+			-v "$(CURDIR):/workspace:ro" \
+			"$(SHELLCHECK_IMAGE)" shellcheck -s bash $$bash_scripts; \
 	fi
 
 lint-web: ## Ejecuta typecheck y eslint del frontend en contenedor Node efímero

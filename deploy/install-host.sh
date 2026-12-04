@@ -67,26 +67,38 @@ ensure_relay_user() {
     fi
 }
 
+require_opt_arg() {
+    if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
+        printf 'Error: missing value for %s.\n' "$2" >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --role)
-            shift
-            ROLE="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            ROLE="$2"
+            shift 2
             ;;
         --binary)
-            shift
-            BINARY="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            BINARY="$2"
+            shift 2
             ;;
         --init)
-            shift
-            INIT_MODE="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            INIT_MODE="$2"
+            shift 2
             ;;
         --prefix)
-            shift
-            PREFIX="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            PREFIX="$2"
+            shift 2
             ;;
         --dry-run)
             DRY_RUN=1
+            shift
             ;;
         -h|--help)
             usage
@@ -98,7 +110,6 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
     esac
-    shift
 done
 
 case "$ROLE" in

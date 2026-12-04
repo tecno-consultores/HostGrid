@@ -37,34 +37,48 @@ validate_ident() {
     esac
 }
 
+require_opt_arg() {
+    if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
+        printf 'Error: missing value for %s.\n' "$2" >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --file)
-            shift
-            DUMP_FILE="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            DUMP_FILE="$2"
+            shift 2
             ;;
         --pg-url)
-            shift
-            PG_URL="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            PG_URL="$2"
+            shift 2
             ;;
         --network)
-            shift
-            DOCKER_NETWORK="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            DOCKER_NETWORK="$2"
+            shift 2
             ;;
         --container)
-            shift
-            PG_CONTAINER="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            PG_CONTAINER="$2"
+            shift 2
             ;;
         --user)
-            shift
-            PG_USER="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            PG_USER="$2"
+            shift 2
             ;;
         --db)
-            shift
-            PG_DB="${1:-}"
+            require_opt_arg "$#" "$1" "${2:-}"
+            PG_DB="$2"
+            shift 2
             ;;
         --skip-checksum)
             SKIP_CHECKSUM=1
+            shift
             ;;
         -h|--help)
             usage
@@ -75,7 +89,6 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
     esac
-    shift
 done
 
 if [ -z "$DUMP_FILE" ] || [ ! -r "$DUMP_FILE" ]; then

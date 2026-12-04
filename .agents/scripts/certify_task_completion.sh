@@ -210,7 +210,9 @@ cleanup_certify_tmp() {
     mapfile -t session_cids <"${PY_SESSION_CIDS_LOG}"
     local scid
     for scid in "${session_cids[@]}"; do
-      [ -n "${scid}" ] && docker rm -f "${scid}" >/dev/null 2>&1 || true
+      if [ -n "${scid}" ]; then
+        docker rm -f "${scid}" >/dev/null 2>&1 || true
+      fi
     done
     PY_SESSION_CID=""
   fi
@@ -266,7 +268,9 @@ diag_has_symlink_segment() {
   local -a parts=()
   IFS='/' read -r -a parts <<<"${rel}"
   for part in "${parts[@]}"; do
-    [ -n "${part}" ] && [ "${part}" != "." ] || continue
+    if [ -z "${part}" ] || [ "${part}" = "." ]; then
+      continue
+    fi
     cursor="${cursor}/${part}"
     if [ -L "${cursor}" ]; then
       return 0
@@ -809,7 +813,9 @@ check_gitignored_tests_parity() {
   local pattern=""
   local prev_line=""
   while IFS=$'\t' read -r meta matched_path; do
-    [ -n "${meta}" ] && [ -n "${matched_path}" ] || continue
+    if [ -z "${meta}" ] || [ -z "${matched_path}" ]; then
+      continue
+    fi
     src_file="${meta%%:*}"
     rest="${meta#*:}"
     line_num="${rest%%:*}"

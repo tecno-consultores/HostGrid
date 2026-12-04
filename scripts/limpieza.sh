@@ -16,14 +16,17 @@ INCLUDE_REPORTS=false
 DEEP_CLEAN=false
 DOCKER_PRUNE=false
 PRUNE_YES=false
+DRY_RUN=false
 for arg in "$@"; do
   case "${arg}" in
     -h | --help)
-      echo "Uso: ./scripts/limpieza.sh [-q|--quiet] [--include-reports] [--deep] [--docker-prune] [-y|--yes]"
-      echo "  Limpia cachés técnicas (Nivel 1), reportes humanos con --include-reports (Nivel 2) y estado persistente con --deep (Nivel 3)."
+      echo "Uso: ./scripts/limpieza.sh [-q|--quiet] [--dry-run] [--include-reports] [--deep] [--docker-prune] [-y|--yes]"
+      echo "  Limpia cachés técnicas (Nivel 1), reportes humanos con --include-reports (Nivel 2) y estado persistente QA con --deep (Nivel 3)."
+      echo "  Nunca detiene ni elimina volúmenes de deploy/docker-compose.yml."
       exit 0
       ;;
     -q | --quiet) QUIET=true ;;
+    --dry-run) DRY_RUN=true ;;
     --include-reports) INCLUDE_REPORTS=true ;;
     --deep)
       DEEP_CLEAN=true
@@ -37,6 +40,17 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+QA_COMPOSE_FILES=()
+if [ -f "${REPO_ROOT}/docker-compose.qa.yml" ]; then
+  QA_COMPOSE_FILES+=("./docker-compose.qa.yml")
+fi
+
+if [ "${DRY_RUN}" = true ]; then
+  echo "[dry-run] Compose QA objetivo (excluye deploy/docker-compose*.yml): ${QA_COMPOSE_FILES[*]:-(ninguno)}"
+  echo "[dry-run] Subdirectorios L1 objetivo: . server web agent relay"
+  exit 0
+fi
 
 if [ "${DOCKER_PRUNE}" = true ]; then
   if [ "${PRUNE_YES}" != true ]; then
@@ -115,27 +129,23 @@ clean_scope_dir() {
   fi
 }
 
-# 1. Detener contenedores efímeros, perfiles Compose y huérfanos clean-room (excluyendo fixtures semilla de example/)
+# 1. Detener únicamente contenedores efímeros del stack QA (NUNCA deploy/docker-compose*.yml)
 if command -v docker >/dev/null 2>&1; then
   compose_down_flags=(--remove-orphans)
   if [ "${DEEP_CLEAN}" = true ]; then
     compose_down_flags+=(-v)
   fi
-  find . -maxdepth 3 -name "docker-compose*.yml" \
-    -not -path "*/.git/*" \
-    -not -path "*/node_modules/*" \
-    -not -path "./docs/examples/*" \
-    -not -path "./mcp-server/example/*" | while IFS= read -r compose_file; do
-      compose_dir="$(dirname "${compose_file}")"
-      compose_name="${compose_file##*/}"
-      (
-        cd "${compose_dir}" && (
-          docker compose --profile "*" -f "${compose_name}" down "${compose_down_flags[@]}" >/dev/null 2>&1 ||
-            docker compose -f "${compose_name}" down "${compose_down_flags[@]}" >/dev/null 2>&1 ||
-            true
-        )
+  for compose_file in "${QA_COMPOSE_FILES[@]}"; do
+    compose_dir="$(dirname "${compose_file}")"
+    compose_name="${compose_file##*/}"
+    (
+      cd "${compose_dir}" && (
+        docker compose --profile "*" -f "${compose_name}" down "${compose_down_flags[@]}" >/dev/null 2>&1 ||
+          docker compose -f "${compose_name}" down "${compose_down_flags[@]}" >/dev/null 2>&1 ||
+          true
       )
-    done
+    )
+  done
 
   mapfile -t cleanup_cids < <(docker ps -aq --filter status=restarting --filter status=exited --filter status=created --filter status=dead 2>/dev/null || true)
   for cid in "${cleanup_cids[@]}"; do
@@ -207,7 +217,7 @@ rm -rf \
 rm -f ./ACTIVE_TASK.md 2>/dev/null || true
 clean_scope_dir "." "false"
 
-for sub in backend frontend fastapi vue3 react-frontend node-backend python php bash-scripts ai-evals mobile-appium vibe-rescue mcp-server mcp-server/example mcp-server/example/backend mcp-server/example/frontend; do
+for sub in server web agent relay backend frontend fastapi vue3 react-frontend node-backend python php bash-scripts ai-evals mobile-appium vibe-rescue mcp-server mcp-server/example mcp-server/example/backend mcp-server/example/frontend; do
   if [ -d "${sub}" ]; then
     if [ "${sub}" = "mcp-server" ]; then
       clean_scope_dir "${sub}" "true"
@@ -272,6 +282,8 @@ if command -v docker >/dev/null 2>&1; then
            /workspace/node-backend/.clinic \
            /workspace/python/.pytest_cache /workspace/python/.mypy_cache /workspace/python/.ruff_cache \
            /workspace/php/.phpunit.cache /workspace/php/.psalm \
+           /workspace/server/.pytest_cache /workspace/server/.mypy_cache /workspace/server/.ruff_cache /workspace/server/.mutmut-cache /workspace/server/mutants \
+           /workspace/web/.vite /workspace/web/.stryker-tmp /workspace/web/.eslintcache \
            /workspace/bash-scripts/.bats-battery 2>/dev/null || true
     if [ "$3" = "true" ]; then
       rm -rf /workspace/htmlcov /workspace/coverage_report /workspace/coverage \
@@ -312,21 +324,17 @@ if [ "${DEEP_CLEAN}" = true ]; then
 fi
 
 if [ "${DOCKER_PRUNE}" = true ] && [ "${PRUNE_YES}" = true ] && command -v docker >/dev/null 2>&1; then
-  find . -maxdepth 3 -name "docker-compose*.yml" \
-    -not -path "*/.git/*" \
-    -not -path "*/node_modules/*" \
-    -not -path "./docs/examples/*" \
-    -not -path "./mcp-server/example/*" | while IFS= read -r compose_file; do
-      compose_dir="$(dirname "${compose_file}")"
-      compose_name="${compose_file##*/}"
-      (
-        cd "${compose_dir}" && (
-          docker compose --profile "*" -f "${compose_name}" down -v --rmi local --remove-orphans >/dev/null 2>&1 ||
-            docker compose -f "${compose_name}" down -v --rmi local --remove-orphans >/dev/null 2>&1 ||
-            true
-        )
+  for compose_file in "${QA_COMPOSE_FILES[@]}"; do
+    compose_dir="$(dirname "${compose_file}")"
+    compose_name="${compose_file##*/}"
+    (
+      cd "${compose_dir}" && (
+        docker compose --profile "*" -f "${compose_name}" down -v --rmi local --remove-orphans >/dev/null 2>&1 ||
+          docker compose -f "${compose_name}" down -v --rmi local --remove-orphans >/dev/null 2>&1 ||
+          true
       )
-    done
+    )
+  done
 fi
 
 if [ -f "${REPO_ROOT}/.agents/limpieza.local.sh" ] && [ ! -L "${REPO_ROOT}/.agents/limpieza.local.sh" ]; then

@@ -2,7 +2,7 @@
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
 ARG TARGETARCH
-ARG VERSION="0.1.0"
+ARG VERSION="0.2.0"
 
 WORKDIR /src
 COPY go.mod ./
@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -mod=readonly -trim
 FROM alpine:3.21 AS runtime
 
 ARG BUILD_DATE="unknown"
-ARG VERSION="0.1.0"
+ARG VERSION="0.2.0"
 LABEL org.opencontainers.image.title="HostGrid DMZ Relay" \
       org.opencontainers.image.description="Zero-dependency Go TLS 1.3/mTLS reverse proxy & SHA-256 verified bundle cache." \
       org.opencontainers.image.source="https://github.com/tecno-consultores/HostGrid" \

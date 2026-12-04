@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hostgrid-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "HostGrid Control Plane — auditoría de postura de seguridad offline-first, análisis de CVEs distro-aware, detección de drift y parcheo gobernado."
 requires-python = ">=3.12"
-license = { text = "GPL-3.0-or-later" }
+license = { text = "GPL-3.0-only" }
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",
     "uvicorn[standard]>=0.32.0,<1.0.0",

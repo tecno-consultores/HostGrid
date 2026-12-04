@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-only
+.git/
+.gitignore
+.github/
+.agents/
+graphify-out/
+reports/
+dist/
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+deploy/certs/
+**/node_modules/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/coverage/
+**/.stryker-tmp/
+**/.vite/
+**/playwright-report/
+**/test-results/
+*.log
+*.tmp

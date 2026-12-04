@@ -93,7 +93,7 @@ if [ "${CHECK_VERSION_ONLY}" = true ]; then
   exit 0
 fi
 
-# shellcheck disable=SC2329
+# shellcheck disable=SC2317,SC2329
 cleanup() {
   docker buildx prune -af --builder="${BUILDER_NAME}" >/dev/null 2>&1 || true
   docker buildx rm "${BUILDER_NAME}" >/dev/null 2>&1 || true
