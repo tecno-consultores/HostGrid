@@ -1,26 +1,26 @@
 # HostGrid Server (`hostgrid-server`)
 
-Plano de control centralizado de **HostGrid** en Python 3.12 (FastAPI + SQLAlchemy 2.0 asíncrono + Alembic) para auditoría de postura de seguridad *offline-first*, análisis distro-aware de CVEs (OSV/OVAL/Trivy offline), catálogo EOL, detección de *drift*, bitácora WORM encadenada por SHA-256, parcheo gobernado (`Maker-Checker` + Step-Up MFA), servidor MCP (JSON-RPC 2.0) y alertas firmadas HMAC-SHA256.
+Centralized control plane for **HostGrid** built with Python 3.12 (FastAPI + async SQLAlchemy 2.0 + Alembic) for offline-first Linux security posture auditing, distro-aware CVE analysis (offline OSV/OVAL/Trivy feeds), EOL tracking, drift detection, SHA-256 hash-chained WORM audit logging, governed patching (`Maker-Checker` + Step-Up MFA), MCP server (JSON-RPC 2.0), and HMAC-SHA256 signed alert webhooks.
 
-- **Código fuente y documentación completa:** https://github.com/tecno-consultores/HostGrid
-- **Licencia:** GNU General Public License v3.0 (`GPL-3.0`)
-- **Usuario de ejecución:** no-root `hostgrid` (`UID 10001:10001`)
-- **Puertos expuestos:** `8000` (HTTP detrás de proxy TLS) / `8443` (TLS 1.3 o mTLS nativo)
-- **Etiquetas disponibles:** `0.1.0`, `latest`
-
----
-
-## Características de seguridad de la imagen
-
-- Build multi-stage sobre `python:3.12-slim` con dependencias congeladas desde `server/uv.lock` (`uv sync --frozen --no-dev`).
-- Ejecución no-root (`10001:10001`), compatible con `read_only: true`, `cap_drop: [ALL]` y `no-new-privileges:true`.
-- Migraciones Alembic (`0001`–`0005`) aplicadas automáticamente al arrancar (`alembic upgrade head`).
-- Cabeceras OWASP (OSHP), validación estricta `extra="forbid"` + Unicode `NFKC`, parser OVAL con `defusedxml`, contraseñas Argon2id, MFA TOTP RFC 6238, Step-Up MFA y Vault AES-256-GCM con rotación de claves (`kid`).
-- `/docs` y `/openapi.json` deshabilitados automáticamente cuando `HOSTGRID_ENV=production`.
+- **Source code & full documentation:** https://github.com/tecno-consultores/HostGrid
+- **License:** GNU General Public License v3.0 (`GPL-3.0`)
+- **Runtime user:** non-root `hostgrid` (`UID 10001:10001`)
+- **Exposed ports:** `8000` (HTTP behind TLS proxy) / `8443` (native TLS 1.3 or mTLS)
+- **Available tags:** `0.1.0`, `latest`
 
 ---
 
-## Inicio rápido con Docker Compose
+## Container Security Features
+
+- Multi-stage build on `python:3.12-slim` with frozen dependencies installed from `server/uv.lock` (`uv sync --frozen --no-dev`).
+- Non-root execution (`10001:10001`), compatible with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`.
+- Automatic Alembic migrations (`0001`–`0005`) executed on startup (`alembic upgrade head`).
+- OWASP secure headers (OSHP), strict `extra="forbid"` + Unicode `NFKC` input validation, `defusedxml` anti-XXE OVAL parsing, Argon2id password hashing, RFC 6238 TOTP MFA, Step-Up MFA, and AES-256-GCM Vault keyring with key rotation (`kid`).
+- `/docs` and `/openapi.json` are automatically disabled when `HOSTGRID_ENV=production`.
+
+---
+
+## Quick Start with Docker Compose
 
 ```yaml
 services:
@@ -30,7 +30,7 @@ services:
     environment:
       POSTGRES_DB: hostgrid
       POSTGRES_USER: hostgrid
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Definir POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
       - hostgrid_pgdata:/var/lib/postgresql/data
     networks:
@@ -42,7 +42,7 @@ services:
       retries: 5
 
   server:
-    image: <tu-namespace>/hostgrid-server:0.1.0
+    image: <your-namespace>/hostgrid-server:0.1.0
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -53,7 +53,7 @@ services:
       - ALL
     environment:
       HOSTGRID_ENV: production
-      HOSTGRID_JWT_SECRET: ${HOSTGRID_JWT_SECRET:?Definir HOSTGRID_JWT_SECRET}
+      HOSTGRID_JWT_SECRET: ${HOSTGRID_JWT_SECRET:?Set HOSTGRID_JWT_SECRET}
       DATABASE_URL: postgresql+asyncpg://hostgrid:${POSTGRES_PASSWORD}@db:5432/hostgrid
       HOSTGRID_CORS_ORIGINS: http://127.0.0.1:8080
     volumes:
@@ -86,40 +86,40 @@ volumes:
 
 ---
 
-## Variables de entorno principales
+## Key Environment Variables
 
-| Variable | Requerida | Valor por defecto | Descripción |
+| Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `DATABASE_URL` | Sí | — | URI PostgreSQL 17 (`postgresql+asyncpg://...`) |
-| `HOSTGRID_JWT_SECRET` | Sí | — | Secreto aleatorio mínimo 32 bytes (`openssl rand -hex 32`) |
-| `HOSTGRID_ENV` | No | `production` | Entorno (`production` desactiva `/docs` y errores detallados) |
-| `HOSTGRID_SERVER_PORT` | No | `8000` (`8443` con TLS) | Puerto de escucha de Uvicorn |
-| `HOSTGRID_CORS_ORIGINS` | No | `http://127.0.0.1:8080` | Lista separada por comas de orígenes permitidos |
-| `HOSTGRID_VAULT_ACTIVE_KID` | No | `k1` | Identificador de clave activa para Vault AES-256-GCM |
-| `HOSTGRID_VAULT_KEYRING_JSON` | No | *(derivado HKDF)* | Mapa JSON `{"k1":"<BASE64_32B>"}` para rotación de claves |
-| `HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64` | No | — | Clave pública Ed25519 Base64 (32 bytes) para verificar `.bundle` |
-| `HOSTGRID_BUNDLE_SIGNING_PRIVKEY_B64` | No | — | Clave privada Ed25519 Base64 (opcional, firma bundles registrados) |
-| `HOSTGRID_BOOTSTRAP_ADMIN_USERNAME` | No | — | Usuario admin inicial (limpiar tras el primer arranque) |
-| `HOSTGRID_BOOTSTRAP_ADMIN_EMAIL` | No | — | Correo del admin inicial |
-| `HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD` | No | — | Contraseña del admin inicial (mín. 12 caracteres) |
-| `HOSTGRID_MAX_FAILED_LOGINS` | No | `5` | Intentos fallidos antes de bloqueo temporal |
-| `HOSTGRID_LOCKOUT_MINUTES` | No | `15` | Duración del bloqueo de cuenta en minutos |
-| `HOSTGRID_PASSWORD_HISTORY_DEPTH` | No | `5` | Cantidad de hashes Argon2id previos prohibidos al rotar clave |
-| `HOSTGRID_AUTH_RATE_LIMIT_PER_MIN` | No | `20` | Límite por ventana deslizante (`429` + `Retry-After`) |
-| `HOSTGRID_METRICS_TOKEN` | No | — | Token Bearer para `GET /metrics` (devuelve `404` si vacío) |
-| `HOSTGRID_TLS_CERTFILE` / `KEYFILE` / `CA_CERTS` | No | — | Certificados PEM para TLS 1.3 nativo y mTLS (`--ssl-cert-reqs 2`) |
-| `HOSTGRID_HEALTH_URL` / `CA` / `CLIENT_CERT` / `KEY` | No | — | Parámetros del healthcheck `python3 -m app.healthcheck` bajo TLS/mTLS |
+| `DATABASE_URL` | Yes | — | PostgreSQL 17 connection URI (`postgresql+asyncpg://...`) |
+| `HOSTGRID_JWT_SECRET` | Yes | — | Random secret >= 32 bytes (`openssl rand -hex 32`) |
+| `HOSTGRID_ENV` | No | `production` | Runtime environment (`production` disables `/docs` and stack traces) |
+| `HOSTGRID_SERVER_PORT` | No | `8000` (`8443` with TLS) | Uvicorn listen port |
+| `HOSTGRID_CORS_ORIGINS` | No | `http://127.0.0.1:8080` | Comma-separated allowed CORS origins |
+| `HOSTGRID_VAULT_ACTIVE_KID` | No | `k1` | Active key ID for AES-256-GCM Vault encryption |
+| `HOSTGRID_VAULT_KEYRING_JSON` | No | *(HKDF-derived)* | JSON keyring map `{"k1":"<BASE64_32B>"}` for key rotation |
+| `HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64` | No | — | Ed25519 Base64 public key (32 bytes) to verify `.bundle` archives |
+| `HOSTGRID_BUNDLE_SIGNING_PRIVKEY_B64` | No | — | Optional Ed25519 Base64 private key to sign registered bundles |
+| `HOSTGRID_BOOTSTRAP_ADMIN_USERNAME` | No | — | Initial admin username (clear after first boot) |
+| `HOSTGRID_BOOTSTRAP_ADMIN_EMAIL` | No | — | Initial admin email address |
+| `HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD` | No | — | Initial admin password (min. 12 chars) |
+| `HOSTGRID_MAX_FAILED_LOGINS` | No | `5` | Failed login attempts before temporary lockout |
+| `HOSTGRID_LOCKOUT_MINUTES` | No | `15` | Account lockout duration in minutes |
+| `HOSTGRID_PASSWORD_HISTORY_DEPTH` | No | `5` | Number of previous Argon2id hashes blocked on password rotation |
+| `HOSTGRID_AUTH_RATE_LIMIT_PER_MIN` | No | `20` | Sliding-window rate limit (`429` + `Retry-After`) |
+| `HOSTGRID_METRICS_TOKEN` | No | — | Bearer token for `GET /metrics` (returns `404` when empty) |
+| `HOSTGRID_TLS_CERTFILE` / `KEYFILE` / `CA_CERTS` | No | — | PEM certificates for native TLS 1.3 and mTLS (`--ssl-cert-reqs 2`) |
+| `HOSTGRID_HEALTH_URL` / `CA` / `CLIENT_CERT` / `KEY` | No | — | TLS/mTLS parameters for `python3 -m app.healthcheck` |
 
 ---
 
-## Volúmenes persistentes
+## Persistent Volumes
 
-- `/var/lib/hostgrid/bundles`: almacén de tool bundles firmados Ed25519 (ej. Lynis portable).
-- `/var/lib/hostgrid/cve-cache`: caché local de feeds CVE offline.
-- `/etc/hostgrid/certs` *(opcional, `:ro`)*: certificados TLS 1.3 / mTLS.
+- `/var/lib/hostgrid/bundles`: Ed25519-signed portable tool bundles (e.g., portable Lynis).
+- `/var/lib/hostgrid/cve-cache`: Local offline CVE feed cache.
+- `/etc/hostgrid/certs` *(optional, `:ro`)*: TLS 1.3 / mTLS certificates.
 
-## Healthcheck y observabilidad
+## Healthcheck & Observability
 
-- **Healthcheck integrado:** `python3 -m app.healthcheck` (verifica `GET /healthz`).
-- **Métricas Prometheus 0.0.4:** `GET /metrics` (con `Authorization: Bearer <HOSTGRID_METRICS_TOKEN>`) y `GET /api/v1/ops/metrics` (usuarios autenticados).
-- **Auditoría WORM:** `GET /api/v1/audit/verify` valida la cadena SHA-256 completa.
+- **Built-in healthcheck:** `python3 -m app.healthcheck` (checks `GET /healthz`).
+- **Prometheus 0.0.4 metrics:** `GET /metrics` (with `Authorization: Bearer <HOSTGRID_METRICS_TOKEN>`) and `GET /api/v1/ops/metrics` (authenticated console users).
+- **WORM integrity verification:** `GET /api/v1/audit/verify` validates the entire SHA-256 hash chain.
