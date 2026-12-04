@@ -19,6 +19,7 @@ const (
 	PackageManagerAPT     PackageManager = "apt"
 	PackageManagerDNF     PackageManager = "dnf"
 	PackageManagerYUM     PackageManager = "yum"
+	PackageManagerZypper  PackageManager = "zypper"
 	PackageManagerAPK     PackageManager = "apk"
 	PackageManagerUnknown PackageManager = "unknown"
 )
@@ -35,6 +36,8 @@ const (
 	StatusRolledBack        ExecutionStatus = "rolled_back"
 	StatusCompleted         ExecutionStatus = "completed"
 )
+
+const detachedRollbackTimeout = 5 * time.Minute
 
 var (
 	// ErrMutationDisabled is returned whenever live package mutation is attempted in read-only mode.
@@ -155,17 +158,31 @@ type SafeModeGuard interface {
 
 // ValidatePatchRequest enforces strict allow-list validation on plan metadata and package names.
 func ValidatePatchRequest(req PatchRequest) error {
-	if strings.TrimSpace(req.PlanID) == "" {
+	if err := validatePlanID(req.PlanID); err != nil {
+		return err
+	}
+	if err := validatePackagesList(req.Packages); err != nil {
+		return err
+	}
+	return validateSafeModePolicy(req.SafeMode)
+}
+
+func validatePlanID(planID string) error {
+	if strings.TrimSpace(planID) == "" {
 		return errors.New("plan_id is required")
 	}
-	if !validPlanIDRe.MatchString(req.PlanID) {
+	if !validPlanIDRe.MatchString(planID) {
 		return errors.New("plan_id contains disallowed characters")
 	}
-	if len(req.Packages) == 0 {
+	return nil
+}
+
+func validatePackagesList(packages []string) error {
+	if len(packages) == 0 {
 		return errors.New("at least one package must be specified")
 	}
-	seen := make(map[string]struct{}, len(req.Packages))
-	for _, pkg := range req.Packages {
+	seen := make(map[string]struct{}, len(packages))
+	for _, pkg := range packages {
 		if !validPackageNameRe.MatchString(pkg) {
 			return fmt.Errorf("invalid package name %q", pkg)
 		}
@@ -174,15 +191,45 @@ func ValidatePatchRequest(req PatchRequest) error {
 		}
 		seen[pkg] = struct{}{}
 	}
-	if req.SafeMode.HealthCheckTimeout < 0 {
+	return nil
+}
+
+func validateSafeModePolicy(policy SafeModePolicy) error {
+	if policy.HealthCheckTimeout < 0 {
 		return errors.New("safe_mode.health_check_timeout cannot be negative")
 	}
-	for _, svc := range req.SafeMode.CriticalServices {
+	for _, svc := range policy.CriticalServices {
 		if !validServiceNameRe.MatchString(svc) {
 			return fmt.Errorf("invalid critical service name %q", svc)
 		}
 	}
 	return nil
+}
+
+func makeTrimmedSet(items []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	return set
+}
+
+func collectFailedServices(required []string, preSet, activeSet map[string]struct{}) []string {
+	var failed []string
+	seen := make(map[string]struct{}, len(required))
+	for _, svc := range required {
+		trimmed := strings.TrimSpace(svc)
+		if trimmed == "" || isCriticalServiceHealthy(trimmed, preSet, activeSet) {
+			continue
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			failed = append(failed, trimmed)
+		}
+	}
+	return failed
 }
 
 // EvaluatePostPatchHealth determines whether a patched host remains healthy under SafeModePolicy.
@@ -192,51 +239,27 @@ func EvaluatePostPatchHealth(
 	controlPlaneReachable bool,
 	policy SafeModePolicy,
 ) HealthCheckResult {
-	activeSet := make(map[string]struct{}, len(activeAfter))
-	for _, svc := range activeAfter {
-		trimmed := strings.TrimSpace(svc)
-		if trimmed != "" {
-			activeSet[trimmed] = struct{}{}
-		}
-	}
-	preSet := make(map[string]struct{}, len(pre.ActiveServices))
-	for _, svc := range pre.ActiveServices {
-		trimmed := strings.TrimSpace(svc)
-		if trimmed != "" {
-			preSet[trimmed] = struct{}{}
-		}
-	}
-
 	required := policy.CriticalServices
 	if len(required) == 0 {
 		required = pre.ActiveServices
 	}
-
-	var failed []string
-	seenFailed := make(map[string]struct{}, len(required))
-	for _, svc := range required {
-		trimmed := strings.TrimSpace(svc)
-		if trimmed == "" {
-			continue
-		}
-		if !isCriticalServiceHealthy(trimmed, preSet, activeSet) {
-			if _, already := seenFailed[trimmed]; !already {
-				seenFailed[trimmed] = struct{}{}
-				failed = append(failed, trimmed)
-			}
-		}
-	}
-
+	failed := collectFailedServices(required, makeTrimmedSet(pre.ActiveServices), makeTrimmedSet(activeAfter))
 	cpFailed := policy.VerifyControlPlaneReachability && !controlPlaneReachable
 	if len(failed) == 0 && !cpFailed {
 		return HealthCheckResult{
 			Healthy:               true,
 			ControlPlaneReachable: controlPlaneReachable,
-			RollbackRequired:      false,
 			Detail:                "post_patch_health_verified",
 		}
 	}
+	return buildUnhealthyResult(failed, cpFailed, controlPlaneReachable, policy)
+}
 
+func buildUnhealthyResult(
+	failed []string,
+	cpFailed, controlPlaneReachable bool,
+	policy SafeModePolicy,
+) HealthCheckResult {
 	reasons := make([]string, 0, 2)
 	if len(failed) > 0 {
 		reasons = append(reasons, "missing_critical_services:"+strings.Join(failed, ","))
@@ -244,7 +267,6 @@ func EvaluatePostPatchHealth(
 	if cpFailed {
 		reasons = append(reasons, "control_plane_unreachable")
 	}
-
 	return HealthCheckResult{
 		Healthy:               false,
 		FailedServices:        failed,
@@ -258,19 +280,24 @@ func isCriticalServiceHealthy(svc string, preSet, activeSet map[string]struct{})
 	if _, ok := activeSet[svc]; ok {
 		return true
 	}
-	// Debian/Ubuntu systemd/SysVinit exposes OpenSSH as "ssh" while RHEL/Alpine uses "sshd".
-	var alias string
-	switch svc {
-	case "sshd":
-		alias = "ssh"
-	case "ssh":
-		alias = "sshd"
-	default:
+	alias := sshServiceAlias(svc)
+	if alias == "" {
 		return false
 	}
 	_, wasRunning := preSet[alias]
 	_, stillRunning := activeSet[alias]
 	return wasRunning && stillRunning
+}
+
+func sshServiceAlias(svc string) string {
+	switch svc {
+	case "sshd":
+		return "ssh"
+	case "ssh":
+		return "sshd"
+	default:
+		return ""
+	}
 }
 
 // PackageApplier executes validated package upgrades when AllowMutation is explicitly enabled.
@@ -288,37 +315,51 @@ type Executor struct {
 	AllowMutation bool
 }
 
-// PlanAndVerify executes mandatory repository pre-verification followed by dry-run simulation.
-func (e *Executor) PlanAndVerify(ctx context.Context, req PatchRequest) (DryRunReport, error) {
+func (e *Executor) checkPlanPreconditions(req PatchRequest) error {
 	if e == nil {
-		return DryRunReport{}, errors.New("executor cannot be nil")
+		return errors.New("executor cannot be nil")
 	}
 	if err := ValidatePatchRequest(req); err != nil {
-		return DryRunReport{}, err
+		return err
 	}
 	if e.Verifier == nil {
-		return DryRunReport{}, ErrVerifierRequired
+		return ErrVerifierRequired
 	}
 	if e.Runner == nil {
-		return DryRunReport{}, ErrDryRunnerRequired
+		return ErrDryRunnerRequired
 	}
+	return nil
+}
 
+// PlanAndVerify executes mandatory repository pre-verification followed by dry-run simulation.
+func (e *Executor) PlanAndVerify(ctx context.Context, req PatchRequest) (DryRunReport, error) {
+	if err := e.checkPlanPreconditions(req); err != nil {
+		return DryRunReport{}, err
+	}
+	if err := e.verifyRepositories(ctx); err != nil {
+		return DryRunReport{}, err
+	}
+	return e.executeDryRun(ctx, req)
+}
+
+func (e *Executor) verifyRepositories(ctx context.Context) error {
 	repoRes, err := e.Verifier.VerifyRepos(ctx)
 	if err != nil {
-		return DryRunReport{}, fmt.Errorf("%w: %w", ErrRepoPrecheckFailed, err)
+		return fmt.Errorf("%w: %w", ErrRepoPrecheckFailed, err)
 	}
 	if !repoRes.Accessible || !repoRes.SignedMetadataOK {
-		return DryRunReport{}, fmt.Errorf("%w: %s", ErrRepoPrecheckFailed, repoRes.Detail)
+		return fmt.Errorf("%w: %s", ErrRepoPrecheckFailed, repoRes.Detail)
 	}
+	return nil
+}
 
+func (e *Executor) executeDryRun(ctx context.Context, req PatchRequest) (DryRunReport, error) {
 	report, err := e.Runner.DryRun(ctx, req)
 	if err != nil {
 		return report, fmt.Errorf("%w: %w", ErrDryRunFailed, err)
 	}
-	if report.PlanID == "" {
-		report.PlanID = req.PlanID
-	} else if report.PlanID != req.PlanID {
-		return report, fmt.Errorf("%w: report plan_id mismatch", ErrDryRunFailed)
+	if err := normalizeDryRunPlanID(&report, req.PlanID); err != nil {
+		return report, err
 	}
 	report.RepoVerified = true
 	if !report.Succeeded {
@@ -327,8 +368,34 @@ func (e *Executor) PlanAndVerify(ctx context.Context, req PatchRequest) (DryRunR
 	return report, nil
 }
 
+func normalizeDryRunPlanID(report *DryRunReport, wantPlanID string) error {
+	if report.PlanID == "" {
+		report.PlanID = wantPlanID
+		return nil
+	}
+	if report.PlanID != wantPlanID {
+		return fmt.Errorf("%w: report plan_id mismatch", ErrDryRunFailed)
+	}
+	return nil
+}
+
+func (e *Executor) checkLiveApplyPreconditions(req PatchRequest) error {
+	if err := ValidatePatchRequest(req); err != nil {
+		return err
+	}
+	if !e.AllowMutation {
+		return ErrMutationDisabled
+	}
+	if e.Applier == nil {
+		return ErrApplierRequired
+	}
+	if e.Guard == nil {
+		return ErrGuardRequired
+	}
+	return nil
+}
+
 // Apply executes governed dry-run or live mutation with mandatory Safe Mode guardrails.
-// Live mutation is refused unless AllowMutation is explicitly enabled and DryRunOnly is false.
 func (e *Executor) Apply(ctx context.Context, req PatchRequest) (ExecutionStatus, DryRunReport, error) {
 	if e == nil {
 		return StatusBlockedReadOnly, DryRunReport{}, errors.New("executor cannot be nil")
@@ -336,46 +403,68 @@ func (e *Executor) Apply(ctx context.Context, req PatchRequest) (ExecutionStatus
 	if req.DryRunOnly {
 		return e.runDryRunOnly(ctx, req)
 	}
-	if err := ValidatePatchRequest(req); err != nil {
+	if err := e.checkLiveApplyPreconditions(req); err != nil {
 		return StatusBlockedReadOnly, DryRunReport{}, err
 	}
-	if !e.AllowMutation {
-		return StatusBlockedReadOnly, DryRunReport{}, ErrMutationDisabled
-	}
-	if e.Applier == nil {
-		return StatusBlockedReadOnly, DryRunReport{}, ErrApplierRequired
-	}
-	if e.Guard == nil {
-		return StatusBlockedReadOnly, DryRunReport{}, ErrGuardRequired
-	}
-
 	status, report, err := e.runDryRunOnly(ctx, req)
 	if err != nil {
 		return status, report, err
 	}
+	return e.executeLiveMutation(ctx, req, report)
+}
 
+func (e *Executor) executeLiveMutation(
+	ctx context.Context,
+	req PatchRequest,
+	report DryRunReport,
+) (ExecutionStatus, DryRunReport, error) {
 	pre, err := e.Guard.CapturePrePatch(ctx, req.PlanID)
 	if err != nil {
 		return StatusFailedHealthCheck, report, fmt.Errorf("capture pre-patch baseline: %w", err)
 	}
-
 	if applyErr := e.Applier.ApplyPackages(ctx, req); applyErr != nil {
 		return e.handleMutationFailure(ctx, pre, req.SafeMode, report, applyErr)
 	}
+	return e.verifyPostPatchHealth(ctx, pre, req.SafeMode, report)
+}
 
-	health, verifyErr := e.Guard.VerifyPostPatch(ctx, pre, req.SafeMode)
+func withOptionalTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d > 0 {
+		return context.WithTimeout(ctx, d)
+	}
+	return ctx, func() {}
+}
+
+func (e *Executor) verifyPostPatchHealth(
+	ctx context.Context,
+	pre PrePatchSnapshot,
+	policy SafeModePolicy,
+	report DryRunReport,
+) (ExecutionStatus, DryRunReport, error) {
+	hcCtx, cancel := withOptionalTimeout(ctx, policy.HealthCheckTimeout)
+	defer cancel()
+
+	health, verifyErr := e.Guard.VerifyPostPatch(hcCtx, pre, policy)
 	if verifyErr != nil {
-		wrapped := fmt.Errorf("%w: %w", ErrHealthCheckFailed, verifyErr)
-		return e.handleMutationFailure(ctx, pre, req.SafeMode, report, wrapped)
+		return e.handleMutationFailure(ctx, pre, policy, report, fmt.Errorf("%w: %w", ErrHealthCheckFailed, verifyErr))
 	}
 	if !health.Healthy {
-		hcErr := fmt.Errorf("%w: %s", ErrHealthCheckFailed, health.Detail)
-		if health.RollbackRequired {
-			return e.triggerRollback(ctx, pre, report, hcErr)
-		}
-		return StatusFailedHealthCheck, report, hcErr
+		return e.handleUnhealthyResult(ctx, pre, report, health)
 	}
 	return StatusCompleted, report, nil
+}
+
+func (e *Executor) handleUnhealthyResult(
+	ctx context.Context,
+	pre PrePatchSnapshot,
+	report DryRunReport,
+	health HealthCheckResult,
+) (ExecutionStatus, DryRunReport, error) {
+	hcErr := fmt.Errorf("%w: %s", ErrHealthCheckFailed, health.Detail)
+	if health.RollbackRequired {
+		return e.triggerRollback(ctx, pre, report, hcErr)
+	}
+	return StatusFailedHealthCheck, report, hcErr
 }
 
 func (e *Executor) runDryRunOnly(ctx context.Context, req PatchRequest) (ExecutionStatus, DryRunReport, error) {
@@ -408,7 +497,10 @@ func (e *Executor) triggerRollback(
 	report DryRunReport,
 	cause error,
 ) (ExecutionStatus, DryRunReport, error) {
-	if rbErr := e.Guard.Rollback(ctx, pre); rbErr != nil {
+	// Detach from parent cancellation so an aborted apply/SIGTERM still finishes Safe Mode rollback.
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedRollbackTimeout)
+	defer cancel()
+	if rbErr := e.Guard.Rollback(rbCtx, pre); rbErr != nil {
 		return StatusFailedHealthCheck, report, fmt.Errorf("%w: %w (cause: %v)", ErrRollbackFailed, rbErr, cause)
 	}
 	return StatusRolledBack, report, cause

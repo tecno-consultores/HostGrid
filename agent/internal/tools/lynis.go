@@ -44,59 +44,110 @@ var safeSegRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 const (
 	MaxToolArchiveBytes      int64 = 50 * 1024 * 1024
 	MaxToolUncompressedBytes int64 = 100 * 1024 * 1024
+	maxLynisReportBytes      int64 = 16 * 1024 * 1024
 	integrityMarkerFile            = ".hostgrid-sha256"
+	binIntegrityMarkerFile         = ".hostgrid-bin-sha256"
 )
 
 // VerifyManifestSignature verifies Ed25519 signature over manifest_canonical_json using the pinned pubkey.
 func VerifyManifestSignature(manifest ToolManifest, pinnedPubKeyB64 string) error {
-	pubRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pinnedPubKeyB64))
-	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
-		return errors.New("invalid pinned Ed25519 public key")
+	pubRaw, sigRaw, err := decodeManifestKeys(manifest.SignatureB64, pinnedPubKeyB64)
+	if err != nil {
+		return err
 	}
-	sigRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(manifest.SignatureB64))
-	if err != nil || len(sigRaw) != ed25519.SignatureSize {
-		return errors.New("invalid Ed25519 signature encoding")
-	}
-	if !ed25519.Verify(ed25519.PublicKey(pubRaw), []byte(manifest.ManifestCanonicalJSON), sigRaw) {
+	if !ed25519.Verify(pubRaw, []byte(manifest.ManifestCanonicalJSON), sigRaw) {
 		return errors.New("Ed25519 manifest signature verification failed")
 	}
+	return verifyCanonicalManifestFields(manifest)
+}
 
-	var parsed struct {
-		ToolName  string `json:"tool_name"`
-		Version   string `json:"version"`
-		Arch      string `json:"arch"`
-		Filename  string `json:"filename"`
-		SHA256    string `json:"sha256"`
-		SizeBytes int64  `json:"size_bytes"`
+func decodeManifestKeys(sigB64, pubB64 string) (ed25519.PublicKey, []byte, error) {
+	pubRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pubB64))
+	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+		return nil, nil, errors.New("invalid pinned Ed25519 public key")
 	}
+	sigRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigB64))
+	if err != nil || len(sigRaw) != ed25519.SignatureSize {
+		return nil, nil, errors.New("invalid Ed25519 signature encoding")
+	}
+	return ed25519.PublicKey(pubRaw), sigRaw, nil
+}
+
+type canonicalManifestFields struct {
+	ToolName  string `json:"tool_name"`
+	Version   string `json:"version"`
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+func canonicalMatchesManifest(p canonicalManifestFields, m ToolManifest) bool {
+	return p.ToolName == m.ToolName && p.Version == m.Version &&
+		p.SHA256 == m.SHA256 && p.SizeBytes == m.SizeBytes
+}
+
+func verifyCanonicalManifestFields(manifest ToolManifest) error {
+	var parsed canonicalManifestFields
 	if err := json.Unmarshal([]byte(manifest.ManifestCanonicalJSON), &parsed); err != nil {
 		return fmt.Errorf("parse signed canonical manifest: %w", err)
 	}
-	if parsed.ToolName != manifest.ToolName ||
-		parsed.Version != manifest.Version ||
-		parsed.SHA256 != manifest.SHA256 ||
-		parsed.SizeBytes != manifest.SizeBytes {
+	if !canonicalMatchesManifest(parsed, manifest) {
 		return errors.New("manifest fields do not match signed canonical JSON")
 	}
 	return nil
+}
+
+func isSafePathSeg(seg string) bool {
+	return safeSegRe.MatchString(seg) && !strings.Contains(seg, "..")
+}
+
+func isValidArchiveSize(size int64) bool {
+	return size > 0 && size <= MaxToolArchiveBytes
 }
 
 func validateManifestBounds(manifest ToolManifest, pinnedPubKeyB64 string) error {
 	if err := VerifyManifestSignature(manifest, pinnedPubKeyB64); err != nil {
 		return err
 	}
-	if !safeSegRe.MatchString(manifest.ToolName) || !safeSegRe.MatchString(manifest.Version) ||
-		strings.Contains(manifest.ToolName, "..") || strings.Contains(manifest.Version, "..") {
+	if !isSafePathSeg(manifest.ToolName) || !isSafePathSeg(manifest.Version) {
 		return errors.New("unsafe tool name or version")
 	}
-	if manifest.SizeBytes <= 0 || manifest.SizeBytes > MaxToolArchiveBytes {
+	if !isValidArchiveSize(manifest.SizeBytes) {
 		return fmt.Errorf("archive size %d out of permitted bounds", manifest.SizeBytes)
 	}
 	return nil
 }
 
-// ResolveCachedBundle verifies the manifest Ed25519 signature first, then checks if a matching
-// integrity-verified local installation already exists under toolsBaseDir/tool/version.
+func computeFileSHA256(path string) (string, error) {
+	f, err := os.Open(path) // #nosec G304 -- hashing validated tool binary path inside toolsBaseDir
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, MaxToolUncompressedBytes)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func verifyInstalledBinaryIntegrity(dir, toolName string) bool {
+	binPath := filepath.Join(dir, toolName)
+	info, err := os.Stat(binPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	expectedRaw, err := os.ReadFile(filepath.Join(dir, binIntegrityMarkerFile)) // #nosec G304 -- marker inside validated toolsDir
+	if err != nil {
+		return false
+	}
+	actualHash, err := computeFileSHA256(binPath)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(expectedRaw)), actualHash)
+}
+
+// ResolveCachedBundle verifies manifest Ed25519 signature, archive marker, and live binary SHA-256.
 func ResolveCachedBundle(
 	manifest ToolManifest,
 	pinnedPubKeyB64 string,
@@ -106,14 +157,11 @@ func ResolveCachedBundle(
 		return "", false, err
 	}
 	finalDir := filepath.Join(toolsBaseDir, manifest.ToolName, manifest.Version)
-	markerBytes, err := os.ReadFile(filepath.Join(finalDir, integrityMarkerFile))
-	if err != nil {
+	markerBytes, err := os.ReadFile(filepath.Join(finalDir, integrityMarkerFile)) // #nosec G304 -- marker inside validated toolsBaseDir
+	if err != nil || !strings.EqualFold(strings.TrimSpace(string(markerBytes)), strings.TrimSpace(manifest.SHA256)) {
 		return "", false, nil
 	}
-	if !strings.EqualFold(strings.TrimSpace(string(markerBytes)), strings.TrimSpace(manifest.SHA256)) {
-		return "", false, nil
-	}
-	if info, err := os.Stat(filepath.Join(finalDir, manifest.ToolName)); err != nil || info.IsDir() {
+	if !verifyInstalledBinaryIntegrity(finalDir, manifest.ToolName) {
 		return "", false, nil
 	}
 	return finalDir, true, nil
@@ -126,152 +174,215 @@ func InstallVerifiedBundle(
 	tarballReader io.Reader,
 	toolsBaseDir string,
 ) (string, error) {
-	if cachedDir, ok, err := ResolveCachedBundle(manifest, pinnedPubKeyB64, toolsBaseDir); err != nil {
-		return "", err
-	} else if ok {
-		return cachedDir, nil
+	if cachedDir, ok, err := ResolveCachedBundle(manifest, pinnedPubKeyB64, toolsBaseDir); err != nil || ok {
+		return cachedDir, err
 	}
-
 	toolRoot := filepath.Join(toolsBaseDir, manifest.ToolName)
 	if err := os.MkdirAll(toolRoot, 0o700); err != nil {
 		return "", fmt.Errorf("create tools root: %w", err)
 	}
-	finalDir := filepath.Join(toolRoot, manifest.Version)
+	tmpArchivePath, gotHash, err := streamAndVerifyArchive(toolRoot, manifest, tarballReader)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.Remove(tmpArchivePath) }()
+	return extractAndCommitBundle(toolRoot, manifest, tmpArchivePath, gotHash)
+}
 
+func streamAndVerifyArchive(
+	toolRoot string,
+	manifest ToolManifest,
+	tarballReader io.Reader,
+) (string, string, error) {
 	tmpArchive, err := os.CreateTemp(toolRoot, ".download-*.tar.gz")
 	if err != nil {
-		return "", fmt.Errorf("create temp archive: %w", err)
+		return "", "", fmt.Errorf("create temp archive: %w", err)
 	}
-	tmpArchivePath := tmpArchive.Name()
-	defer os.Remove(tmpArchivePath)
-
+	tmpPath := tmpArchive.Name()
 	hasher := sha256.New()
-	limited := io.LimitReader(tarballReader, MaxToolArchiveBytes+1)
-	written, err := io.Copy(io.MultiWriter(tmpArchive, hasher), limited)
+	written, copyErr := io.Copy(io.MultiWriter(tmpArchive, hasher), io.LimitReader(tarballReader, MaxToolArchiveBytes+1))
 	_ = tmpArchive.Close()
-	if err != nil {
-		return "", fmt.Errorf("stream tool archive: %w", err)
+	if err := checkArchiveCopy(written, manifest, hasher.Sum(nil), copyErr); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	return tmpPath, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func checkArchiveCopy(written int64, manifest ToolManifest, sum []byte, copyErr error) error {
+	if copyErr != nil {
+		return fmt.Errorf("stream tool archive: %w", copyErr)
 	}
 	if written != manifest.SizeBytes {
-		return "", fmt.Errorf("downloaded byte count %d does not match manifest %d", written, manifest.SizeBytes)
+		return fmt.Errorf("downloaded byte count %d does not match manifest %d", written, manifest.SizeBytes)
 	}
-	gotHash := hex.EncodeToString(hasher.Sum(nil))
+	gotHash := hex.EncodeToString(sum)
 	if !strings.EqualFold(gotHash, manifest.SHA256) {
-		return "", fmt.Errorf("SHA-256 mismatch: expected %s, got %s", manifest.SHA256, gotHash)
+		return fmt.Errorf("SHA-256 mismatch: expected %s, got %s", manifest.SHA256, gotHash)
 	}
+	return nil
+}
 
+func extractAndCommitBundle(
+	toolRoot string,
+	manifest ToolManifest,
+	archivePath, archiveHash string,
+) (string, error) {
 	stagingDir, err := os.MkdirTemp(toolRoot, ".extract-*")
 	if err != nil {
 		return "", fmt.Errorf("create staging dir: %w", err)
 	}
-	cleanupStaging := true
-	defer func() {
-		if cleanupStaging {
-			_ = os.RemoveAll(stagingDir)
-		}
-	}()
-	if err := os.Chmod(stagingDir, 0o700); err != nil {
+	if err := populateStagingDir(stagingDir, manifest.ToolName, archivePath, archiveHash); err != nil {
+		_ = os.RemoveAll(stagingDir)
 		return "", err
 	}
-
-	if err := safeExtractTarGz(tmpArchivePath, stagingDir); err != nil {
+	finalDir := filepath.Join(toolRoot, manifest.Version)
+	if err := atomicReplaceDir(stagingDir, finalDir); err != nil {
+		_ = os.RemoveAll(stagingDir)
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(stagingDir, integrityMarkerFile), []byte(strings.ToLower(gotHash)+"\n"), 0o600); err != nil {
-		return "", fmt.Errorf("write integrity marker: %w", err)
-	}
-	if _, statErr := os.Stat(finalDir); statErr == nil {
-		// Replace stale/unverified previous install atomically.
-		staleDir := finalDir + ".stale"
-		_ = os.RemoveAll(staleDir)
-		if err := os.Rename(finalDir, staleDir); err != nil {
-			return "", fmt.Errorf("move stale install: %w", err)
-		}
-		if err := os.Rename(stagingDir, finalDir); err != nil {
-			_ = os.Rename(staleDir, finalDir)
-			return "", fmt.Errorf("atomic install rename: %w", err)
-		}
-		_ = os.RemoveAll(staleDir)
-	} else if err := os.Rename(stagingDir, finalDir); err != nil {
-		return "", fmt.Errorf("atomic install rename: %w", err)
-	}
-	cleanupStaging = false
 	return finalDir, nil
 }
 
+func populateStagingDir(stagingDir, toolName, archivePath, archiveHash string) error {
+	if err := safeExtractTarGz(archivePath, stagingDir); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, integrityMarkerFile), []byte(strings.ToLower(archiveHash)+"\n"), 0o600); err != nil {
+		return fmt.Errorf("write integrity marker: %w", err)
+	}
+	return writeBinaryIntegrityMarker(stagingDir, toolName)
+}
+
+func writeBinaryIntegrityMarker(stagingDir, toolName string) error {
+	binHash, err := computeFileSHA256(filepath.Join(stagingDir, toolName))
+	if err != nil {
+		return fmt.Errorf("hash extracted tool binary %s: %w", toolName, err)
+	}
+	return os.WriteFile(filepath.Join(stagingDir, binIntegrityMarkerFile), []byte(strings.ToLower(binHash)+"\n"), 0o600)
+}
+
+func atomicReplaceDir(stagingDir, finalDir string) error {
+	if _, statErr := os.Stat(finalDir); statErr != nil {
+		return os.Rename(stagingDir, finalDir)
+	}
+	staleDir := finalDir + ".stale"
+	_ = os.RemoveAll(staleDir)
+	if err := os.Rename(finalDir, staleDir); err != nil {
+		return fmt.Errorf("move stale install: %w", err)
+	}
+	if err := os.Rename(stagingDir, finalDir); err != nil {
+		_ = os.Rename(staleDir, finalDir)
+		return fmt.Errorf("atomic install rename: %w", err)
+	}
+	_ = os.RemoveAll(staleDir)
+	return nil
+}
+
 func safeExtractTarGz(archivePath, destDir string) error {
-	f, err := os.Open(archivePath)
+	f, err := os.Open(archivePath) // #nosec G304 -- reading agent-created temp archive
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
+	defer func() { _ = f.Close() }()
 	gzr, err := gzip.NewReader(f)
 	if err != nil {
 		return fmt.Errorf("open gzip: %w", err)
 	}
-	defer gzr.Close()
-
+	defer func() { _ = gzr.Close() }()
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
 		return err
 	}
-	tr := tar.NewReader(gzr)
-	var totalBytes int64
+	return extractTarStream(tar.NewReader(gzr), absDest)
+}
 
+func extractTarStream(tr *tar.Reader, absDest string) error {
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			break
+			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("read tar entry: %w", err)
 		}
-		cleanRel, err := validateTarEntryPath(hdr.Name)
-		if err != nil {
+		if err := extractSingleTarEntry(tr, hdr, absDest, &totalBytes); err != nil {
 			return err
 		}
-		targetPath := filepath.Join(absDest, cleanRel)
-		if !strings.HasPrefix(targetPath, absDest+string(os.PathSeparator)) && targetPath != absDest {
-			return fmt.Errorf("zip-slip blocked for entry %q", hdr.Name)
-		}
+	}
+}
 
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, 0o700); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
-				return err
-			}
-			mode := os.FileMode(hdr.Mode) & 0o700
-			if mode == 0 {
-				mode = 0o600
-			}
-			outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-			if err != nil {
-				return err
-			}
-			_ = outFile.Chmod(mode)
-			remaining := MaxToolUncompressedBytes - totalBytes
-			n, copyErr := io.Copy(outFile, io.LimitReader(tr, remaining+1))
-			closeErr := outFile.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			totalBytes += n
-			if totalBytes > MaxToolUncompressedBytes {
-				return errors.New("tool archive exceeded uncompressed byte ceiling")
-			}
-		default:
-			return fmt.Errorf("disallowed tar entry type %d for %q", hdr.Typeflag, hdr.Name)
-		}
+func extractSingleTarEntry(tr *tar.Reader, hdr *tar.Header, absDest string, totalBytes *int64) error {
+	targetPath, err := resolveSafeTarTarget(hdr.Name, absDest)
+	if err != nil {
+		return err
+	}
+	switch hdr.Typeflag {
+	case tar.TypeDir:
+		return os.MkdirAll(targetPath, 0o700)
+	case tar.TypeReg:
+		return writeTarRegFile(tr, hdr, targetPath, totalBytes)
+	default:
+		return fmt.Errorf("disallowed tar entry type %d for %q", hdr.Typeflag, hdr.Name)
+	}
+}
+
+func resolveSafeTarTarget(rawName, absDest string) (string, error) {
+	cleanRel, err := validateTarEntryPath(rawName)
+	if err != nil {
+		return "", err
+	}
+	targetPath := filepath.Join(absDest, cleanRel)
+	if !strings.HasPrefix(targetPath, absDest+string(os.PathSeparator)) && targetPath != absDest {
+		return "", fmt.Errorf("zip-slip blocked for entry %q", rawName)
+	}
+	return targetPath, nil
+}
+
+func writeTarRegFile(tr *tar.Reader, hdr *tar.Header, targetPath string, totalBytes *int64) error {
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+		return err
+	}
+	mode := resolveSafeFileMode(hdr.Mode)
+	outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode) // #nosec G304 -- targetPath verified inside absDest
+	if err != nil {
+		return err
+	}
+	_ = outFile.Chmod(mode)
+	remaining := MaxToolUncompressedBytes - *totalBytes
+	n, copyErr := io.Copy(outFile, io.LimitReader(tr, remaining+1))
+	closeErr := outFile.Close()
+	if err := firstError(copyErr, closeErr); err != nil {
+		return err
+	}
+	*totalBytes += n
+	if *totalBytes > MaxToolUncompressedBytes {
+		return errors.New("tool archive exceeded uncompressed byte ceiling")
 	}
 	return nil
+}
+
+func resolveSafeFileMode(rawMode int64) os.FileMode {
+	if rawMode < 0 {
+		return 0o600
+	}
+	mode := os.FileMode(rawMode) & 0o700 // #nosec G115 -- masked to owner rwx bits only
+	if mode == 0 {
+		return 0o600
+	}
+	return mode
+}
+
+func firstError(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+func isParentTraversal(cleaned string) bool {
+	return cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator))
 }
 
 func validateTarEntryPath(raw string) (string, error) {
@@ -279,25 +390,37 @@ func validateTarEntryPath(raw string) (string, error) {
 		return "", fmt.Errorf("disallowed absolute or backslash path %q", raw)
 	}
 	cleaned := filepath.Clean(raw)
-	if cleaned == "." {
-		return ".", nil
-	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+	if isParentTraversal(cleaned) {
 		return "", fmt.Errorf("path traversal blocked: %q", raw)
 	}
 	return cleaned, nil
 }
 
-// FindLatestInstalledTool locates the most recently modified verified tool directory under toolsBaseDir/toolName.
+// FindLatestInstalledTool locates the most recently modified integrity-verified tool directory.
 func FindLatestInstalledTool(toolsBaseDir, toolName string) string {
-	if strings.TrimSpace(toolsBaseDir) == "" || !safeSegRe.MatchString(toolName) {
+	if strings.TrimSpace(toolsBaseDir) == "" || !isSafePathSeg(toolName) {
 		return ""
 	}
 	toolRoot := filepath.Join(toolsBaseDir, toolName)
 	currentDir := filepath.Join(toolRoot, "current")
-	if info, err := os.Stat(filepath.Join(currentDir, toolName)); err == nil && !info.IsDir() {
+	if isVerifiedToolDir(currentDir, toolName) {
 		return currentDir
 	}
+	return selectNewestVerifiedToolDir(toolRoot, toolName)
+}
+
+func isVerifiedToolDir(dir, toolName string) bool {
+	if _, err := os.Stat(filepath.Join(dir, integrityMarkerFile)); err != nil {
+		return false
+	}
+	return verifyInstalledBinaryIntegrity(dir, toolName)
+}
+
+func isNewerToolCandidate(ok bool, bestDir string, mod, bestMod int64) bool {
+	return ok && (bestDir == "" || mod >= bestMod)
+}
+
+func selectNewestVerifiedToolDir(toolRoot, toolName string) string {
 	entries, err := os.ReadDir(toolRoot)
 	if err != nil {
 		return ""
@@ -305,24 +428,27 @@ func FindLatestInstalledTool(toolsBaseDir, toolName string) string {
 	var bestDir string
 	var bestMod int64
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		dir := filepath.Join(toolRoot, entry.Name())
-		if _, err := os.Stat(filepath.Join(dir, integrityMarkerFile)); err != nil {
-			continue
-		}
-		binInfo, err := os.Stat(filepath.Join(dir, toolName))
-		if err != nil || binInfo.IsDir() {
-			continue
-		}
-		mod := binInfo.ModTime().UnixNano()
-		if bestDir == "" || mod >= bestMod {
-			bestDir = dir
-			bestMod = mod
+		dir, mod, ok := inspectToolDirCandidate(toolRoot, entry, toolName)
+		if isNewerToolCandidate(ok, bestDir, mod, bestMod) {
+			bestDir, bestMod = dir, mod
 		}
 	}
 	return bestDir
+}
+
+func inspectToolDirCandidate(toolRoot string, entry os.DirEntry, toolName string) (string, int64, bool) {
+	if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		return "", 0, false
+	}
+	dir := filepath.Join(toolRoot, entry.Name())
+	if !isVerifiedToolDir(dir, toolName) {
+		return "", 0, false
+	}
+	info, err := os.Stat(filepath.Join(dir, toolName))
+	if err != nil {
+		return "", 0, false
+	}
+	return dir, info.ModTime().UnixNano(), true
 }
 
 // RunIsolatedLynis executes a verified portable Lynis directory using explicit args (never sh -c).
@@ -330,52 +456,72 @@ func RunIsolatedLynis(ctx context.Context, lynisDir string) (LynisPayload, error
 	if strings.TrimSpace(lynisDir) == "" {
 		return LynisPayload{Executed: false}, nil
 	}
-	absDir, err := filepath.Abs(lynisDir)
+	absDir, lynisBin, err := resolveLynisBinary(lynisDir)
 	if err != nil {
 		return LynisPayload{Executed: false}, err
+	}
+	return executeLynisInTempDir(ctx, absDir, lynisBin)
+}
+
+func verifyOptionalLynisMarker(absDir string) error {
+	if _, markerErr := os.Stat(filepath.Join(absDir, binIntegrityMarkerFile)); markerErr != nil {
+		return nil
+	}
+	if !verifyInstalledBinaryIntegrity(absDir, "lynis") {
+		return errors.New("portable lynis binary failed SHA-256 integrity verification")
+	}
+	return nil
+}
+
+func resolveLynisBinary(lynisDir string) (string, string, error) {
+	absDir, err := filepath.Abs(lynisDir)
+	if err != nil {
+		return "", "", err
 	}
 	lynisBin := filepath.Join(absDir, "lynis")
 	info, err := os.Stat(lynisBin)
 	if err != nil || info.IsDir() {
-		return LynisPayload{Executed: false}, fmt.Errorf("portable lynis binary not found at %s", lynisBin)
+		return "", "", fmt.Errorf("portable lynis binary not found at %s", lynisBin)
 	}
+	if err := verifyOptionalLynisMarker(absDir); err != nil {
+		return "", "", err
+	}
+	return absDir, lynisBin, nil
+}
 
+func executeLynisInTempDir(ctx context.Context, absDir, lynisBin string) (LynisPayload, error) {
 	tmpDir, err := os.MkdirTemp("", "hostgrid-lynis-*")
 	if err != nil {
 		return LynisPayload{Executed: false}, err
 	}
-	defer os.RemoveAll(tmpDir)
-	_ = os.Chmod(tmpDir, 0o700)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	reportFile := filepath.Join(tmpDir, "lynis-report.dat")
 	logFile := filepath.Join(tmpDir, "lynis.log")
-
-	cmd := exec.CommandContext(
-		ctx,
-		lynisBin,
-		"audit",
-		"system",
-		"--quick",
-		"--no-colors",
-		"--quiet",
-		"--report-file",
-		reportFile,
-		"--logfile",
-		logFile,
+	cmd := exec.CommandContext( // #nosec G204 -- verified portable lynis binary with fixed flags
+		ctx, lynisBin, "audit", "system", "--quick", "--no-colors", "--quiet",
+		"--report-file", reportFile, "--logfile", logFile,
 	)
 	cmd.Dir = absDir
-	// Lynis may exit non-zero on audit warnings; inspect reportFile directly.
 	runErr := cmd.Run()
-	rawReport, readErr := os.ReadFile(reportFile)
+	reportStr, readErr := readLimitedTextFile(reportFile, maxLynisReportBytes)
 	if readErr != nil {
 		return LynisPayload{Executed: false}, fmt.Errorf("lynis execution failed (%v) and report unreadable (%w)", runErr, readErr)
 	}
-	reportStr := string(rawReport)
-	return LynisPayload{
-		Executed:     true,
-		LynisVersion: extractLynisVersion(reportStr),
-		ReportDat:    reportStr,
-	}, nil
+	return LynisPayload{Executed: true, LynisVersion: extractLynisVersion(reportStr), ReportDat: reportStr}, nil
+}
+
+func readLimitedTextFile(path string, maxBytes int64) (string, error) {
+	f, err := os.Open(path) // #nosec G304 -- reading agent-created temp report file
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 func extractLynisVersion(reportDat string) string {

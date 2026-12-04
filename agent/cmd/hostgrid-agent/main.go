@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,71 +30,105 @@ func main() {
 		printUsage()
 		os.Exit(2)
 	}
-	var err error
-	switch os.Args[1] {
-	case "version":
+	if os.Args[1] == "version" {
 		fmt.Printf("hostgrid-agent %s\n", version)
 		return
-	case "enroll":
-		err = runEnroll(os.Args[2:])
-	case "scan":
-		err = runScan(os.Args[2:])
-	case "run":
-		err = runDaemon(os.Args[2:])
-	case "patch":
-		err = runPatch(os.Args[2:])
-	case "rotate-credential":
-		err = runRotateCredential(os.Args[2:])
-	default:
-		printUsage()
-		os.Exit(2)
 	}
+	err := dispatchCommand(os.Args[1], os.Args[2:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hostgrid-agent error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
+var subcommandHandlers = map[string]func([]string) error{
+	"enroll":            runEnroll,
+	"scan":              runScan,
+	"run":               runDaemon,
+	"patch":             runPatch,
+	"rotate-credential": runRotateCredential,
+}
+
+func dispatchCommand(cmd string, args []string) error {
+	handler, ok := subcommandHandlers[cmd]
+	if !ok {
+		printUsage()
+		os.Exit(2)
+	}
+	return handler(args)
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "Usage: hostgrid-agent <version|enroll|scan|run|patch|rotate-credential> [flags]")
 }
 
-func runEnroll(args []string) error {
+type enrollFlags struct {
+	serverURL  string
+	token      string
+	cfgPath    string
+	mode       string
+	envName    string
+	caCert     string
+	clientCert string
+	clientKey  string
+	proxyURL   string
+}
+
+func parseEnrollFlags(args []string) (enrollFlags, error) {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
-	serverURL := fs.String("server", "", "Control Plane or Relay HTTPS URL")
-	token := fs.String("token", "", "Single-use enrollment token")
-	cfgPath := fs.String("config", config.DefaultConfigPath, "Path to persist agent.json (0600)")
-	mode := fs.String("mode", "lan", "Connectivity mode (lan|relay)")
-	envName := fs.String("env", "prod", "Host environment (prod|staging|dev|dmz)")
-	caCert := fs.String("ca-cert", "", "Optional custom CA certificate PEM path")
-	clientCert := fs.String("client-cert", "", "Optional mTLS client certificate PEM path")
-	clientKey := fs.String("client-key", "", "Optional mTLS client private key PEM path")
-	proxyURL := fs.String("proxy", "", "Optional HTTP/HTTPS proxy or Relay URL (defaults to HTTPS_PROXY/HTTP_PROXY env)")
+	var f enrollFlags
+	fs.StringVar(&f.serverURL, "server", "", "Control Plane or Relay HTTPS URL")
+	fs.StringVar(&f.token, "token", "", "Single-use enrollment token")
+	fs.StringVar(&f.cfgPath, "config", config.DefaultConfigPath, "Path to persist agent.json (0600)")
+	fs.StringVar(&f.mode, "mode", "lan", "Connectivity mode (lan|relay)")
+	fs.StringVar(&f.envName, "env", "prod", "Host environment (prod|staging|dev|dmz)")
+	fs.StringVar(&f.caCert, "ca-cert", "", "Optional custom CA certificate PEM path")
+	fs.StringVar(&f.clientCert, "client-cert", "", "Optional mTLS client certificate PEM path")
+	fs.StringVar(&f.clientKey, "client-key", "", "Optional mTLS client private key PEM path")
+	fs.StringVar(&f.proxyURL, "proxy", "", "Optional HTTP/HTTPS proxy or Relay URL")
 	if err := fs.Parse(args); err != nil {
+		return f, err
+	}
+	if f.serverURL == "" || f.token == "" {
+		return f, fmt.Errorf("--server and --token are required")
+	}
+	f.proxyURL = strings.Trim(f.proxyURL, " ")
+	return f, nil
+}
+
+func runEnroll(args []string) error {
+	f, err := parseEnrollFlags(args)
+	if err != nil {
 		return err
 	}
-	if *serverURL == "" || *token == "" {
-		return fmt.Errorf("--server and --token are required")
-	}
-
-	trimmedProxy := strings.Trim(*proxyURL, " ")
-	probeRes := probe.Run(probe.DefaultEnv())
 	client, err := transport.NewClient(transport.ClientOptions{
-		ServerURL:      *serverURL,
+		ServerURL:      f.serverURL,
 		AgentVersion:   version,
-		CACertPath:     *caCert,
-		ClientCertPath: *clientCert,
-		ClientKeyPath:  *clientKey,
-		ProxyURL:       trimmedProxy,
+		CACertPath:     f.caCert,
+		ClientCertPath: f.clientCert,
+		ClientKeyPath:  f.clientKey,
+		ProxyURL:       f.proxyURL,
 	})
 	if err != nil {
 		return err
 	}
+	probeRes := probe.Run(probe.DefaultEnv())
+	resp, err := enrollWithControlPlane(client, probeRes, f)
+	if err != nil {
+		return err
+	}
+	return persistEnrolledConfig(f, probeRes.Hostname, resp)
+}
+
+func enrollWithControlPlane(
+	client *transport.Client,
+	probeRes probe.ProbeResult,
+	f enrollFlags,
+) (*transport.EnrollResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	resp, err := client.Enroll(ctx, transport.EnrollRequest{
-		EnrollmentToken:  *token,
+	return client.Enroll(ctx, transport.EnrollRequest{
+		EnrollmentToken:  f.token,
 		Hostname:         probeRes.Hostname,
 		MachineIDHash:    probeRes.MachineIDHash,
 		OSFamily:         probeRes.OSFamily,
@@ -100,32 +137,31 @@ func runEnroll(args []string) error {
 		KernelVersion:    probeRes.KernelVersion,
 		Arch:             probeRes.Arch,
 		InitSystem:       probeRes.InitSystem,
-		ConnectivityMode: *mode,
-		Environment:      *envName,
+		ConnectivityMode: f.mode,
+		Environment:      f.envName,
 	})
-	if err != nil {
-		return err
-	}
+}
 
+func persistEnrolledConfig(f enrollFlags, hostname string, resp *transport.EnrollResponse) error {
 	cfg := &config.AgentConfig{
-		ServerURL:            *serverURL,
+		ServerURL:            f.serverURL,
 		HostID:               resp.HostID,
 		AgentCredential:      resp.AgentCredential,
 		BundleSigningPubKey:  resp.BundleSigningPubKey,
-		ConnectivityMode:     *mode,
-		Environment:          *envName,
-		CACertPath:           *caCert,
-		ClientCertPath:       *clientCert,
-		ClientKeyPath:        *clientKey,
-		ProxyURL:             trimmedProxy,
+		ConnectivityMode:     f.mode,
+		Environment:          f.envName,
+		CACertPath:           f.caCert,
+		ClientCertPath:       f.clientCert,
+		ClientKeyPath:        f.clientKey,
+		ProxyURL:             f.proxyURL,
 		ToolsDir:             config.DefaultToolsDir,
 		HeartbeatIntervalSec: resp.HeartbeatIntervalSec,
 		ScanIntervalSec:      resp.ScanIntervalSec,
 	}
-	if err := config.Save(*cfgPath, cfg); err != nil {
+	if err := config.Save(f.cfgPath, cfg); err != nil {
 		return err
 	}
-	fmt.Printf("Enrolled host %s (%s). Config saved to %s (0600)\n", probeRes.Hostname, resp.HostID, *cfgPath)
+	fmt.Printf("Enrolled host %s (%s). Config saved to %s (0600)\n", hostname, resp.HostID, f.cfgPath)
 	return nil
 }
 
@@ -139,32 +175,41 @@ func runScan(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
 	cfg, cfgErr := config.Load(*cfgPath)
 	if *offlineExport != "" {
-		snap := collectSnapshot(ctx, cfg, *envName, *lynisDir, *skipLynis)
-		var cred string
-		if cfgErr == nil && cfg != nil {
-			cred = cfg.AgentCredential
-		}
-		digest, err := transport.ExportOfflineBundle(*offlineExport, snap, transport.ExportOptions{
-			AgentCredential: cred,
-		})
-		if err != nil {
-			return err
-		}
-		fmt.Printf("Exported air-gapped bundle to %s (sha256=%s)\n", *offlineExport, digest)
-		return nil
+		return runOfflineBundleExport(ctx, cfg, cfgErr, *envName, *lynisDir, *skipLynis, *offlineExport)
 	}
-
 	if cfgErr != nil {
 		return fmt.Errorf("agent config required for online scan (or use --offline-export): %w", cfgErr)
 	}
 	_, err := executeOnlineScan(ctx, cfg, *lynisDir, *skipLynis)
 	return err
+}
+
+func runOfflineBundleExport(
+	ctx context.Context,
+	cfg *config.AgentConfig,
+	cfgErr error,
+	envName, lynisDir string,
+	skipLynis bool,
+	outputPath string,
+) error {
+	snap := collectSnapshot(ctx, cfg, envName, lynisDir, skipLynis)
+	var cred string
+	if cfgErr == nil && cfg != nil {
+		cred = cfg.AgentCredential
+	}
+	digest, err := transport.ExportOfflineBundle(outputPath, snap, transport.ExportOptions{
+		AgentCredential: cred,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Exported air-gapped bundle to %s (sha256=%s)\n", outputPath, digest)
+	return nil
 }
 
 type daemonOptions struct {
@@ -178,12 +223,39 @@ type daemonOptions struct {
 	scanFn        func(ctx context.Context) (transport.SnapshotPayload, error)
 }
 
+type daemonTelemetry struct {
+	mu           sync.RWMutex
+	lastScanAt   string
+	lastLynisVer string
+	lastRepoOK   *bool
+}
+
+func (t *daemonTelemetry) update(snap transport.SnapshotPayload) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lastScanAt = snap.CollectedAt
+	t.lastLynisVer = snap.Lynis.LynisVersion
+	t.lastRepoOK = snap.Repos.AccessOK
+}
+
+func (t *daemonTelemetry) heartbeatPayload() transport.HeartbeatRequest {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return transport.HeartbeatRequest{
+		AgentVersion: version,
+		LynisVersion: t.lastLynisVer,
+		UptimeSec:    readHostUptimeSec(),
+		LastScanAt:   t.lastScanAt,
+		RepoAccessOK: t.lastRepoOK,
+	}
+}
+
 func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Path to agent.json")
 	skipLynis := fs.Bool("skip-lynis", false, "Skip portable Lynis execution")
-	allowMutation := fs.Bool("allow-mutation", false, "Explicitly permit live package upgrades for approved wave jobs (default false = dry-run only)")
-	patchInterval := fs.Duration("patch-interval", 60*time.Second, "Interval to poll Control Plane for governed patch-jobs (0 disables polling)")
+	allowMutation := fs.Bool("allow-mutation", false, "Permit live package upgrades for approved wave jobs")
+	patchInterval := fs.Duration("patch-interval", 60*time.Second, "Interval to poll governed patch-jobs (0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -194,15 +266,12 @@ func runDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	client, err := newClientFromConfig(cfg)
 	if err != nil {
 		return err
 	}
-
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	return runDaemonLoop(ctx, daemonOptions{
 		cfg:           cfg,
 		client:        client,
@@ -212,93 +281,164 @@ func runDaemon(args []string) error {
 	})
 }
 
+func resolveDaemonInterval(explicit time.Duration, cfgSec, defaultSec int) time.Duration {
+	if explicit > 0 {
+		return explicit
+	}
+	if cfgSec > 0 {
+		return time.Duration(cfgSec) * time.Second
+	}
+	return time.Duration(defaultSec) * time.Second
+}
+
+// jitteredDuration applies +-10% cryptographic jitter for intervals >= 100ms to prevent fleet stampedes.
+func jitteredDuration(base time.Duration) time.Duration {
+	if base < 100*time.Millisecond {
+		return base
+	}
+	span := base / 5 // 20% total range (-10%..+10%)
+	if span <= 0 {
+		return base
+	}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	offset := int64(binary.LittleEndian.Uint64(b[:]) % uint64(span)) // #nosec G115 -- span > 0
+	return base - (span / 2) + time.Duration(offset)
+}
+
+func runHeartbeatLoop(
+	ctx context.Context,
+	client *transport.Client,
+	hostID string,
+	interval time.Duration,
+	telemetry *daemonTelemetry,
+) {
+	if client == nil {
+		return
+	}
+	timer := time.NewTimer(jitteredDuration(interval))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			sendOneHeartbeat(ctx, client, hostID, telemetry)
+			timer.Reset(jitteredDuration(interval))
+		}
+	}
+}
+
+func sendOneHeartbeat(
+	ctx context.Context,
+	client *transport.Client,
+	hostID string,
+	telemetry *daemonTelemetry,
+) {
+	hbCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := client.Heartbeat(hbCtx, hostID, telemetry.heartbeatPayload()); err != nil {
+		fmt.Fprintf(os.Stderr, "heartbeat error: %v\n", err)
+	}
+}
+
 func runDaemonLoop(ctx context.Context, opts daemonOptions) error {
-	scanFn := opts.scanFn
-	if scanFn == nil {
-		scanFn = func(sctx context.Context) (transport.SnapshotPayload, error) {
-			return executeOnlineScan(sctx, opts.cfg, "", opts.skipLynis)
-		}
-	}
+	scanFn := resolveScanFn(opts)
+	hbInterval := resolveDaemonInterval(opts.hbInterval, opts.cfg.HeartbeatIntervalSec, 300)
+	scanInterval := resolveDaemonInterval(opts.scanInterval, opts.cfg.ScanIntervalSec, 3600)
+	telemetry := &daemonTelemetry{}
 
-	hbInterval := opts.hbInterval
-	if hbInterval <= 0 {
-		hbInterval = time.Duration(opts.cfg.HeartbeatIntervalSec) * time.Second
-	}
-	if hbInterval <= 0 {
-		hbInterval = 300 * time.Second
-	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runHeartbeatLoop(ctx, opts.client, opts.cfg.HostID, hbInterval, telemetry)
+	}()
+	defer wg.Wait()
 
-	scanInterval := opts.scanInterval
-	if scanInterval <= 0 {
-		scanInterval = time.Duration(opts.cfg.ScanIntervalSec) * time.Second
-	}
-	if scanInterval <= 0 {
-		scanInterval = 3600 * time.Second
-	}
-
-	var lastScanAt, lastLynisVer string
-	var lastRepoOK *bool
-
-	runBoundedScan := func(label string) {
-		if ctx.Err() != nil {
-			return
-		}
-		scanCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		defer cancel()
-		if snap, scanErr := scanFn(scanCtx); scanErr != nil {
-			fmt.Fprintf(os.Stderr, "%s scan error: %v\n", label, scanErr)
-		} else {
-			lastScanAt = snap.CollectedAt
-			lastLynisVer = snap.Lynis.LynisVersion
-			lastRepoOK = snap.Repos.AccessOK
-		}
-	}
-
-	runBoundedScan("initial")
-
-	pollPatchJobs := func() {
-		if opts.exec == nil || opts.client == nil || ctx.Err() != nil {
-			return
-		}
-		pollCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		defer cancel()
-		if patchErr := processPendingPatchJobs(pollCtx, opts.client, opts.cfg.HostID, opts.exec); patchErr != nil {
-			fmt.Fprintf(os.Stderr, "patch-jobs poll error: %v\n", patchErr)
-		}
-	}
-
-	hbTicker := time.NewTicker(hbInterval)
-	scanTicker := time.NewTicker(scanInterval)
-	defer hbTicker.Stop()
-	defer scanTicker.Stop()
-
-	var patchCh <-chan time.Time
+	runBoundedScan(ctx, "initial", scanFn, telemetry)
 	if opts.patchInterval > 0 {
-		pollPatchJobs()
-		patchTicker := time.NewTicker(opts.patchInterval)
-		defer patchTicker.Stop()
-		patchCh = patchTicker.C
+		pollPatchJobs(ctx, opts)
 	}
+	return runScheduledWorkLoop(ctx, opts, scanFn, telemetry, scanInterval)
+}
+
+func resolveScanFn(opts daemonOptions) func(context.Context) (transport.SnapshotPayload, error) {
+	if opts.scanFn != nil {
+		return opts.scanFn
+	}
+	return func(sctx context.Context) (transport.SnapshotPayload, error) {
+		return executeOnlineScan(sctx, opts.cfg, "", opts.skipLynis)
+	}
+}
+
+func runBoundedScan(
+	ctx context.Context,
+	label string,
+	scanFn func(context.Context) (transport.SnapshotPayload, error),
+	telemetry *daemonTelemetry,
+) {
+	if ctx.Err() != nil {
+		return
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	snap, err := scanFn(scanCtx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s scan error: %v\n", label, err)
+		return
+	}
+	telemetry.update(snap)
+}
+
+func pollPatchJobs(ctx context.Context, opts daemonOptions) {
+	if opts.exec == nil || opts.client == nil || ctx.Err() != nil {
+		return
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	if err := processPendingPatchJobs(pollCtx, opts.client, opts.cfg.HostID, opts.exec); err != nil {
+		fmt.Fprintf(os.Stderr, "patch-jobs poll error: %v\n", err)
+	}
+}
+
+func runScheduledWorkLoop(
+	ctx context.Context,
+	opts daemonOptions,
+	scanFn func(context.Context) (transport.SnapshotPayload, error),
+	telemetry *daemonTelemetry,
+	scanInterval time.Duration,
+) error {
+	scanTimer := time.NewTimer(jitteredDuration(scanInterval))
+	defer scanTimer.Stop()
+	patchTimer, patchCh := startOptionalTimer(opts.patchInterval)
+	defer stopOptionalTimer(patchTimer)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-hbTicker.C:
-			if hbErr := opts.client.Heartbeat(ctx, opts.cfg.HostID, transport.HeartbeatRequest{
-				AgentVersion: version,
-				LynisVersion: lastLynisVer,
-				UptimeSec:    readHostUptimeSec(),
-				LastScanAt:   lastScanAt,
-				RepoAccessOK: lastRepoOK,
-			}); hbErr != nil {
-				fmt.Fprintf(os.Stderr, "heartbeat error: %v\n", hbErr)
-			}
-		case <-scanTicker.C:
-			runBoundedScan("scheduled")
+		case <-scanTimer.C:
+			runBoundedScan(ctx, "scheduled", scanFn, telemetry)
+			scanTimer.Reset(jitteredDuration(scanInterval))
 		case <-patchCh:
-			pollPatchJobs()
+			pollPatchJobs(ctx, opts)
+			patchTimer.Reset(jitteredDuration(opts.patchInterval))
 		}
+	}
+}
+
+func startOptionalTimer(interval time.Duration) (*time.Timer, <-chan time.Time) {
+	if interval <= 0 {
+		return nil, nil
+	}
+	t := time.NewTimer(jitteredDuration(interval))
+	return t, t.C
+}
+
+func stopOptionalTimer(t *time.Timer) {
+	if t != nil {
+		t.Stop()
 	}
 }
 
@@ -344,18 +484,31 @@ func resolveManagedLynisDir(ctx context.Context, client *transport.Client, cfg *
 	if hit {
 		return cachedDir
 	}
+	return downloadAndInstallTool(ctx, client, *manifest, cfg)
+}
+
+func downloadAndInstallTool(
+	ctx context.Context,
+	client *transport.Client,
+	manifest tools.ToolManifest,
+	cfg *config.AgentConfig,
+) string {
 	stream, dlErr := client.DownloadToolStream(ctx, manifest.DownloadURL)
 	if dlErr != nil {
 		fmt.Fprintf(os.Stderr, "lynis bundle download error: %v\n", dlErr)
 		return ""
 	}
-	defer stream.Close()
-	dir, instErr := tools.InstallVerifiedBundle(*manifest, cfg.BundleSigningPubKey, stream, cfg.ToolsDir)
+	defer func() { _ = stream.Close() }()
+	dir, instErr := tools.InstallVerifiedBundle(manifest, cfg.BundleSigningPubKey, stream, cfg.ToolsDir)
 	if instErr != nil {
 		fmt.Fprintf(os.Stderr, "lynis bundle install rejected: %v\n", instErr)
 		return ""
 	}
 	return dir
+}
+
+func shouldFetchManagedLynis(explicitLynisDir string, skipLynis bool, cfg *config.AgentConfig) bool {
+	return !skipLynis && explicitLynisDir == "" && cfg.BundleSigningPubKey != ""
 }
 
 func executeOnlineScan(
@@ -368,18 +521,68 @@ func executeOnlineScan(
 	if err != nil {
 		return transport.SnapshotPayload{}, err
 	}
-
 	resolvedLynisDir := explicitLynisDir
-	if !skipLynis && resolvedLynisDir == "" && cfg.BundleSigningPubKey != "" {
+	if shouldFetchManagedLynis(explicitLynisDir, skipLynis, cfg) {
 		resolvedLynisDir = resolveManagedLynisDir(ctx, client, cfg)
 	}
-
 	snap := collectSnapshot(ctx, cfg, cfg.Environment, resolvedLynisDir, skipLynis)
 	if err := client.SendSnapshot(ctx, snap); err != nil {
 		return transport.SnapshotPayload{}, err
 	}
 	fmt.Printf("Snapshot uploaded for host %s (%d packages)\n", cfg.HostID, len(snap.Packages))
 	return snap, nil
+}
+
+func collectActiveRepos(ctx context.Context, env probe.Env) collectors.ReposPayload {
+	repos := collectors.CollectRepos(env)
+	verifyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	verifier := &updater.NativeRepoVerifier{Env: env}
+	checkRes, err := verifier.VerifyRepos(verifyCtx)
+	if err != nil {
+		return repos
+	}
+	acc := checkRes.Accessible
+	gpg := checkRes.SignedMetadataOK
+	repos.AccessOK = &acc
+	repos.GPGVerified = &gpg
+	repos.CheckDetail = checkRes.Detail
+	return repos
+}
+
+func resolveEffectiveLynisDir(cfg *config.AgentConfig, lynisDir string) string {
+	if lynisDir != "" || cfg == nil {
+		return lynisDir
+	}
+	return tools.FindLatestInstalledTool(cfg.ToolsDir, "lynis")
+}
+
+func collectOptionalLynis(
+	ctx context.Context,
+	cfg *config.AgentConfig,
+	lynisDir string,
+	skipLynis bool,
+) tools.LynisPayload {
+	if skipLynis {
+		return tools.LynisPayload{}
+	}
+	dirToRun := resolveEffectiveLynisDir(cfg, lynisDir)
+	if dirToRun == "" {
+		return tools.LynisPayload{}
+	}
+	out, err := tools.RunIsolatedLynis(ctx, dirToRun)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "isolated lynis execution warning: %v\n", err)
+		return tools.LynisPayload{}
+	}
+	return out
+}
+
+func resolveHostIdentity(cfg *config.AgentConfig, envName string) (string, string, string) {
+	if cfg == nil {
+		return "", "airgapped", envName
+	}
+	return cfg.HostID, cfg.ConnectivityMode, cfg.Environment
 }
 
 func collectSnapshot(
@@ -395,35 +598,7 @@ func collectSnapshot(
 	if err != nil || pkgs == nil {
 		pkgs = []collectors.PackageItem{}
 	}
-	netPayload := collectors.CollectNetwork(ctx, env)
-	services := collectors.CollectServices(ctx, env, probeRes.InitSystem)
-	sysctl := collectors.CollectSysctl(env)
-	repos := collectors.CollectRepos(env)
-
-	var lynisRes tools.LynisPayload
-	if !skipLynis {
-		dirToRun := lynisDir
-		if dirToRun == "" && cfg != nil {
-			dirToRun = tools.FindLatestInstalledTool(cfg.ToolsDir, "lynis")
-		}
-		if dirToRun != "" {
-			if out, lErr := tools.RunIsolatedLynis(ctx, dirToRun); lErr == nil {
-				lynisRes = out
-			} else {
-				fmt.Fprintf(os.Stderr, "isolated lynis execution warning: %v\n", lErr)
-			}
-		}
-	}
-
-	mode := "airgapped"
-	hostID := ""
-	environment := envName
-	if cfg != nil {
-		hostID = cfg.HostID
-		mode = cfg.ConnectivityMode
-		environment = cfg.Environment
-	}
-
+	hostID, mode, environment := resolveHostIdentity(cfg, envName)
 	return transport.SnapshotPayload{
 		HostID:           hostID,
 		Hostname:         probeRes.Hostname,
@@ -434,11 +609,11 @@ func collectSnapshot(
 		ConnectivityMode: mode,
 		Probe:            probeRes,
 		Packages:         pkgs,
-		Network:          netPayload,
-		Services:         services,
-		Sysctl:           sysctl,
-		Repos:            repos,
-		Lynis:            lynisRes,
+		Network:          collectors.CollectNetwork(ctx, env),
+		Services:         collectors.CollectServices(ctx, env, probeRes.InitSystem),
+		Sysctl:           collectors.CollectSysctl(env),
+		Repos:            collectActiveRepos(ctx, env),
+		Lynis:            collectOptionalLynis(ctx, cfg, lynisDir, skipLynis),
 	}
 }
 
@@ -455,23 +630,29 @@ func newPatchExecutor(client *transport.Client, hostID string, allowMutation boo
 func runPatch(args []string) error {
 	fs := flag.NewFlagSet("patch", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Path to agent.json")
-	allowMutation := fs.Bool("allow-mutation", false, "Explicitly permit live package upgrades for approved wave jobs")
+	allowMutation := fs.Bool("allow-mutation", false, "Permit live package upgrades for approved wave jobs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		return err
-	}
-	client, err := newClientFromConfig(cfg)
+	cfg, client, err := loadConfigAndClient(*cfgPath)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	return processPendingPatchJobs(ctx, client, cfg.HostID, newPatchExecutor(client, cfg.HostID, *allowMutation))
+}
 
-	exec := newPatchExecutor(client, cfg.HostID, *allowMutation)
-	return processPendingPatchJobs(ctx, client, cfg.HostID, exec)
+func loadConfigAndClient(cfgPath string) (*config.AgentConfig, *transport.Client, error) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := newClientFromConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, client, nil
 }
 
 func runRotateCredential(args []string) error {
@@ -480,17 +661,16 @@ func runRotateCredential(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, err := config.Load(*cfgPath)
+	cfg, client, err := loadConfigAndClient(*cfgPath)
 	if err != nil {
 		return err
 	}
-	client, err := newClientFromConfig(cfg)
-	if err != nil {
-		return err
-	}
+	return executeCredentialRotation(client, cfg, *cfgPath)
+}
+
+func executeCredentialRotation(client *transport.Client, cfg *config.AgentConfig, cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
 	resp, err := client.RotateCredential(ctx, cfg.HostID)
 	if err != nil {
 		return err
@@ -499,7 +679,7 @@ func runRotateCredential(args []string) error {
 		return errors.New("server returned empty agent_credential")
 	}
 	cfg.AgentCredential = resp.AgentCredential
-	if err := config.Save(*cfgPath, cfg); err != nil {
+	if err := config.Save(cfgPath, cfg); err != nil {
 		return err
 	}
 	fmt.Printf("Rotated credential for host %s (rotated_at=%s)\n", cfg.HostID, resp.RotatedAt)
@@ -518,71 +698,106 @@ func processPendingPatchJobs(
 	}
 	var jobErrs []error
 	for _, job := range jobs {
-		policy := updater.DefaultSafeModePolicy()
-		policy.Enabled = job.SafeModeEnabled
-		policy.RollbackOnFailure = job.RollbackOnFailure
-		req := updater.PatchRequest{
-			PlanID:     job.PlanID,
-			Packages:   job.Packages,
-			SafeMode:   policy,
-			DryRunOnly: job.Mode == "dry_run",
+		if jobErr := executeAndReportPatchJob(ctx, client, hostID, exec, job); jobErr != nil {
+			jobErrs = append(jobErrs, jobErr)
 		}
-		execStatus, report, execErr := exec.Apply(ctx, req)
-		// Do not report blocked_read_only as a server failure when agent is running in dry-run-only mode.
-		if execStatus == updater.StatusBlockedReadOnly {
-			if errors.Is(execErr, updater.ErrMutationDisabled) {
-				fmt.Printf("Patch job %s skipped (agent running in read-only mode)\n", job.PlanID)
-				continue
-			}
-			jobErrs = append(jobErrs, fmt.Errorf("plan %s blocked before execution: %w", job.PlanID, execErr))
-			continue
-		}
-		healthy := execStatus == updater.StatusCompleted
-		detail := "ok"
-		if execErr != nil {
-			detail = sanitizeSingleLine(execErr.Error(), 500)
-		}
-		warnings := sanitizeWarnings(report.Warnings, 32, 255)
-		res := transport.PatchJobResult{
-			Mode:                job.Mode,
-			Status:              string(execStatus),
-			Succeeded:           execErr == nil,
-			RepoVerified:        report.RepoVerified,
-			PlannedChangesCount: len(report.PlannedChanges),
-			RolledBack:          execStatus == updater.StatusRolledBack,
-			Detail:              detail,
-			Warnings:            warnings,
-		}
-		if job.Mode == "apply" {
-			res.HealthyAfterPatch = &healthy
-		}
-		if repErr := client.ReportPatchJobResult(ctx, hostID, job.PlanID, res); repErr != nil {
-			jobErrs = append(jobErrs, fmt.Errorf("plan %s report failed: %w", job.PlanID, repErr))
-			continue
-		}
-		fmt.Printf("Reported patch job %s (mode=%s status=%s)\n", job.PlanID, job.Mode, execStatus)
 	}
 	return errors.Join(jobErrs...)
+}
+
+func executeAndReportPatchJob(
+	ctx context.Context,
+	client *transport.Client,
+	hostID string,
+	exec *updater.Executor,
+	job transport.PatchJob,
+) error {
+	req := buildPatchRequest(job)
+	execStatus, report, execErr := exec.Apply(ctx, req)
+	if execStatus == updater.StatusBlockedReadOnly {
+		return handleReadOnlyPatchBlock(job.PlanID, execErr)
+	}
+	res := buildPatchJobResult(job, execStatus, report, execErr)
+	if repErr := client.ReportPatchJobResult(ctx, hostID, job.PlanID, res); repErr != nil {
+		return fmt.Errorf("plan %s report failed: %w", job.PlanID, repErr)
+	}
+	fmt.Printf("Reported patch job %s (mode=%s status=%s)\n", job.PlanID, job.Mode, execStatus)
+	return nil
+}
+
+func buildPatchRequest(job transport.PatchJob) updater.PatchRequest {
+	policy := updater.DefaultSafeModePolicy()
+	policy.Enabled = job.SafeModeEnabled
+	policy.RollbackOnFailure = job.RollbackOnFailure
+	return updater.PatchRequest{
+		PlanID:     job.PlanID,
+		Packages:   job.Packages,
+		SafeMode:   policy,
+		DryRunOnly: job.Mode == "dry_run",
+	}
+}
+
+func handleReadOnlyPatchBlock(planID string, execErr error) error {
+	if errors.Is(execErr, updater.ErrMutationDisabled) {
+		fmt.Printf("Patch job %s skipped (agent running in read-only mode)\n", planID)
+		return nil
+	}
+	return fmt.Errorf("plan %s blocked before execution: %w", planID, execErr)
+}
+
+func buildPatchJobResult(
+	job transport.PatchJob,
+	execStatus updater.ExecutionStatus,
+	report updater.DryRunReport,
+	execErr error,
+) transport.PatchJobResult {
+	detail := "ok"
+	if execErr != nil {
+		detail = sanitizeSingleLine(execErr.Error(), 500)
+	}
+	res := transport.PatchJobResult{
+		Mode:                job.Mode,
+		Status:              string(execStatus),
+		Succeeded:           execErr == nil,
+		RepoVerified:        report.RepoVerified,
+		PlannedChangesCount: len(report.PlannedChanges),
+		RolledBack:          execStatus == updater.StatusRolledBack,
+		Detail:              detail,
+		Warnings:            sanitizeWarnings(report.Warnings, 32, 255),
+	}
+	if job.Mode == "apply" {
+		healthy := execStatus == updater.StatusCompleted
+		res.HealthyAfterPatch = &healthy
+	}
+	return res
 }
 
 func sanitizeSingleLine(raw string, maxRunes int) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
-		}
+		writeSafeRune(&b, r)
 	}
-	cleaned := strings.Join(strings.Fields(b.String()), " ")
-	if maxRunes > 0 {
-		runes := []rune(cleaned)
-		if len(runes) > maxRunes {
-			cleaned = string(runes[:maxRunes])
-		}
+	return truncateRunes(strings.Join(strings.Fields(b.String()), " "), maxRunes)
+}
+
+func writeSafeRune(b *strings.Builder, r rune) {
+	if r < 0x20 || r == 0x7f {
+		b.WriteByte(' ')
+		return
 	}
-	return cleaned
+	b.WriteRune(r)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return s
 }
 
 func sanitizeWarnings(raw []string, maxCount, maxRunes int) []string {

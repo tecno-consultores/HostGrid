@@ -15,9 +15,9 @@ linters:
     - noctx
   settings:
     cyclop:
-      max-complexity: 10
+      max-complexity: 5
     gocognit:
-      min-complexity: 18
+      min-complexity: 15
     gosec:
       confidence: medium
   exclusions:

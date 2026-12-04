@@ -26,27 +26,49 @@ type PackageItem struct {
 
 // CollectSBOM extracts installed packages from dpkg, rpm, or apk without running package managers mutatively.
 func CollectSBOM(ctx context.Context, env probe.Env) ([]PackageItem, error) {
-	if env.RootDir == "" {
-		env.RootDir = "/"
+	root := normalizeRoot(env.RootDir)
+	if pkgs, ok, err := tryCollectDpkg(root); ok {
+		return pkgs, err
 	}
-	dpkgPath := filepath.Join(env.RootDir, "var/lib/dpkg/status")
-	if f, err := os.Open(dpkgPath); err == nil {
-		defer f.Close()
-		return ParseDpkgStatus(f)
+	if pkgs, ok, err := tryCollectRPM(ctx, env); ok {
+		return pkgs, err
 	}
-
-	if env.LookPath != nil {
-		if rpmBin, err := env.LookPath("rpm"); err == nil {
-			return collectRPM(ctx, rpmBin)
-		}
-	}
-
-	apkPath := filepath.Join(env.RootDir, "lib/apk/db/installed")
-	if f, err := os.Open(apkPath); err == nil {
-		defer f.Close()
-		return ParseApkInstalled(f)
+	if pkgs, ok, err := tryCollectApk(root); ok {
+		return pkgs, err
 	}
 	return []PackageItem{}, nil
+}
+
+func tryCollectDpkg(root string) ([]PackageItem, bool, error) {
+	f, err := os.Open(filepath.Join(root, "var/lib/dpkg/status")) // #nosec G304 -- reading system dpkg status file
+	if err != nil {
+		return nil, false, nil
+	}
+	defer func() { _ = f.Close() }()
+	pkgs, parseErr := ParseDpkgStatus(f)
+	return pkgs, true, parseErr
+}
+
+func tryCollectRPM(ctx context.Context, env probe.Env) ([]PackageItem, bool, error) {
+	if env.LookPath == nil {
+		return nil, false, nil
+	}
+	rpmBin, err := env.LookPath("rpm")
+	if err != nil {
+		return nil, false, nil
+	}
+	pkgs, rpmErr := collectRPM(ctx, rpmBin)
+	return pkgs, true, rpmErr
+}
+
+func tryCollectApk(root string) ([]PackageItem, bool, error) {
+	f, err := os.Open(filepath.Join(root, "lib/apk/db/installed")) // #nosec G304 -- reading system apk db file
+	if err != nil {
+		return nil, false, nil
+	}
+	defer func() { _ = f.Close() }()
+	pkgs, parseErr := ParseApkInstalled(f)
+	return pkgs, true, parseErr
 }
 
 // ParseDpkgStatus parses /var/lib/dpkg/status stanzas and keeps only installed packages.
@@ -57,68 +79,58 @@ func ParseDpkgStatus(r io.Reader) ([]PackageItem, error) {
 	var packages []PackageItem
 	stanza := make(map[string]string)
 
-	flush := func() {
-		if len(stanza) == 0 {
-			return
-		}
-		if stanza["Status"] == "install ok installed" && stanza["Package"] != "" && stanza["Version"] != "" {
-			epoch, version := splitEpoch(stanza["Version"])
-			srcPkg := parseDpkgSource(stanza["Source"])
-			if srcPkg == "" {
-				srcPkg = stanza["Package"]
-			}
-			arch := stanza["Architecture"]
-			if arch == "" {
-				arch = "unknown"
-			}
-			packages = append(packages, PackageItem{
-				PackageManager: "dpkg",
-				Name:           stanza["Package"],
-				SourcePackage:  srcPkg,
-				Epoch:          epoch,
-				Version:        version,
-				Release:        "",
-				Arch:           arch,
-			})
-		}
-		stanza = make(map[string]string)
-	}
-
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {
-			flush()
+			packages = appendDpkgStanza(packages, stanza)
+			stanza = make(map[string]string)
 			continue
 		}
-		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		stanza[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		recordDpkgHeader(stanza, line)
 	}
-	flush()
-	if err := scanner.Err(); err != nil {
-		return nil, err
+	packages = appendDpkgStanza(packages, stanza)
+	return packages, scanner.Err()
+}
+
+func recordDpkgHeader(stanza map[string]string, line string) {
+	if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+		return
 	}
-	return packages, nil
+	k, v, ok := strings.Cut(line, ":")
+	if ok {
+		stanza[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+}
+
+func appendDpkgStanza(packages []PackageItem, stanza map[string]string) []PackageItem {
+	if stanza["Status"] != "install ok installed" || stanza["Package"] == "" || stanza["Version"] == "" {
+		return packages
+	}
+	epoch, version := splitEpoch(stanza["Version"])
+	srcPkg := defaultIfEmpty(parseDpkgSource(stanza["Source"]), stanza["Package"])
+	arch := defaultIfEmpty(stanza["Architecture"], "unknown")
+	return append(packages, PackageItem{
+		PackageManager: "dpkg",
+		Name:           stanza["Package"],
+		SourcePackage:  srcPkg,
+		Epoch:          epoch,
+		Version:        version,
+		Release:        "",
+		Arch:           arch,
+	})
+}
+
+func defaultIfEmpty(val, fallback string) string {
+	if val == "" {
+		return fallback
+	}
+	return val
 }
 
 func splitEpoch(rawVersion string) (string, string) {
-	if idx := strings.IndexByte(rawVersion, ':'); idx > 0 {
-		candidate := rawVersion[:idx]
-		allDigits := true
-		for i := 0; i < len(candidate); i++ {
-			if candidate[i] < '0' || candidate[i] > '9' {
-				allDigits = false
-				break
-			}
-		}
-		if allDigits {
-			return candidate, rawVersion[idx+1:]
-		}
+	idx := strings.IndexByte(rawVersion, ':')
+	if idx > 0 && isNumericDir(rawVersion[:idx]) {
+		return rawVersion[:idx], rawVersion[idx+1:]
 	}
 	return "", rawVersion
 }
@@ -132,12 +144,8 @@ func parseDpkgSource(raw string) string {
 }
 
 func collectRPM(ctx context.Context, rpmBin string) ([]PackageItem, error) {
-	// Explicit argument slice — never invoke a shell.
-	cmd := exec.CommandContext(
-		ctx,
-		rpmBin,
-		"-qa",
-		"--qf",
+	cmd := exec.CommandContext( // #nosec G204 -- rpm binary resolved via LookPath with fixed query args
+		ctx, rpmBin, "-qa", "--qf",
 		"%{NAME}\t%{SOURCERPM}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n",
 	)
 	out, err := cmd.Output()
@@ -152,48 +160,44 @@ func ParseRPMOutput(r io.Reader) ([]PackageItem, error) {
 	scanner := bufio.NewScanner(r)
 	var packages []PackageItem
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+		if item, ok := parseRPMLine(scanner.Text()); ok {
+			packages = append(packages, item)
 		}
-		fields := strings.Split(line, "\t")
-		if len(fields) < 6 {
-			continue
-		}
-		name := strings.TrimSpace(fields[0])
-		if name == "" || name == "gpg-pubkey" {
-			continue
-		}
-		srcPkg := cleanSourceRPM(fields[1], name)
-		epoch := strings.TrimSpace(fields[2])
-		if epoch == "(none)" {
-			epoch = ""
-		}
-		version := strings.TrimSpace(fields[3])
-		release := strings.TrimSpace(fields[4])
-		arch := strings.TrimSpace(fields[5])
-		if arch == "(none)" || arch == "" {
-			arch = "unknown"
-		}
-		packages = append(packages, PackageItem{
-			PackageManager: "rpm",
-			Name:           name,
-			SourcePackage:  srcPkg,
-			Epoch:          epoch,
-			Version:        version,
-			Release:        release,
-			Arch:           arch,
-		})
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
+	return packages, scanner.Err()
+}
+
+func parseRPMLine(raw string) (PackageItem, bool) {
+	fields := strings.Split(strings.TrimSpace(raw), "\t")
+	if len(fields) < 6 {
+		return PackageItem{}, false
 	}
-	return packages, nil
+	name := strings.TrimSpace(fields[0])
+	if name == "" || name == "gpg-pubkey" {
+		return PackageItem{}, false
+	}
+	return PackageItem{
+		PackageManager: "rpm",
+		Name:           name,
+		SourcePackage:  cleanSourceRPM(fields[1], name),
+		Epoch:          stripRPMNone(fields[2], ""),
+		Version:        strings.TrimSpace(fields[3]),
+		Release:        strings.TrimSpace(fields[4]),
+		Arch:           stripRPMNone(fields[5], "unknown"),
+	}, true
+}
+
+func stripRPMNone(val, fallback string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || trimmed == "(none)" {
+		return fallback
+	}
+	return trimmed
 }
 
 func cleanSourceRPM(srcRPM, fallbackName string) string {
-	trimmed := strings.TrimSpace(srcRPM)
-	if trimmed == "" || trimmed == "(none)" {
+	trimmed := stripRPMNone(srcRPM, "")
+	if trimmed == "" {
 		return fallbackName
 	}
 	trimmed = strings.TrimSuffix(trimmed, ".src.rpm")
@@ -208,42 +212,45 @@ func cleanSourceRPM(srcRPM, fallbackName string) string {
 func ParseApkInstalled(r io.Reader) ([]PackageItem, error) {
 	scanner := bufio.NewScanner(r)
 	var packages []PackageItem
-	cur := PackageItem{PackageManager: "apk", Arch: "unknown"}
-
-	flush := func() {
-		if cur.Name != "" && cur.Version != "" {
-			if cur.SourcePackage == "" {
-				cur.SourcePackage = cur.Name
-			}
-			packages = append(packages, cur)
-		}
-		cur = PackageItem{PackageManager: "apk", Arch: "unknown"}
-	}
+	cur := newApkItem()
 
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {
-			flush()
+			packages = appendApkItem(packages, cur)
+			cur = newApkItem()
 			continue
 		}
-		if len(line) < 2 || line[1] != ':' {
-			continue
-		}
-		val := strings.TrimSpace(line[2:])
-		switch line[0] {
-		case 'P':
-			cur.Name = val
-		case 'V':
-			cur.Version = val
-		case 'A':
-			cur.Arch = val
-		case 'o':
-			cur.SourcePackage = val
-		}
+		applyApkField(&cur, line)
 	}
-	flush()
-	if err := scanner.Err(); err != nil {
-		return nil, err
+	packages = appendApkItem(packages, cur)
+	return packages, scanner.Err()
+}
+
+func newApkItem() PackageItem {
+	return PackageItem{PackageManager: "apk", Arch: "unknown"}
+}
+
+func appendApkItem(packages []PackageItem, cur PackageItem) []PackageItem {
+	if cur.Name == "" || cur.Version == "" {
+		return packages
 	}
-	return packages, nil
+	cur.SourcePackage = defaultIfEmpty(cur.SourcePackage, cur.Name)
+	return append(packages, cur)
+}
+
+var apkFieldSetters = map[byte]func(*PackageItem, string){
+	'P': func(cur *PackageItem, val string) { cur.Name = val },
+	'V': func(cur *PackageItem, val string) { cur.Version = val },
+	'A': func(cur *PackageItem, val string) { cur.Arch = val },
+	'o': func(cur *PackageItem, val string) { cur.SourcePackage = val },
+}
+
+func applyApkField(cur *PackageItem, line string) {
+	if len(line) < 2 || line[1] != ':' {
+		return
+	}
+	if set, ok := apkFieldSetters[line[0]]; ok {
+		set(cur, strings.TrimSpace(line[2:]))
+	}
 }

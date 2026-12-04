@@ -39,77 +39,109 @@ var (
 
 // CollectNetwork inspects active listening sockets using ss -> netstat -> /proc/net/tcp fallback.
 func CollectNetwork(ctx context.Context, env probe.Env) NetworkPayload {
-	if env.RootDir == "" {
-		env.RootDir = "/"
+	root := normalizeRoot(env.RootDir)
+	if sockets, ok := tryCollectNetworkCLI(ctx, env); ok {
+		return NetworkPayload{ListeningSockets: sockets}
 	}
-	if env.LookPath != nil {
-		if ssBin, err := env.LookPath("ss"); err == nil {
-			// Omit -H so legacy iproute2 (Debian 8 / CentOS 7) works; ParseSSOutput skips headers.
-			cmd := exec.CommandContext(ctx, ssBin, "-tulnp")
-			if out, runErr := cmd.Output(); runErr == nil {
-				return NetworkPayload{ListeningSockets: ParseSSOutput(bytes.NewReader(out))}
-			}
-		}
-		if netstatBin, err := env.LookPath("netstat"); err == nil {
-			cmd := exec.CommandContext(ctx, netstatBin, "-tulnp")
-			if out, runErr := cmd.Output(); runErr == nil {
-				return NetworkPayload{ListeningSockets: ParseNetstatOutput(bytes.NewReader(out))}
-			}
-		}
-	}
-
-	var sockets []ListeningSocket
-	if f, err := os.Open(filepath.Join(env.RootDir, "proc/net/tcp")); err == nil {
-		sockets = append(sockets, ParseProcNetTCP(f, "tcp")...)
-		_ = f.Close()
-	}
-	if f6, err := os.Open(filepath.Join(env.RootDir, "proc/net/tcp6")); err == nil {
-		sockets = append(sockets, ParseProcNetTCP(f6, "tcp6")...)
-		_ = f6.Close()
-	}
-	if sockets == nil {
-		sockets = []ListeningSocket{}
-	}
-	return NetworkPayload{ListeningSockets: sockets}
+	return NetworkPayload{ListeningSockets: collectProcNetSockets(root)}
 }
 
-// ParseSSOutput parses output from `ss -tulnpH`.
+func tryCollectNetworkCLI(ctx context.Context, env probe.Env) ([]ListeningSocket, bool) {
+	if env.LookPath == nil {
+		return nil, false
+	}
+	if out, ok := runNetCmd(ctx, env.LookPath, "ss", "-tulnp"); ok {
+		return ParseSSOutput(bytes.NewReader(out)), true
+	}
+	if out, ok := runNetCmd(ctx, env.LookPath, "netstat", "-tulnp"); ok {
+		return ParseNetstatOutput(bytes.NewReader(out)), true
+	}
+	return nil, false
+}
+
+func runNetCmd(
+	ctx context.Context,
+	lookPath func(string) (string, error),
+	name string,
+	args ...string,
+) ([]byte, bool) {
+	bin, err := lookPath(name)
+	if err != nil {
+		return nil, false
+	}
+	out, err := exec.CommandContext(ctx, bin, args...).Output() // #nosec G204 -- ss/netstat resolved via LookPath with fixed args
+	return out, err == nil
+}
+
+func collectProcNetSockets(root string) []ListeningSocket {
+	sockets := []ListeningSocket{}
+	for _, spec := range []struct{ rel, proto string }{
+		{"proc/net/tcp", "tcp"},
+		{"proc/net/tcp6", "tcp6"},
+	} {
+		sockets = append(sockets, readProcNetFile(filepath.Join(root, spec.rel), spec.proto)...)
+	}
+	return sockets
+}
+
+func readProcNetFile(path, proto string) []ListeningSocket {
+	f, err := os.Open(path) // #nosec G304 -- fixed /proc/net/tcp* path under validated rootDir
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	return ParseProcNetTCP(f, proto)
+}
+
+// ParseSSOutput parses output from `ss -tulnp`.
 func ParseSSOutput(r io.Reader) []ListeningSocket {
 	scanner := bufio.NewScanner(r)
 	sockets := []ListeningSocket{}
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 5 {
-			continue
+		if sock, ok := parseSSLine(scanner.Text()); ok {
+			sockets = append(sockets, sock)
 		}
-		proto := normalizeProto(fields[0])
-		if proto == "" {
-			continue
-		}
-		addr, port, ok := splitHostPort(fields[4])
-		if !ok {
-			continue
-		}
-		var proc string
-		var pidPtr *int
-		if len(fields) >= 7 {
-			rest := strings.Join(fields[6:], " ")
-			if m := ssProcRe.FindStringSubmatch(rest); len(m) == 3 {
-				proc = m[1]
-				if pidVal, err := strconv.Atoi(m[2]); err == nil {
-					pidPtr = &pidVal
-				}
-			}
-		}
-		sockets = append(sockets, ListeningSocket{
-			Proto:     proto,
-			LocalAddr: addr,
-			Port:      port,
-			Process:   proc,
-			PID:       pidPtr,
-		})
 	}
 	return sockets
+}
+
+func parseSSLine(line string) (ListeningSocket, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 {
+		return ListeningSocket{}, false
+	}
+	proto := normalizeProto(fields[0])
+	addr, port, ok := splitHostPort(fields[4])
+	if proto == "" || !ok {
+		return ListeningSocket{}, false
+	}
+	proc, pidPtr := extractSSProcess(fields)
+	return ListeningSocket{
+		Proto:     proto,
+		LocalAddr: addr,
+		Port:      port,
+		Process:   proc,
+		PID:       pidPtr,
+	}, true
+}
+
+func extractSSProcess(fields []string) (string, *int) {
+	if len(fields) < 7 {
+		return "", nil
+	}
+	m := ssProcRe.FindStringSubmatch(strings.Join(fields[6:], " "))
+	if len(m) != 3 {
+		return "", nil
+	}
+	return m[1], parseOptionalInt(m[2])
+}
+
+func parseOptionalInt(raw string) *int {
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return nil
+	}
+	return &v
 }
 
 // ParseNetstatOutput parses output from `netstat -tulnp`.
@@ -117,74 +149,80 @@ func ParseNetstatOutput(r io.Reader) []ListeningSocket {
 	scanner := bufio.NewScanner(r)
 	sockets := []ListeningSocket{}
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 6 {
-			continue
+		if sock, ok := parseNetstatLine(scanner.Text()); ok {
+			sockets = append(sockets, sock)
 		}
-		proto := normalizeProto(fields[0])
-		if proto == "" {
-			continue
-		}
-		addr, port, ok := splitHostPort(fields[3])
-		if !ok {
-			continue
-		}
-		var proc string
-		var pidPtr *int
-		for _, candidate := range fields[5:] {
-			if m := netstatProcRe.FindStringSubmatch(candidate); len(m) == 3 {
-				if pidVal, err := strconv.Atoi(m[1]); err == nil {
-					pidPtr = &pidVal
-				}
-				proc = strings.TrimRight(m[2], ":")
-				break
-			}
-		}
-		sockets = append(sockets, ListeningSocket{
-			Proto:     proto,
-			LocalAddr: addr,
-			Port:      port,
-			Process:   proc,
-			PID:       pidPtr,
-		})
 	}
 	return sockets
+}
+
+func parseNetstatLine(line string) (ListeningSocket, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 6 {
+		return ListeningSocket{}, false
+	}
+	proto := normalizeProto(fields[0])
+	addr, port, ok := splitHostPort(fields[3])
+	if proto == "" || !ok {
+		return ListeningSocket{}, false
+	}
+	proc, pidPtr := extractNetstatProcess(fields[5:])
+	return ListeningSocket{
+		Proto:     proto,
+		LocalAddr: addr,
+		Port:      port,
+		Process:   proc,
+		PID:       pidPtr,
+	}, true
+}
+
+func extractNetstatProcess(candidates []string) (string, *int) {
+	for _, candidate := range candidates {
+		if m := netstatProcRe.FindStringSubmatch(candidate); len(m) == 3 {
+			return strings.TrimRight(m[2], ":"), parseOptionalInt(m[1])
+		}
+	}
+	return "", nil
 }
 
 // ParseProcNetTCP decodes Linux /proc/net/tcp and /proc/net/tcp6 LISTEN (0A) sockets.
 func ParseProcNetTCP(r io.Reader, proto string) []ListeningSocket {
 	scanner := bufio.NewScanner(r)
 	sockets := []ListeningSocket{}
-	first := true
+	if !scanner.Scan() {
+		return sockets
+	}
 	for scanner.Scan() {
-		if first {
-			first = false
-			continue
+		if sock, ok := parseProcNetTCPLine(scanner.Text(), proto); ok {
+			sockets = append(sockets, sock)
 		}
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 4 || fields[3] != "0A" {
-			continue
-		}
-		parts := strings.SplitN(fields[1], ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		port64, err := strconv.ParseInt(parts[1], 16, 32)
-		if err != nil {
-			continue
-		}
-		ipStr, ok := decodeProcHexIP(parts[0])
-		if !ok {
-			continue
-		}
-		sockets = append(sockets, ListeningSocket{
-			Proto:     proto,
-			LocalAddr: ipStr,
-			Port:      int(port64),
-			Process:   "",
-		})
 	}
 	return sockets
+}
+
+func parseProcNetTCPLine(line, proto string) (ListeningSocket, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 4 || fields[3] != "0A" {
+		return ListeningSocket{}, false
+	}
+	ipStr, port, ok := parseProcEndpoint(fields[1])
+	if !ok {
+		return ListeningSocket{}, false
+	}
+	return ListeningSocket{Proto: proto, LocalAddr: ipStr, Port: port}, true
+}
+
+func parseProcEndpoint(raw string) (string, int, bool) {
+	hexIP, hexPort, ok := strings.Cut(raw, ":")
+	if !ok {
+		return "", 0, false
+	}
+	port64, err := strconv.ParseInt(hexPort, 16, 32)
+	ipStr, ipOK := decodeProcHexIP(hexIP)
+	if err != nil || !ipOK {
+		return "", 0, false
+	}
+	return ipStr, int(port64), true
 }
 
 func decodeProcHexIP(hexAddr string) (string, bool) {
@@ -196,23 +234,25 @@ func decodeProcHexIP(hexAddr string) (string, bool) {
 		return fmt.Sprintf("%d.%d.%d.%d", raw[3], raw[2], raw[1], raw[0]), true
 	}
 	if len(raw) == 16 {
-		ip := make(net.IP, 16)
-		for word := 0; word < 4; word++ {
-			base := word * 4
-			ip[base] = raw[base+3]
-			ip[base+1] = raw[base+2]
-			ip[base+2] = raw[base+1]
-			ip[base+3] = raw[base]
-		}
-		return ip.String(), true
+		return decodeProcIPv6(raw), true
 	}
 	return "", false
 }
 
+func decodeProcIPv6(raw []byte) string {
+	ip := make(net.IP, 16)
+	for word := 0; word < 4; word++ {
+		base := word * 4
+		ip[base], ip[base+1], ip[base+2], ip[base+3] = raw[base+3], raw[base+2], raw[base+1], raw[base]
+	}
+	return ip.String()
+}
+
 func normalizeProto(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch lower {
 	case "tcp", "tcp6", "udp", "udp6":
-		return strings.ToLower(strings.TrimSpace(raw))
+		return lower
 	default:
 		return ""
 	}
@@ -223,19 +263,20 @@ func splitHostPort(endpoint string) (string, int, bool) {
 	if idx < 0 {
 		return "", 0, false
 	}
-	addr := strings.TrimSpace(endpoint[:idx])
-	portStr := strings.TrimSpace(endpoint[idx+1:])
-	port, err := strconv.Atoi(portStr)
+	port, err := strconv.Atoi(strings.TrimSpace(endpoint[idx+1:]))
 	if err != nil || port < 0 || port > 65535 {
 		return "", 0, false
 	}
-	addr = strings.TrimPrefix(addr, "[")
-	addr = strings.TrimSuffix(addr, "]")
-	if pct := strings.IndexByte(addr, '%'); pct >= 0 {
-		addr = addr[:pct]
+	return cleanEndpointAddr(endpoint[:idx]), port, true
+}
+
+func cleanEndpointAddr(raw string) string {
+	addr := strings.Trim(strings.TrimSpace(raw), "[]")
+	if before, _, found := strings.Cut(addr, "%"); found {
+		addr = before
 	}
 	if addr == "*" || addr == "" {
-		addr = "0.0.0.0"
+		return "0.0.0.0"
 	}
-	return addr, port, true
+	return addr
 }

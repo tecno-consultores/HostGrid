@@ -53,7 +53,7 @@ func TestNewClientUsesEnvironmentProxyByDefault(t *testing.T) {
 		t.Fatalf("expected hardened cloned transport timeouts, got TLSHandshakeTimeout=%v IdleConnTimeout=%v", tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, "https://control.internal:8443/api/v1/snapshots", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://control.internal:8443/api/v1/snapshots", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestNewClientUsesEnvironmentProxyByDefault(t *testing.T) {
 		t.Fatalf("expected env proxy https://env-relay.dmz:8443, got %v", gotProxy)
 	}
 
-	bypassReq, err := http.NewRequest(http.MethodGet, "https://bypass.internal:8443/healthz", nil)
+	bypassReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://bypass.internal:8443/healthz", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestNewClientExplicitProxyURLOverridesEnvAndRoutesTraffic(t *testing.T) {
 			t.Fatalf("NewClient(%q) failed: %v", proxyRaw, err)
 		}
 		tr := client.HTTPClient.Transport.(*http.Transport)
-		req, _ := http.NewRequest(http.MethodGet, "https://control.internal:8443/api/v1/bundles/lynis/latest/manifest", nil)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://control.internal:8443/api/v1/bundles/lynis/latest/manifest", nil)
 		gotProxy, err := tr.Proxy(req)
 		if err != nil {
 			t.Fatalf("tr.Proxy failed for %q: %v", proxyRaw, err)
@@ -184,31 +184,32 @@ func TestNewClientTLS13MTLSOverHTTPConnectProxy(t *testing.T) {
 			return
 		}
 		connectCount.Add(1)
-		destConn, err := net.DialTimeout("tcp", r.Host, 5*time.Second)
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		destConn, err := dialer.DialContext(r.Context(), "tcp", r.Host)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
-			destConn.Close()
+			_ = destConn.Close()
 			http.Error(w, "hijacking not supported", http.StatusInternalServerError)
 			return
 		}
 		clientConn, _, err := hijacker.Hijack()
 		if err != nil {
-			destConn.Close()
+			_ = destConn.Close()
 			return
 		}
 		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		go func() {
-			defer destConn.Close()
-			defer clientConn.Close()
+			defer func() { _ = destConn.Close() }()
+			defer func() { _ = clientConn.Close() }()
 			_, _ = io.Copy(destConn, clientConn)
 		}()
 		go func() {
-			defer destConn.Close()
-			defer clientConn.Close()
+			defer func() { _ = destConn.Close() }()
+			defer func() { _ = clientConn.Close() }()
 			_, _ = io.Copy(clientConn, destConn)
 		}()
 	}))

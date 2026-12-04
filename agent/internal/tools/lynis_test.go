@@ -144,6 +144,21 @@ func TestInstallVerifiedBundleAndRunIsolatedLynis(t *testing.T) {
 		t.Fatalf("expected FindLatestInstalledTool=%q, got %q", installedDir, found)
 	}
 
+	// Tampering with the lynis binary itself (even if .hostgrid-sha256 is untouched) must fail cache & lookup!
+	if err := os.WriteFile(filepath.Join(installedDir, "lynis"), []byte("#!/bin/sh\necho pwned\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, hitBinTamper, err := tools.ResolveCachedBundle(manifest, pubB64, toolsDir); err != nil || hitBinTamper {
+		t.Fatalf("expected ResolveCachedBundle miss on tampered binary, got hit=%v err=%v", hitBinTamper, err)
+	}
+	if found := tools.FindLatestInstalledTool(toolsDir, "lynis"); found != "" {
+		t.Fatalf("expected FindLatestInstalledTool to reject tampered binary, got %q", found)
+	}
+	// Reinstall cleanly before RunIsolatedLynis
+	if _, err := tools.InstallVerifiedBundle(manifest, pubB64, bytes.NewReader(archive), toolsDir); err != nil {
+		t.Fatalf("reinstall after binary tamper failed: %v", err)
+	}
+
 	payload, err := tools.RunIsolatedLynis(context.Background(), installedDir)
 	if err != nil {
 		t.Fatalf("RunIsolatedLynis failed: %v", err)

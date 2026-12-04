@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/tecno-consultores/HostGrid/agent/internal/probe"
 )
@@ -23,88 +25,230 @@ type ServiceItem struct {
 // ReposPayload matches SPEC.md section 4.5 repository status schema.
 type ReposPayload struct {
 	AccessOK          *bool    `json:"access_ok"`
+	GPGVerified       *bool    `json:"gpg_verified,omitempty"`
 	ConfiguredSources []string `json:"configured_sources"`
 	CheckDetail       string   `json:"check_detail"`
 }
 
-var sysctlKeys = []string{
-	"net.ipv4.ip_forward",
-	"kernel.kptr_restrict",
-	"kernel.randomize_va_space",
-	"net.ipv4.conf.all.rp_filter",
-	"net.ipv4.tcp_syncookies",
-	"fs.protected_symlinks",
-	"fs.protected_hardlinks",
-}
+const (
+	maxRepoFileBytes    = 4 << 20 // 4 MiB safety cap per repo config file
+	serviceProbeTimeout = 5 * time.Second
+)
 
-// CollectServices enumerates active services adapting to systemd or SysVinit.
-func CollectServices(ctx context.Context, env probe.Env, initSystem string) []ServiceItem {
-	if env.RootDir == "" {
-		env.RootDir = "/"
+var (
+	sysctlKeys = []string{
+		"net.ipv4.ip_forward",
+		"kernel.kptr_restrict",
+		"kernel.randomize_va_space",
+		"net.ipv4.conf.all.rp_filter",
+		"net.ipv4.tcp_syncookies",
+		"fs.protected_symlinks",
+		"fs.protected_hardlinks",
 	}
-	if initSystem == "systemd" && env.LookPath != nil {
-		if scBin, err := env.LookPath("systemctl"); err == nil {
-			cmd := exec.CommandContext(
-				ctx,
-				scBin,
-				"list-units",
-				"--type=service",
-				"--state=running",
-				"--no-pager",
-				"--no-legend",
-			)
-			if out, runErr := cmd.Output(); runErr == nil {
-				return parseSystemctlUnits(out)
-			}
+	aptTrustedYesRe  = regexp.MustCompile(`(?i)\btrusted\s*[:=]\s*(yes|true|1)\b`)
+	rpmGPGCheckOffRe = regexp.MustCompile(`(?i)^\s*(repo_)?gpgcheck\s*=\s*(0|false|no)\s*$`)
+	deb822SignedByRe = regexp.MustCompile(`(?i)^\s*signed-by\s*:\s*\S+`)
+	safeServiceRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$`)
+)
+
+// CollectServices enumerates active services adapting to systemd, OpenRC, or SysVinit.
+func CollectServices(ctx context.Context, env probe.Env, initSystem string) []ServiceItem {
+	root := normalizeRoot(env.RootDir)
+	env.RootDir = root
+	if initSystem == "systemd" {
+		if svcs, ok := collectSystemdServices(ctx, env); ok {
+			return svcs
 		}
 	}
+	return collectInitDServices(ctx, env, initSystem)
+}
 
+func normalizeRoot(root string) string {
+	if root == "" {
+		return "/"
+	}
+	return root
+}
+
+func collectSystemdServices(ctx context.Context, env probe.Env) ([]ServiceItem, bool) {
+	if env.LookPath == nil {
+		return nil, false
+	}
+	scBin, err := env.LookPath("systemctl")
+	if err != nil {
+		return nil, false
+	}
+	cmd := exec.CommandContext( // #nosec G204 -- systemctl resolved via LookPath with fixed args
+		ctx, scBin, "list-units", "--type=service", "--state=running", "--no-pager", "--no-legend",
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+	return ParseSystemctlUnits(out), true
+}
+
+func collectInitDServices(ctx context.Context, env probe.Env, initSystem string) []ServiceItem {
 	initDir := filepath.Join(env.RootDir, "etc/init.d")
 	entries, err := os.ReadDir(initDir)
 	if err != nil {
 		return []ServiceItem{}
 	}
-	services := []ServiceItem{}
+	services := make([]ServiceItem, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || strings.HasPrefix(name, ".") || name == "README" {
+		if isIgnoredInitEntry(entry, name) {
 			continue
 		}
+		state := probeInitServiceState(ctx, env, initSystem, initDir, name)
 		services = append(services, ServiceItem{
 			Name:       name,
-			State:      "configured",
+			State:      state,
 			InitSystem: initSystem,
 		})
 	}
 	return services
 }
 
-func parseSystemctlUnits(out []byte) []ServiceItem {
+func isIgnoredInitEntry(entry os.DirEntry, name string) bool {
+	return entry.IsDir() || strings.HasPrefix(name, ".") || name == "README" || !safeServiceRe.MatchString(name)
+}
+
+func probeInitServiceState(
+	ctx context.Context,
+	env probe.Env,
+	initSystem, initDir, name string,
+) string {
+	scriptPath := filepath.Join(initDir, name)
+	if info, err := os.Stat(scriptPath); err == nil && info.Mode()&0o111 != 0 {
+		return runStatusCommand(ctx, scriptPath, "status")
+	}
+	if bin, args, ok := resolveServiceManagerCmd(env, initSystem, name); ok {
+		return runStatusCommand(ctx, bin, args...)
+	}
+	return probeProcServiceState(env.RootDir, name)
+}
+
+func lookupFirstBinary(lookPath func(string) (string, error), names []string) (string, bool) {
+	for _, binName := range names {
+		if bin, err := lookPath(binName); err == nil && bin != "" {
+			return bin, true
+		}
+	}
+	return "", false
+}
+
+func resolveServiceManagerCmd(env probe.Env, initSystem, name string) (string, []string, bool) {
+	if env.RootDir != "/" || env.LookPath == nil {
+		return "", nil, false
+	}
+	bin, ok := lookupFirstBinary(env.LookPath, serviceManagerCandidates(initSystem))
+	if !ok {
+		return "", nil, false
+	}
+	return bin, []string{name, "status"}, true
+}
+
+func serviceManagerCandidates(initSystem string) []string {
+	if initSystem == "openrc" {
+		return []string{"rc-service", "service"}
+	}
+	return []string{"service"}
+}
+
+func runStatusCommand(ctx context.Context, binary string, args ...string) string {
+	probeCtx, cancel := context.WithTimeout(ctx, serviceProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, binary, args...) // #nosec G204 -- validated init.d script or service/rc-service binary
+	if err := cmd.Run(); err == nil {
+		return "running"
+	}
+	return "stopped"
+}
+
+func probeProcServiceState(rootDir, name string) string {
+	entries, err := os.ReadDir(filepath.Join(rootDir, "proc"))
+	if err != nil {
+		return "stopped"
+	}
+	for _, entry := range entries {
+		if isProcEntryMatchingService(rootDir, entry, name) {
+			return "running"
+		}
+	}
+	return "stopped"
+}
+
+func isProcEntryMatchingService(rootDir string, entry os.DirEntry, name string) bool {
+	if !entry.IsDir() || !isNumericDir(entry.Name()) {
+		return false
+	}
+	return procMatchesService(filepath.Join(rootDir, "proc", entry.Name()), name)
+}
+
+func isNumericDir(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func procMatchesService(pidDir, name string) bool {
+	commRaw, err := os.ReadFile(filepath.Join(pidDir, "comm")) // #nosec G304 -- reading /proc/<pid>/comm
+	if err == nil && strings.TrimSpace(string(commRaw)) == name {
+		return true
+	}
+	return false
+}
+
+func isSystemctlGlyph(token string) bool {
+	switch token {
+	case "●", "*", "×", "○":
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseSystemctlUnits parses `systemctl list-units` lines, tolerating leading status bullets (●).
+func ParseSystemctlUnits(out []byte) []ServiceItem {
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	items := []ServiceItem{}
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 4 {
-			continue
+		if item, ok := parseSystemctlLine(scanner.Text()); ok {
+			items = append(items, item)
 		}
-		items = append(items, ServiceItem{
-			Name:       strings.TrimSuffix(fields[0], ".service"),
-			State:      fields[3],
-			InitSystem: "systemd",
-		})
 	}
 	return items
 }
 
+func parseSystemctlLine(line string) (ServiceItem, bool) {
+	fields := strings.Fields(line)
+	if len(fields) > 0 && isSystemctlGlyph(fields[0]) {
+		fields = fields[1:]
+	}
+	if len(fields) < 4 {
+		return ServiceItem{}, false
+	}
+	return ServiceItem{
+		Name:       strings.TrimSuffix(fields[0], ".service"),
+		State:      fields[3],
+		InitSystem: "systemd",
+	}, true
+}
+
 // CollectSysctl reads selected hardening parameters directly from /proc/sys.
 func CollectSysctl(env probe.Env) map[string]string {
-	if env.RootDir == "" {
-		env.RootDir = "/"
-	}
+	root := normalizeRoot(env.RootDir)
 	values := make(map[string]string)
 	for _, key := range sysctlKeys {
 		relPath := filepath.Join("proc/sys", strings.ReplaceAll(key, ".", "/"))
-		raw, err := os.ReadFile(filepath.Join(env.RootDir, relPath))
+		raw, err := os.ReadFile(filepath.Join(root, relPath)) // #nosec G304 -- fixed allowlisted sysctl keys under /proc/sys
 		if err != nil {
 			continue
 		}
@@ -113,94 +257,262 @@ func CollectSysctl(env probe.Env) map[string]string {
 	return values
 }
 
-// CollectRepos inspects configured APT/YUM/APK repository files without mutating host state.
+// CollectRepos inspects configured APT/YUM/DNF/Zypper/APK repository files and GPG policy read-only.
 func CollectRepos(env probe.Env) ReposPayload {
-	if env.RootDir == "" {
-		env.RootDir = "/"
-	}
-	sources := []string{}
-	sources = append(sources, readNonCommentLines(filepath.Join(env.RootDir, "etc/apt/sources.list"))...)
-
-	aptDir := filepath.Join(env.RootDir, "etc/apt/sources.list.d")
-	if entries, err := os.ReadDir(aptDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-				continue
-			}
-			fullPath := filepath.Join(aptDir, e.Name())
-			switch {
-			case strings.HasSuffix(e.Name(), ".list"):
-				sources = append(sources, readNonCommentLines(fullPath)...)
-			case strings.HasSuffix(e.Name(), ".sources"):
-				sources = append(sources, readDeb822SourcesFile(fullPath)...)
-			}
-		}
-	}
-
-	yumDir := filepath.Join(env.RootDir, "etc/yum.repos.d")
-	if entries, err := os.ReadDir(yumDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".repo") {
-				for _, line := range readNonCommentLines(filepath.Join(yumDir, e.Name())) {
-					if strings.HasPrefix(line, "baseurl=") || strings.HasPrefix(line, "mirrorlist=") {
-						sources = append(sources, line)
-					}
-				}
-			}
-		}
-	}
-
-	sources = append(sources, readNonCommentLines(filepath.Join(env.RootDir, "etc/apk/repositories"))...)
+	root := normalizeRoot(env.RootDir)
+	sources := gatherAllRepoSources(root)
 	if len(sources) == 0 {
 		ok := false
+		gpg := false
 		return ReposPayload{
 			AccessOK:          &ok,
+			GPGVerified:       &gpg,
 			ConfiguredSources: []string{},
 			CheckDetail:       "no_repositories_configured",
 		}
 	}
+	gpgOK := HasTrustedKeyring(root) && !HasUnsignedRepoDirective(root)
 	return ReposPayload{
 		AccessOK:          nil,
+		GPGVerified:       &gpgOK,
 		ConfiguredSources: sources,
 		CheckDetail:       "configured_sources_detected_offline",
 	}
 }
 
-func readNonCommentLines(path string) []string {
-	f, err := os.Open(path)
+func gatherAllRepoSources(root string) []string {
+	sources := []string{}
+	sources = append(sources, collectAptSources(root)...)
+	sources = append(sources, collectIniRepoDir(filepath.Join(root, "etc/yum.repos.d"))...)
+	sources = append(sources, collectIniRepoDir(filepath.Join(root, "etc/zypp/repos.d"))...)
+	sources = append(sources, readNonCommentLines(filepath.Join(root, "etc/apk/repositories"))...)
+	return sources
+}
+
+func collectAptSources(root string) []string {
+	sources := readNonCommentLines(filepath.Join(root, "etc/apt/sources.list"))
+	aptDir := filepath.Join(root, "etc/apt/sources.list.d")
+	entries, err := os.ReadDir(aptDir)
+	if err != nil {
+		return sources
+	}
+	for _, e := range entries {
+		sources = append(sources, readAptDirEntry(aptDir, e)...)
+	}
+	return sources
+}
+
+func readAptDirEntry(aptDir string, e os.DirEntry) []string {
+	if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		return nil
+	}
+	fullPath := filepath.Join(aptDir, e.Name())
+	if strings.HasSuffix(e.Name(), ".list") {
+		return readNonCommentLines(fullPath)
+	}
+	if strings.HasSuffix(e.Name(), ".sources") {
+		return readDeb822SourcesFile(fullPath)
+	}
+	return nil
+}
+
+func collectIniRepoDir(dir string) []string {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
-	var lines []string
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		trimmed := strings.TrimSpace(scanner.Text())
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".repo") {
 			continue
 		}
-		lines = append(lines, trimmed)
+		out = append(out, extractIniRepoURLs(filepath.Join(dir, e.Name()))...)
+	}
+	return out
+}
+
+func extractIniRepoURLs(path string) []string {
+	var out []string
+	for _, line := range readNonCommentLines(path) {
+		if isIniRepoURL(line) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func isIniRepoURL(line string) bool {
+	lower := strings.ToLower(line)
+	return strings.HasPrefix(lower, "baseurl=") ||
+		strings.HasPrefix(lower, "mirrorlist=") ||
+		strings.HasPrefix(lower, "metalink=")
+}
+
+// HasTrustedKeyring checks for local GPG keyrings or inline DEB822 Signed-By blocks.
+func HasTrustedKeyring(rootDir string) bool {
+	if hasTrustedKeyringFile(rootDir) {
+		return true
+	}
+	if hasTrustedKeyringDirEntry(rootDir) {
+		return true
+	}
+	return hasInlineDeb822SignedBy(rootDir)
+}
+
+func hasTrustedKeyringFile(rootDir string) bool {
+	info, err := os.Stat(filepath.Join(rootDir, "etc/apt/trusted.gpg"))
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func hasTrustedKeyringDirEntry(rootDir string) bool {
+	dirs := []string{
+		"etc/apt/trusted.gpg.d",
+		"usr/share/keyrings",
+		"etc/pki/rpm-gpg",
+		"etc/apk/keys",
+		"usr/lib/rpm/gnupg/keys",
+	}
+	for _, rel := range dirs {
+		if dirHasVisibleFile(filepath.Join(rootDir, rel)) {
+			return true
+		}
+	}
+	return false
+}
+
+func dirHasVisibleFile(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func dirHasMatchingFile(dir string, filter func(os.DirEntry) bool, re *regexp.Regexp) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if filter(e) && fileMatchesLinePattern(filepath.Join(dir, e.Name()), re) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeb822SourcesEntry(e os.DirEntry) bool {
+	return !e.IsDir() && !strings.HasPrefix(e.Name(), ".") && strings.HasSuffix(e.Name(), ".sources")
+}
+
+func isIniRepoEntry(e os.DirEntry) bool {
+	return !e.IsDir() && strings.HasSuffix(e.Name(), ".repo")
+}
+
+func hasInlineDeb822SignedBy(rootDir string) bool {
+	return dirHasMatchingFile(filepath.Join(rootDir, "etc/apt/sources.list.d"), isDeb822SourcesEntry, deb822SignedByRe)
+}
+
+// HasUnsignedRepoDirective returns true if any APT, YUM/DNF, or Zypper config disables GPG verification.
+func HasUnsignedRepoDirective(rootDir string) bool {
+	if hasUnsignedAptConfig(rootDir) {
+		return true
+	}
+	if hasUnsignedRPMGlobalConfig(rootDir) {
+		return true
+	}
+	return hasUnsignedRepoDir(filepath.Join(rootDir, "etc/yum.repos.d")) ||
+		hasUnsignedRepoDir(filepath.Join(rootDir, "etc/zypp/repos.d"))
+}
+
+func hasUnsignedAptConfig(rootDir string) bool {
+	if fileMatchesLinePattern(filepath.Join(rootDir, "etc/apt/sources.list"), aptTrustedYesRe) {
+		return true
+	}
+	return dirHasMatchingFile(filepath.Join(rootDir, "etc/apt/sources.list.d"), isAptSourceFile, aptTrustedYesRe)
+}
+
+func isAptSourceFile(e os.DirEntry) bool {
+	if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		return false
+	}
+	return strings.HasSuffix(e.Name(), ".list") || strings.HasSuffix(e.Name(), ".sources")
+}
+
+func hasUnsignedRPMGlobalConfig(rootDir string) bool {
+	globals := []string{
+		"etc/dnf/dnf.conf",
+		"etc/yum.conf",
+		"etc/zypp/zypp.conf",
+	}
+	for _, rel := range globals {
+		if fileMatchesLinePattern(filepath.Join(rootDir, rel), rpmGPGCheckOffRe) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsignedRepoDir(dir string) bool {
+	return dirHasMatchingFile(dir, isIniRepoEntry, rpmGPGCheckOffRe)
+}
+
+func lineMatchesActivePattern(raw string, re *regexp.Regexp) bool {
+	line := strings.TrimSpace(raw)
+	return line != "" && !strings.HasPrefix(line, "#") && re.MatchString(line)
+}
+
+func fileMatchesLinePattern(path string, re *regexp.Regexp) bool {
+	f, err := os.Open(path) // #nosec G304 -- reading local host repository config under validated rootDir
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(io.LimitReader(f, maxRepoFileBytes))
+	for scanner.Scan() {
+		if lineMatchesActivePattern(scanner.Text(), re) {
+			return true
+		}
+	}
+	return false
+}
+
+func readNonCommentLines(path string) []string {
+	f, err := os.Open(path) // #nosec G304 -- reading local host repository config under validated rootDir
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	var lines []string
+	scanner := bufio.NewScanner(io.LimitReader(f, maxRepoFileBytes))
+	for scanner.Scan() {
+		trimmed := strings.TrimSpace(scanner.Text())
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			lines = append(lines, trimmed)
+		}
 	}
 	return lines
 }
 
-const maxRepoFileBytes = 4 << 20 // 4 MiB safety cap per repo config file
-
 func readDeb822SourcesFile(path string) []string {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- reading local host .sources file under validated rootDir
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return ParseDeb822Sources(io.LimitReader(f, maxRepoFileBytes))
 }
 
 func appendDeb822URIs(dst []string, raw string) []string {
 	for _, field := range strings.Fields(raw) {
-		if field == "." {
-			continue
+		if field != "." {
+			dst = append(dst, field)
 		}
-		dst = append(dst, field)
 	}
 	return dst
 }
@@ -214,75 +526,96 @@ func applyDeb822Enabled(val string, disabled *bool) {
 	}
 }
 
-// ParseDeb822Sources extracts enabled repository URIs from a DEB822 APT .sources stream.
-// Stanzas marked with Enabled: no/false/0/off are skipped, including folded continuation values.
-func ParseDeb822Sources(r io.Reader) []string {
-	var result []string
-	var stanzaURIs []string
-	disabled := false
-	activeField := ""
+type deb822State struct {
+	result      []string
+	stanzaURIs  []string
+	disabled    bool
+	activeField string
+}
 
-	flush := func() {
-		if !disabled && len(stanzaURIs) > 0 {
-			result = append(result, stanzaURIs...)
-		}
-		stanzaURIs = nil
-		disabled = false
-		activeField = ""
+func (s *deb822State) flush() {
+	if !s.disabled && len(s.stanzaURIs) > 0 {
+		s.result = append(s.result, s.stanzaURIs...)
 	}
+	s.stanzaURIs = nil
+	s.disabled = false
+	s.activeField = ""
+}
 
+func (s *deb822State) feedLine(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		s.flush()
+		return
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		return
+	}
+	if raw[0] == ' ' || raw[0] == '\t' {
+		s.feedContinuation(trimmed)
+		return
+	}
+	s.feedHeader(raw)
+}
+
+func (s *deb822State) feedContinuation(trimmed string) {
+	switch s.activeField {
+	case "uris":
+		s.stanzaURIs = appendDeb822URIs(s.stanzaURIs, trimmed)
+	case "enabled":
+		applyDeb822Enabled(trimmed, &s.disabled)
+	}
+}
+
+func (s *deb822State) feedHeader(raw string) {
+	s.activeField = ""
+	key, val, ok := strings.Cut(raw, ":")
+	if !ok {
+		return
+	}
+	val = strings.TrimSpace(val)
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "uris":
+		s.activeField = "uris"
+		s.stanzaURIs = appendDeb822URIs(s.stanzaURIs, val)
+	case "enabled":
+		s.activeField = "enabled"
+		applyDeb822Enabled(val, &s.disabled)
+	}
+}
+
+// ParseDeb822Sources extracts enabled repository URIs from a DEB822 APT .sources stream.
+func ParseDeb822Sources(r io.Reader) []string {
+	var state deb822State
 	reader := bufio.NewReader(r)
 	firstLine := true
 	for {
 		raw, err := reader.ReadString('\n')
-		if err != nil && err != io.EOF {
+		if shouldStopReading(raw, err) {
 			break
 		}
-		if err == io.EOF && raw == "" {
-			break
-		}
-		raw = strings.TrimRight(raw, "\r\n")
-		if firstLine {
-			raw = strings.TrimPrefix(raw, "\xef\xbb\xbf")
-			firstLine = false
-		}
-
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			flush()
-		} else if !strings.HasPrefix(trimmed, "#") {
-			if raw[0] == ' ' || raw[0] == '\t' {
-				switch activeField {
-				case "uris":
-					stanzaURIs = appendDeb822URIs(stanzaURIs, trimmed)
-				case "enabled":
-					applyDeb822Enabled(trimmed, &disabled)
-				}
-			} else {
-				activeField = ""
-				if key, val, ok := strings.Cut(raw, ":"); ok {
-					key = strings.ToLower(strings.TrimSpace(key))
-					val = strings.TrimSpace(val)
-					switch key {
-					case "uris":
-						activeField = "uris"
-						if val != "" {
-							stanzaURIs = appendDeb822URIs(stanzaURIs, val)
-						}
-					case "enabled":
-						activeField = "enabled"
-						if val != "" {
-							applyDeb822Enabled(val, &disabled)
-						}
-					}
-				}
-			}
-		}
-
+		raw = cleanDeb822Line(raw, &firstLine)
+		state.feedLine(raw)
 		if err == io.EOF {
 			break
 		}
 	}
-	flush()
-	return result
+	state.flush()
+	return state.result
+}
+
+func shouldStopReading(raw string, err error) bool {
+	if err != nil && err != io.EOF {
+		return true
+	}
+	return err == io.EOF && raw == ""
+}
+
+func cleanDeb822Line(raw string, firstLine *bool) string {
+	raw = strings.TrimRight(raw, "\r\n")
+	if *firstLine {
+		raw = strings.TrimPrefix(raw, "\xef\xbb\xbf")
+		*firstLine = false
+	}
+	return raw
 }

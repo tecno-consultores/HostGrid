@@ -406,3 +406,52 @@ func TestProcessPendingPatchJobsContinuesAfterSingleJobReportError(t *testing.T)
 		t.Fatal("expected second valid job to execute and report even after first job report failed")
 	}
 }
+
+func TestRunDaemonLoopHeartbeatNotStarvedBySlowScan(t *testing.T) {
+	var heartbeats atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/heartbeat") {
+			heartbeats.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    srv.URL,
+		Credential:   "hg_agent_hb_concurrent",
+		AgentVersion: "0.2.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scanDone := make(chan struct{})
+	go func() {
+		_ = runDaemonLoop(ctx, daemonOptions{
+			cfg:           &config.AgentConfig{HostID: "h-hb"},
+			client:        client,
+			patchInterval: 0,
+			hbInterval:    20 * time.Millisecond,
+			scanInterval:  time.Hour,
+			scanFn: func(sctx context.Context) (transport.SnapshotPayload, error) {
+				defer close(scanDone)
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-sctx.Done():
+				}
+				return transport.SnapshotPayload{CollectedAt: "2026-12-04T00:00:00.000Z"}, nil
+			},
+		})
+	}()
+
+	<-scanDone
+	cancel()
+	if heartbeats.Load() < 2 {
+		t.Fatalf("expected >= 2 heartbeats while initial scan slept 150ms, got %d", heartbeats.Load())
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -28,11 +29,18 @@ type AgentConfig struct {
 const (
 	DefaultConfigPath = "/etc/hostgrid/agent.json"
 	DefaultToolsDir   = "/opt/hostgrid/tools"
+	maxConfigBytes    = 1 << 20 // 1 MiB safety cap
 )
 
 // Load reads and parses AgentConfig from disk.
 func Load(path string) (*AgentConfig, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path) // #nosec G304 -- config path is explicitly configured by operator CLI flag
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -40,6 +48,11 @@ func Load(path string) (*AgentConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	applyDefaults(&cfg)
+	return &cfg, nil
+}
+
+func applyDefaults(cfg *AgentConfig) {
 	if cfg.ToolsDir == "" {
 		cfg.ToolsDir = DefaultToolsDir
 	}
@@ -49,16 +62,19 @@ func Load(path string) (*AgentConfig, error) {
 	if cfg.ScanIntervalSec <= 0 {
 		cfg.ScanIntervalSec = 3600
 	}
+	applyModeDefaults(cfg)
+}
+
+func applyModeDefaults(cfg *AgentConfig) {
 	if cfg.ConnectivityMode == "" {
 		cfg.ConnectivityMode = "lan"
 	}
 	if cfg.Environment == "" {
 		cfg.Environment = "prod"
 	}
-	return &cfg, nil
 }
 
-// Save writes AgentConfig atomically with strict 0600 permissions.
+// Save writes AgentConfig atomically with unique temp file, Sync(), and strict 0600 permissions.
 func Save(path string, cfg *AgentConfig) error {
 	if cfg == nil {
 		return errors.New("config cannot be nil")
@@ -71,19 +87,38 @@ func Save(path string, cfg *AgentConfig) error {
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	raw = append(raw, '\n')
+	return writeAtomic0600(dir, path, append(raw, '\n'))
+}
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
-		return fmt.Errorf("write temp config %s: %w", tmpPath, err)
+func writeAtomic0600(dir, targetPath string, raw []byte) error {
+	tmpFile, err := os.CreateTemp(dir, ".agent-config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config in %s: %w", dir, err)
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
+	tmpPath := tmpFile.Name()
+	if err := persistTempFile(tmpFile, raw); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("chmod config %s: %w", tmpPath, err)
+		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := os.Rename(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename config %s: %w", path, err)
+		return fmt.Errorf("rename config %s: %w", targetPath, err)
 	}
 	return nil
+}
+
+func persistTempFile(f *os.File, raw []byte) error {
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	return f.Close()
 }

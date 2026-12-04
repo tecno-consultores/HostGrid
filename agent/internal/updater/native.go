@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -23,7 +22,7 @@ type CommandRunner func(ctx context.Context, extraEnv []string, binary string, a
 
 // DefaultCommandRunner invokes exec.CommandContext directly with zero shell interpolation.
 func DefaultCommandRunner(ctx context.Context, extraEnv []string, binary string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd := exec.CommandContext(ctx, binary, args...) // #nosec G204 -- caller validates binary via LookPath and allowlisted args
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
@@ -43,6 +42,7 @@ func DetectPackageManager(env probe.Env) (PackageManager, string) {
 		{PackageManagerAPT, "apt-get"},
 		{PackageManagerDNF, "dnf"},
 		{PackageManagerYUM, "yum"},
+		{PackageManagerZypper, "zypper"},
 		{PackageManagerAPK, "apk"},
 	}
 	for _, c := range candidates {
@@ -61,164 +61,92 @@ type NativeRepoVerifier struct {
 
 // VerifyRepos inspects configured sources, GPG keyrings, and read-only package manager repo metadata.
 func (v *NativeRepoVerifier) VerifyRepos(ctx context.Context) (RepoCheckResult, error) {
-	env := v.Env
+	env := normalizeProbeEnv(v.Env)
+	repos := collectors.CollectRepos(env)
+	if res, blocked := checkStaticRepoPolicy(env.RootDir, repos.ConfiguredSources); blocked {
+		return res, nil
+	}
+	return v.runLiveRepoMetadataCheck(ctx, env, repos.ConfiguredSources), nil
+}
+
+func normalizeProbeEnv(env probe.Env) probe.Env {
 	if env.RootDir == "" {
 		env.RootDir = "/"
 	}
-	repos := collectors.CollectRepos(env)
-	if len(repos.ConfiguredSources) == 0 {
-		return RepoCheckResult{
-			Accessible:        false,
-			SignedMetadataOK:  false,
-			ConfiguredSources: repos.ConfiguredSources,
-			Detail:            "no_repositories_configured",
-			CheckedAt:         time.Now().UTC(),
-		}, nil
+	return env
+}
+
+func checkStaticRepoPolicy(rootDir string, sources []string) (RepoCheckResult, bool) {
+	if len(sources) == 0 {
+		return makeRepoResult(false, false, sources, "no_repositories_configured"), true
 	}
-	gpgOK := hasTrustedKeyring(env.RootDir)
-	if !gpgOK {
-		return RepoCheckResult{
-			Accessible:        false,
-			SignedMetadataOK:  false,
-			ConfiguredSources: repos.ConfiguredSources,
-			Detail:            "missing_trusted_gpg_keyrings",
-			CheckedAt:         time.Now().UTC(),
-		}, nil
+	if !collectors.HasTrustedKeyring(rootDir) {
+		return makeRepoResult(false, false, sources, "missing_trusted_gpg_keyrings"), true
 	}
-	if hasUnsignedRepoDirective(env.RootDir) {
-		return RepoCheckResult{
-			Accessible:        true,
-			SignedMetadataOK:  false,
-			ConfiguredSources: repos.ConfiguredSources,
-			Detail:            "unsigned_repository_directive_detected",
-			CheckedAt:         time.Now().UTC(),
-		}, nil
+	if collectors.HasUnsignedRepoDirective(rootDir) {
+		return makeRepoResult(true, false, sources, "unsigned_repository_directive_detected"), true
 	}
+	return RepoCheckResult{}, false
+}
+
+func (v *NativeRepoVerifier) runLiveRepoMetadataCheck(
+	ctx context.Context,
+	env probe.Env,
+	sources []string,
+) RepoCheckResult {
 	pm, binPath := DetectPackageManager(env)
 	if pm == PackageManagerUnknown {
-		return RepoCheckResult{
-			Accessible:        false,
-			SignedMetadataOK:  gpgOK,
-			ConfiguredSources: repos.ConfiguredSources,
-			Detail:            "no_supported_package_manager",
-			CheckedAt:         time.Now().UTC(),
-		}, nil
-	}
-	runner := v.Run
-	if runner == nil {
-		runner = DefaultCommandRunner
+		return makeRepoResult(false, true, sources, "no_supported_package_manager")
 	}
 	checkBin, checkArgs := buildRepoCheckCommand(env, pm, binPath)
-	out, err := runner(ctx, nil, checkBin, checkArgs...)
+	out, err := resolveRunner(v.Run)(ctx, nil, checkBin, checkArgs...)
 	if err != nil {
-		return RepoCheckResult{
-			Accessible:        false,
-			SignedMetadataOK:  gpgOK,
-			ConfiguredSources: repos.ConfiguredSources,
-			Detail:            "repo_metadata_check_failed: " + strings.TrimSpace(string(out)),
-			CheckedAt:         time.Now().UTC(),
-		}, nil
+		return makeRepoResult(false, true, sources, "repo_metadata_check_failed: "+strings.TrimSpace(string(out)))
 	}
+	return makeRepoResult(true, true, sources, "repo_metadata_and_gpg_verified")
+}
+
+func makeRepoResult(accessible, signedOK bool, sources []string, detail string) RepoCheckResult {
 	return RepoCheckResult{
-		Accessible:        true,
-		SignedMetadataOK:  true,
-		ConfiguredSources: repos.ConfiguredSources,
-		Detail:            "repo_metadata_and_gpg_verified",
+		Accessible:        accessible,
+		SignedMetadataOK:  signedOK,
+		ConfiguredSources: sources,
+		Detail:            detail,
 		CheckedAt:         time.Now().UTC(),
-	}, nil
+	}
+}
+
+func resolveRunner(run CommandRunner) CommandRunner {
+	if run != nil {
+		return run
+	}
+	return DefaultCommandRunner
+}
+
+var staticRepoCheckArgs = map[PackageManager][]string{
+	PackageManagerDNF:    {"repolist", "--enabled"},
+	PackageManagerYUM:    {"repolist", "enabled"},
+	PackageManagerZypper: zypperRepoCheckArgs(),
+	PackageManagerAPK:    {"policy"},
 }
 
 func buildRepoCheckCommand(env probe.Env, pm PackageManager, pmBin string) (string, []string) {
-	switch pm {
-	case PackageManagerAPT:
-		if env.LookPath != nil {
-			if cacheBin, err := env.LookPath("apt-cache"); err == nil && cacheBin != "" {
-				return cacheBin, []string{"policy"}
-			}
-		}
-		return pmBin, []string{"check", "-o", "Debug::NoLocking=1"}
-	case PackageManagerDNF:
-		return pmBin, []string{"repolist", "--enabled"}
-	case PackageManagerYUM:
-		return pmBin, []string{"repolist", "enabled"}
-	case PackageManagerAPK:
-		return pmBin, []string{"policy"}
-	default:
-		return pmBin, nil
+	if pm == PackageManagerAPT {
+		return buildAPTRepoCheckCmd(env, pmBin)
 	}
+	return pmBin, staticRepoCheckArgs[pm]
 }
 
-func hasTrustedKeyring(rootDir string) bool {
-	dirs := []string{
-		"etc/apt/trusted.gpg.d",
-		"usr/share/keyrings",
-		"etc/pki/rpm-gpg",
-		"etc/apk/keys",
-	}
-	for _, rel := range dirs {
-		entries, err := os.ReadDir(filepath.Join(rootDir, rel))
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
-				return true
-			}
+func buildAPTRepoCheckCmd(env probe.Env, pmBin string) (string, []string) {
+	if env.LookPath != nil {
+		if cacheBin, err := env.LookPath("apt-cache"); err == nil && cacheBin != "" {
+			return cacheBin, []string{"policy"}
 		}
 	}
-	return false
+	return pmBin, []string{"check", "-o", "Debug::NoLocking=1"}
 }
 
-var (
-	aptTrustedYesRe  = regexp.MustCompile(`(?i)\btrusted\s*[:=]\s*(yes|true|1)\b`)
-	rpmGPGCheckOffRe = regexp.MustCompile(`(?i)^\s*(repo_)?gpgcheck\s*=\s*(0|false|no)\s*$`)
-)
-
-func hasUnsignedRepoDirective(rootDir string) bool {
-	aptFiles := []string{filepath.Join(rootDir, "etc/apt/sources.list")}
-	if entries, err := os.ReadDir(filepath.Join(rootDir, "etc/apt/sources.list.d")); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() && (strings.HasSuffix(e.Name(), ".list") || strings.HasSuffix(e.Name(), ".sources")) {
-				aptFiles = append(aptFiles, filepath.Join(rootDir, "etc/apt/sources.list.d", e.Name()))
-			}
-		}
-	}
-	for _, f := range aptFiles {
-		if fileMatchesLinePattern(f, aptTrustedYesRe) {
-			return true
-		}
-	}
-	if entries, err := os.ReadDir(filepath.Join(rootDir, "etc/yum.repos.d")); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".repo") {
-				if fileMatchesLinePattern(filepath.Join(rootDir, "etc/yum.repos.d", e.Name()), rpmGPGCheckOffRe) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func fileMatchesLinePattern(path string, re *regexp.Regexp) bool {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if re.MatchString(line) {
-			return true
-		}
-	}
-	return false
-}
-
-// NativeDryRunner runs non-mutating package manager simulations (apt-get -s, dnf/yum --assumeno, apk --simulate).
+// NativeDryRunner runs non-mutating package manager simulations (apt-get -s, dnf/yum --assumeno, zypper --dry-run, apk --simulate).
 type NativeDryRunner struct {
 	Env probe.Env
 	Run CommandRunner
@@ -236,45 +164,56 @@ func (r *NativeDryRunner) DryRun(ctx context.Context, req PatchRequest) (DryRunR
 	}
 	pm, binPath := DetectPackageManager(r.Env)
 	if pm == PackageManagerUnknown {
-		return DryRunReport{PlanID: req.PlanID, PackageManager: pm, Succeeded: false}, errors.New("no supported package manager detected")
+		return DryRunReport{PlanID: req.PlanID, PackageManager: pm}, errors.New("no supported package manager detected")
 	}
-	runner := r.Run
-	if runner == nil {
-		runner = DefaultCommandRunner
-	}
-
 	args, extraEnv := buildDryRunArgs(pm, req.Packages)
-	out, err := runner(ctx, extraEnv, binPath, args...)
-	changes := parseDryRunOutput(pm, out)
-	succeeded := err == nil
-	// dnf/yum --assumeno exits non-zero intentionally when refusing to commit a simulated transaction.
-	if err != nil && (pm == PackageManagerDNF || pm == PackageManagerYUM) && strings.Contains(string(out), "Operation aborted.") {
-		succeeded = true
-		err = nil
-	}
+	out, err := resolveRunner(r.Run)(ctx, extraEnv, binPath, args...)
+	succeeded, finalErr := normalizeDryRunError(pm, out, err)
 	return DryRunReport{
 		PlanID:         req.PlanID,
 		PackageManager: pm,
 		Succeeded:      succeeded,
-		PlannedChanges: changes,
+		PlannedChanges: parseDryRunOutput(pm, out),
 		SimulatedAt:    time.Now().UTC(),
-	}, err
+	}, finalErr
+}
+
+func normalizeDryRunError(pm PackageManager, out []byte, err error) (bool, error) {
+	if err == nil {
+		return true, nil
+	}
+	if (pm == PackageManagerDNF || pm == PackageManagerYUM) && strings.Contains(string(out), "Operation aborted.") {
+		return true, nil
+	}
+	return false, err
+}
+
+type pmArgsBuilder func([]string) ([]string, []string)
+
+var dryRunArgBuilders = map[PackageManager]pmArgsBuilder{
+	PackageManagerAPT: func(pkgs []string) ([]string, []string) {
+		return append([]string{"-s", "-o", "Debug::NoLocking=1", "install", "--only-upgrade", "--"}, pkgs...),
+			[]string{"DEBIAN_FRONTEND=noninteractive"}
+	},
+	PackageManagerDNF: func(pkgs []string) ([]string, []string) {
+		return append([]string{"--assumeno", "upgrade", "--"}, pkgs...), nil
+	},
+	PackageManagerYUM: func(pkgs []string) ([]string, []string) {
+		return append([]string{"--assumeno", "upgrade", "--"}, pkgs...), nil
+	},
+	PackageManagerZypper: func(pkgs []string) ([]string, []string) {
+		return zypperDryRunArgs(pkgs), nil
+	},
+	PackageManagerAPK: func(pkgs []string) ([]string, []string) {
+		return append([]string{"upgrade", "--simulate", "--"}, pkgs...), nil
+	},
 }
 
 func buildDryRunArgs(pm PackageManager, packages []string) ([]string, []string) {
-	switch pm {
-	case PackageManagerAPT:
-		args := append([]string{"-s", "-o", "Debug::NoLocking=1", "install", "--only-upgrade", "--"}, packages...)
-		return args, []string{"DEBIAN_FRONTEND=noninteractive"}
-	case PackageManagerDNF, PackageManagerYUM:
-		args := append([]string{"--assumeno", "upgrade", "--"}, packages...)
-		return args, nil
-	case PackageManagerAPK:
-		args := append([]string{"upgrade", "--simulate", "--"}, packages...)
-		return args, nil
-	default:
-		return nil, nil
+	if fn, ok := dryRunArgBuilders[pm]; ok {
+		return fn(packages)
 	}
+	return nil, nil
 }
 
 var validRPMArches = map[string]struct{}{
@@ -293,40 +232,50 @@ func parseDryRunOutput(pm PackageManager, out []byte) []PackageChange {
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	var changes []PackageChange
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		switch pm {
-		case PackageManagerAPT:
-			if m := aptInstRe.FindStringSubmatch(line); len(m) == 4 {
-				changes = append(changes, PackageChange{
-					Name:           m[1],
-					CurrentVersion: m[2],
-					TargetVersion:  m[3],
-					Action:         "upgrade",
-				})
-			}
-		case PackageManagerAPK:
-			if m := apkUpgRe.FindStringSubmatch(line); len(m) == 4 {
-				changes = append(changes, PackageChange{
-					Name:           m[1],
-					CurrentVersion: m[2],
-					TargetVersion:  m[3],
-					Action:         "upgrade",
-				})
-			}
-		case PackageManagerDNF, PackageManagerYUM:
-			fields := strings.Fields(line)
-			if len(fields) >= 4 && validPackageNameRe.MatchString(fields[0]) && validVersionRe.MatchString(fields[2]) {
-				if _, isArch := validRPMArches[fields[1]]; isArch {
-					changes = append(changes, PackageChange{
-						Name:          fields[0],
-						TargetVersion: fields[2],
-						Action:        "upgrade",
-					})
-				}
-			}
+		if ch, ok := parseDryRunLine(pm, strings.TrimSpace(scanner.Text())); ok {
+			changes = append(changes, ch)
 		}
 	}
 	return changes
+}
+
+var dryRunLineParsers = map[PackageManager]func(string) (PackageChange, bool){
+	PackageManagerAPT:    func(line string) (PackageChange, bool) { return parseRegexUpgradeLine(aptInstRe, line) },
+	PackageManagerAPK:    func(line string) (PackageChange, bool) { return parseRegexUpgradeLine(apkUpgRe, line) },
+	PackageManagerDNF:    parseRPMUpgradeLine,
+	PackageManagerYUM:    parseRPMUpgradeLine,
+	PackageManagerZypper: parseZypperDryRunLine,
+}
+
+func parseDryRunLine(pm PackageManager, line string) (PackageChange, bool) {
+	if fn, ok := dryRunLineParsers[pm]; ok {
+		return fn(line)
+	}
+	return PackageChange{}, false
+}
+
+func parseRegexUpgradeLine(re *regexp.Regexp, line string) (PackageChange, bool) {
+	m := re.FindStringSubmatch(line)
+	if len(m) != 4 {
+		return PackageChange{}, false
+	}
+	return PackageChange{
+		Name:           m[1],
+		CurrentVersion: m[2],
+		TargetVersion:  m[3],
+		Action:         "upgrade",
+	}, true
+}
+
+func parseRPMUpgradeLine(line string) (PackageChange, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 4 || !validPackageNameRe.MatchString(fields[0]) || !validVersionRe.MatchString(fields[2]) {
+		return PackageChange{}, false
+	}
+	if _, isArch := validRPMArches[fields[1]]; !isArch {
+		return PackageChange{}, false
+	}
+	return PackageChange{Name: fields[0], TargetVersion: fields[2], Action: "upgrade"}, true
 }
 
 // NativePackageApplier performs validated, non-interactive native package upgrades (no shell).
@@ -344,39 +293,46 @@ func (a *NativePackageApplier) ApplyPackages(ctx context.Context, req PatchReque
 	if pm == PackageManagerUnknown {
 		return errors.New("no supported package manager detected")
 	}
-	runner := a.Run
-	if runner == nil {
-		runner = DefaultCommandRunner
-	}
 	args, extraEnv := buildApplyArgs(pm, req.Packages)
-	out, err := runner(ctx, extraEnv, binPath, args...)
+	out, err := resolveRunner(a.Run)(ctx, extraEnv, binPath, args...)
 	if err != nil {
 		return fmt.Errorf("%s upgrade failed: %w (%s)", pm, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-func buildApplyArgs(pm PackageManager, packages []string) ([]string, []string) {
-	switch pm {
-	case PackageManagerAPT:
-		args := append([]string{"-y", "install", "--only-upgrade", "--"}, packages...)
-		return args, []string{"DEBIAN_FRONTEND=noninteractive"}
-	case PackageManagerDNF, PackageManagerYUM:
-		args := append([]string{"-y", "upgrade", "--"}, packages...)
-		return args, nil
-	case PackageManagerAPK:
-		args := append([]string{"upgrade", "--"}, packages...)
-		return args, nil
-	default:
-		return nil, nil
-	}
+var applyArgBuilders = map[PackageManager]pmArgsBuilder{
+	PackageManagerAPT: func(pkgs []string) ([]string, []string) {
+		return append([]string{"-y", "install", "--only-upgrade", "--"}, pkgs...),
+			[]string{"DEBIAN_FRONTEND=noninteractive"}
+	},
+	PackageManagerDNF: func(pkgs []string) ([]string, []string) {
+		return append([]string{"-y", "upgrade", "--"}, pkgs...), nil
+	},
+	PackageManagerYUM: func(pkgs []string) ([]string, []string) {
+		return append([]string{"-y", "upgrade", "--"}, pkgs...), nil
+	},
+	PackageManagerZypper: func(pkgs []string) ([]string, []string) {
+		return zypperApplyArgs(pkgs), nil
+	},
+	PackageManagerAPK: func(pkgs []string) ([]string, []string) {
+		return append([]string{"upgrade", "--"}, pkgs...), nil
+	},
 }
 
-// NativeSafeModeGuard captures baselines, verifies post-patch health, and rolls back on failure.
+func buildApplyArgs(pm PackageManager, packages []string) ([]string, []string) {
+	if fn, ok := applyArgBuilders[pm]; ok {
+		return fn(packages)
+	}
+	return nil, nil
+}
+
+// NativeSafeModeGuard captures baselines, caches rollback archives, verifies health, and rolls back on failure.
 type NativeSafeModeGuard struct {
 	Env               probe.Env
 	Run               CommandRunner
 	ReachabilityCheck func(ctx context.Context) bool
+	RollbackCacheDir  string
 }
 
 func collectPackageVersionMap(ctx context.Context, env probe.Env) (map[string]string, error) {
@@ -386,32 +342,44 @@ func collectPackageVersionMap(ctx context.Context, env probe.Env) (map[string]st
 	}
 	versions := make(map[string]string, len(pkgs))
 	for _, p := range pkgs {
-		ver := p.Version
-		if p.Epoch != "" {
-			ver = p.Epoch + ":" + ver
-		}
-		if p.Release != "" && !strings.Contains(ver, "-") {
-			ver = ver + "-" + p.Release
-		}
-		versions[p.Name] = ver
+		versions[p.Name] = formatPackageVersion(p)
 	}
 	return versions, nil
 }
 
-// CapturePrePatch records kernel, active services, and current installed package versions.
-func (g *NativeSafeModeGuard) CapturePrePatch(ctx context.Context, planID string) (PrePatchSnapshot, error) {
-	probeRes := probe.Run(g.Env)
-	svcs := collectors.CollectServices(ctx, g.Env, probeRes.InitSystem)
+func formatPackageVersion(p collectors.PackageItem) string {
+	ver := p.Version
+	if p.Epoch != "" {
+		ver = p.Epoch + ":" + ver
+	}
+	if p.Release != "" && !strings.Contains(ver, "-") {
+		ver += "-" + p.Release
+	}
+	return ver
+}
+
+func collectRunningServiceNames(ctx context.Context, env probe.Env, initSystem string) []string {
+	svcs := collectors.CollectServices(ctx, env, initSystem)
 	active := make([]string, 0, len(svcs))
 	for _, s := range svcs {
-		if s.State == "running" || s.State == "active" || s.State == "configured" {
+		// Strictly require running/active state (never "configured"), catching crashed SysVinit/OpenRC daemons.
+		if s.State == "running" || s.State == "active" {
 			active = append(active, s.Name)
 		}
 	}
-	versions, _ := collectPackageVersionMap(ctx, g.Env)
+	return active
+}
+
+// CapturePrePatch records kernel, live running services, installed versions, and offline rollback cache.
+func (g *NativeSafeModeGuard) CapturePrePatch(ctx context.Context, planID string) (PrePatchSnapshot, error) {
+	env := normalizeProbeEnv(g.Env)
+	probeRes := probe.Run(env)
+	active := collectRunningServiceNames(ctx, env, probeRes.InitSystem)
+	versions, _ := collectPackageVersionMap(ctx, env)
 	if versions == nil {
 		versions = map[string]string{}
 	}
+	g.persistOfflineCache(env, planID, versions)
 	return PrePatchSnapshot{
 		PlanID:          planID,
 		CapturedAt:      time.Now().UTC(),
@@ -421,20 +389,23 @@ func (g *NativeSafeModeGuard) CapturePrePatch(ctx context.Context, planID string
 	}, nil
 }
 
-// VerifyPostPatch evaluates critical services and Control Plane reachability against SafeModePolicy.
+func (g *NativeSafeModeGuard) persistOfflineCache(env probe.Env, planID string, versions map[string]string) {
+	if !validPlanIDRe.MatchString(planID) {
+		return
+	}
+	pm, _ := DetectPackageManager(env)
+	_, _ = SaveRollbackCache(g.RollbackCacheDir, env.RootDir, planID, pm, versions)
+}
+
+// VerifyPostPatch evaluates live running services and Control Plane reachability against SafeModePolicy.
 func (g *NativeSafeModeGuard) VerifyPostPatch(
 	ctx context.Context,
 	pre PrePatchSnapshot,
 	policy SafeModePolicy,
 ) (HealthCheckResult, error) {
-	probeRes := probe.Run(g.Env)
-	svcs := collectors.CollectServices(ctx, g.Env, probeRes.InitSystem)
-	activeAfter := make([]string, 0, len(svcs))
-	for _, s := range svcs {
-		if s.State == "running" || s.State == "active" || s.State == "configured" {
-			activeAfter = append(activeAfter, s.Name)
-		}
-	}
+	env := normalizeProbeEnv(g.Env)
+	probeRes := probe.Run(env)
+	activeAfter := collectRunningServiceNames(ctx, env, probeRes.InitSystem)
 	reachable := true
 	if policy.VerifyControlPlaneReachability && g.ReachabilityCheck != nil {
 		reachable = g.ReachabilityCheck(ctx)
@@ -448,15 +419,14 @@ func selectRollbackTargets(preVersions, currentVersions map[string]string) map[s
 	}
 	changed := make(map[string]string)
 	for pkg, preVer := range preVersions {
-		currVer, exists := currentVersions[pkg]
-		if !exists || currVer != preVer {
+		if currVer, exists := currentVersions[pkg]; !exists || currVer != preVer {
 			changed[pkg] = preVer
 		}
 	}
 	return changed
 }
 
-// Rollback restores ONLY packages whose installed versions changed since CapturePrePatch.
+// Rollback restores changed packages (preferring offline rollback cache) and removes newly installed packages.
 func (g *NativeSafeModeGuard) Rollback(ctx context.Context, pre PrePatchSnapshot) error {
 	if len(pre.PackageVersions) == 0 {
 		return nil
@@ -465,28 +435,102 @@ func (g *NativeSafeModeGuard) Rollback(ctx context.Context, pre PrePatchSnapshot
 	if pm == PackageManagerUnknown {
 		return errors.New("no supported package manager detected for rollback")
 	}
-	currentVersions, sbomErr := collectPackageVersionMap(ctx, g.Env)
-	var targets map[string]string
-	if sbomErr != nil {
-		targets = pre.PackageVersions
-	} else {
-		targets = selectRollbackTargets(pre.PackageVersions, currentVersions)
+	targets, newlyAdded := g.computeRollbackPlan(ctx, pre)
+	if err := g.restoreChangedPackages(ctx, pre.PlanID, pm, binPath, targets); err != nil {
+		return err
 	}
+	return g.removeNewlyInstalledPackages(ctx, pm, binPath, newlyAdded)
+}
+
+func (g *NativeSafeModeGuard) computeRollbackPlan(
+	ctx context.Context,
+	pre PrePatchSnapshot,
+) (map[string]string, []string) {
+	currentVersions, sbomErr := collectPackageVersionMap(ctx, g.Env)
+	if sbomErr != nil {
+		return pre.PackageVersions, nil
+	}
+	return selectRollbackTargets(pre.PackageVersions, currentVersions),
+		SelectNewlyInstalledPackages(pre.PackageVersions, currentVersions)
+}
+
+func (g *NativeSafeModeGuard) restoreChangedPackages(
+	ctx context.Context,
+	planID string,
+	pm PackageManager,
+	binPath string,
+	targets map[string]string,
+) error {
 	if len(targets) == 0 {
 		return nil
 	}
-	runner := g.Run
-	if runner == nil {
-		runner = DefaultCommandRunner
+	manifest, _ := LoadRollbackCache(g.RollbackCacheDir, planID)
+	localFiles, remaining := partitionCachedRollbackTargets(targets, manifest)
+	if err := g.reinstallLocalArchives(ctx, pm, binPath, localFiles); err != nil {
+		return err
 	}
-	specs, err := buildRollbackSpecs(pm, targets)
+	return g.downgradeOnlinePackages(ctx, pm, binPath, remaining)
+}
+
+func (g *NativeSafeModeGuard) reinstallLocalArchives(
+	ctx context.Context,
+	pm PackageManager,
+	binPath string,
+	localFiles []string,
+) error {
+	if len(localFiles) == 0 {
+		return nil
+	}
+	cmdBin, args, extraEnv, err := buildLocalArchiveRollbackCmd(g.Env.LookPath, pm, binPath, localFiles)
+	if err != nil {
+		return err
+	}
+	out, err := resolveRunner(g.Run)(ctx, extraEnv, cmdBin, args...)
+	if err != nil {
+		return fmt.Errorf("%s offline cache rollback failed: %w (%s)", pm, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (g *NativeSafeModeGuard) downgradeOnlinePackages(
+	ctx context.Context,
+	pm PackageManager,
+	binPath string,
+	remaining map[string]string,
+) error {
+	if len(remaining) == 0 {
+		return nil
+	}
+	specs, err := buildRollbackSpecs(pm, remaining)
 	if err != nil {
 		return err
 	}
 	args, extraEnv := buildRollbackArgs(pm, specs)
-	out, err := runner(ctx, extraEnv, binPath, args...)
+	out, err := resolveRunner(g.Run)(ctx, extraEnv, binPath, args...)
 	if err != nil {
 		return fmt.Errorf("%s rollback failed: %w (%s)", pm, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (g *NativeSafeModeGuard) removeNewlyInstalledPackages(
+	ctx context.Context,
+	pm PackageManager,
+	binPath string,
+	newlyAdded []string,
+) error {
+	if len(newlyAdded) == 0 {
+		return nil
+	}
+	for _, pkg := range newlyAdded {
+		if !validPackageNameRe.MatchString(pkg) {
+			return fmt.Errorf("invalid newly installed package name %q", pkg)
+		}
+	}
+	args, extraEnv := buildRemoveArgs(pm, newlyAdded)
+	out, err := resolveRunner(g.Run)(ctx, extraEnv, binPath, args...)
+	if err != nil {
+		return fmt.Errorf("%s remove newly installed packages failed: %w (%s)", pm, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -499,33 +543,81 @@ func buildRollbackSpecs(pm PackageManager, versions map[string]string) ([]string
 	sort.Strings(names)
 	specs := make([]string, 0, len(names))
 	for _, pkg := range names {
-		ver := versions[pkg]
-		if !validPackageNameRe.MatchString(pkg) || !validVersionRe.MatchString(ver) {
-			return nil, fmt.Errorf("invalid rollback package specification %q=%q", pkg, ver)
+		spec, err := formatRollbackSpec(pm, pkg, versions[pkg])
+		if err != nil {
+			return nil, err
 		}
-		if pm == PackageManagerDNF || pm == PackageManagerYUM {
-			specs = append(specs, pkg+"-"+ver)
-		} else {
-			specs = append(specs, pkg+"="+ver)
-		}
+		specs = append(specs, spec)
 	}
 	return specs, nil
 }
 
-func buildRollbackArgs(pm PackageManager, specs []string) ([]string, []string) {
-	switch pm {
-	case PackageManagerAPT:
-		args := append([]string{"-y", "--allow-downgrades", "install", "--"}, specs...)
-		return args, []string{"DEBIAN_FRONTEND=noninteractive"}
-	case PackageManagerDNF, PackageManagerYUM:
-		args := append([]string{"-y", "downgrade", "--"}, specs...)
-		return args, nil
-	case PackageManagerAPK:
-		args := append([]string{"add", "--"}, specs...)
-		return args, nil
-	default:
-		return nil, nil
+var rpmFamilyPMs = map[PackageManager]bool{
+	PackageManagerDNF:    true,
+	PackageManagerYUM:    true,
+	PackageManagerZypper: true,
+}
+
+func formatRollbackSpec(pm PackageManager, pkg, ver string) (string, error) {
+	if !validPackageNameRe.MatchString(pkg) || !validVersionRe.MatchString(ver) {
+		return "", fmt.Errorf("invalid rollback package specification %q=%q", pkg, ver)
 	}
+	if rpmFamilyPMs[pm] {
+		return pkg + "-" + ver, nil
+	}
+	return pkg + "=" + ver, nil
+}
+
+var rollbackArgBuilders = map[PackageManager]pmArgsBuilder{
+	PackageManagerAPT: func(specs []string) ([]string, []string) {
+		return append([]string{"-y", "--allow-downgrades", "install", "--"}, specs...),
+			[]string{"DEBIAN_FRONTEND=noninteractive"}
+	},
+	PackageManagerDNF: func(specs []string) ([]string, []string) {
+		return append([]string{"-y", "downgrade", "--"}, specs...), nil
+	},
+	PackageManagerYUM: func(specs []string) ([]string, []string) {
+		return append([]string{"-y", "downgrade", "--"}, specs...), nil
+	},
+	PackageManagerZypper: func(specs []string) ([]string, []string) {
+		return zypperRollbackArgs(specs), nil
+	},
+	PackageManagerAPK: func(specs []string) ([]string, []string) {
+		return append([]string{"add", "--"}, specs...), nil
+	},
+}
+
+func buildRollbackArgs(pm PackageManager, specs []string) ([]string, []string) {
+	if fn, ok := rollbackArgBuilders[pm]; ok {
+		return fn(specs)
+	}
+	return nil, nil
+}
+
+var removeArgBuilders = map[PackageManager]pmArgsBuilder{
+	PackageManagerAPT: func(pkgs []string) ([]string, []string) {
+		return append([]string{"-y", "remove", "--"}, pkgs...),
+			[]string{"DEBIAN_FRONTEND=noninteractive"}
+	},
+	PackageManagerDNF: func(pkgs []string) ([]string, []string) {
+		return append([]string{"-y", "remove", "--"}, pkgs...), nil
+	},
+	PackageManagerYUM: func(pkgs []string) ([]string, []string) {
+		return append([]string{"-y", "remove", "--"}, pkgs...), nil
+	},
+	PackageManagerZypper: func(pkgs []string) ([]string, []string) {
+		return zypperRemoveArgs(pkgs), nil
+	},
+	PackageManagerAPK: func(pkgs []string) ([]string, []string) {
+		return append([]string{"del", "--"}, pkgs...), nil
+	},
+}
+
+func buildRemoveArgs(pm PackageManager, packages []string) ([]string, []string) {
+	if fn, ok := removeArgBuilders[pm]; ok {
+		return fn(packages)
+	}
+	return nil, nil
 }
 
 // NewNativeExecutor wires all native Linux Phase 3 patching components with AllowMutation defaulting to false.

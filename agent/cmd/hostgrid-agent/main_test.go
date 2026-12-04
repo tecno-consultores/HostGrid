@@ -70,31 +70,32 @@ func TestCLIEnrollAndScanWithProxyEndToEnd(t *testing.T) {
 			return
 		}
 		connectTunnels.Add(1)
-		destConn, err := net.DialTimeout("tcp", r.Host, 5*time.Second)
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		destConn, err := dialer.DialContext(r.Context(), "tcp", r.Host)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
-			destConn.Close()
+			_ = destConn.Close()
 			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
 			return
 		}
 		clientConn, _, err := hijacker.Hijack()
 		if err != nil {
-			destConn.Close()
+			_ = destConn.Close()
 			return
 		}
 		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		go func() {
-			defer destConn.Close()
-			defer clientConn.Close()
+			defer func() { _ = destConn.Close() }()
+			defer func() { _ = clientConn.Close() }()
 			_, _ = io.Copy(destConn, clientConn)
 		}()
 		go func() {
-			defer destConn.Close()
-			defer clientConn.Close()
+			defer func() { _ = destConn.Close() }()
+			defer func() { _ = clientConn.Close() }()
 			_, _ = io.Copy(clientConn, destConn)
 		}()
 	}))

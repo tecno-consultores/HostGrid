@@ -134,7 +134,10 @@ func TestNativeRepoVerifierAndDryRunnerAndApplierAndRollback(t *testing.T) {
 	mustWrite("etc/apt/sources.list", "deb https://mirror.internal/debian bookworm main\n")
 	mustWrite("etc/apt/trusted.gpg.d/debian.gpg", "fake-keyring-bytes")
 	mustWrite("proc/sys/kernel/osrelease", "6.1.0-26-amd64\n")
-	mustWrite("etc/init.d/sshd", "#!/bin/sh\n")
+	mustWrite("etc/init.d/sshd", "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(filepath.Join(root, "etc/init.d/sshd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	mustWrite(
 		"var/lib/dpkg/status",
 		"Package: openssh-server\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1:9.2p1-2+deb12u1\n\n"+

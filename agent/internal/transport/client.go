@@ -21,6 +21,8 @@ import (
 	"github.com/tecno-consultores/HostGrid/agent/internal/tools"
 )
 
+const maxJSONResponseBytes int64 = 16 << 20 // 16 MiB cap for JSON API responses
+
 // SnapshotPayload matches SPEC.md section 4.5 snapshot ingestion payload.
 type SnapshotPayload struct {
 	HostID           string                    `json:"host_id,omitempty"`
@@ -105,10 +107,11 @@ type PatchJobResult struct {
 
 // Client performs outbound-only pull HTTPS/TLS 1.3 communication with the Control Plane or Relay.
 type Client struct {
-	BaseURL      string
-	Credential   string
-	AgentVersion string
-	HTTPClient   *http.Client
+	BaseURL        string
+	Credential     string
+	AgentVersion   string
+	HTTPClient     *http.Client
+	DownloadClient *http.Client
 }
 
 // ClientOptions configures TLS 1.3, custom CA pinning, optional mTLS client certs, and proxy/relay routing.
@@ -125,69 +128,22 @@ type ClientOptions struct {
 
 // NewClient constructs a hardened outbound-only HTTP/HTTPS client enforcing TLS 1.3.
 func NewClient(opts ClientOptions) (*Client, error) {
-	if hasASCIIControlChar(opts.ServerURL) {
-		return nil, errors.New("invalid server URL: control characters are not allowed")
+	if err := validateServerURL(opts.ServerURL); err != nil {
+		return nil, err
 	}
-	parsedURL, err := url.Parse(strings.TrimRight(opts.ServerURL, "/"))
-	if err != nil || parsedURL.Host == "" {
-		return nil, errors.New("invalid server URL")
+	proxyFunc, err := resolveProxyFunc(opts.ProxyURL)
+	if err != nil {
+		return nil, err
 	}
-	if parsedURL.Scheme != "https" && !isLoopbackHost(parsedURL.Hostname()) {
-		return nil, errors.New("HTTPS is mandatory for non-loopback control plane URLs")
+	tlsCfg, err := buildTLSConfig(opts)
+	if err != nil {
+		return nil, err
 	}
-
-	proxyFunc := http.ProxyFromEnvironment
-	if opts.ProxyURL != "" {
-		if hasASCIIControlChar(opts.ProxyURL) {
-			return nil, errors.New("invalid proxy URL: control characters are not allowed")
-		}
-		if trimmedProxy := strings.Trim(opts.ProxyURL, " "); trimmedProxy != "" {
-			parsedProxy, proxyErr := parseProxyURL(trimmedProxy)
-			if proxyErr != nil {
-				return nil, proxyErr
-			}
-			proxyFunc = http.ProxyURL(parsedProxy)
-		}
-	}
-
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-	}
-	if opts.CACertPath != "" {
-		pemBytes, readErr := os.ReadFile(opts.CACertPath)
-		if readErr != nil {
-			return nil, fmt.Errorf("read CA cert: %w", readErr)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemBytes) {
-			return nil, errors.New("failed to parse CA certificate PEM")
-		}
-		tlsCfg.RootCAs = pool
-	}
-	if (opts.ClientCertPath == "") != (opts.ClientKeyPath == "") {
-		return nil, errors.New("both client certificate and private key must be specified for mTLS")
-	}
-	if opts.ClientCertPath != "" && opts.ClientKeyPath != "" {
-		cert, certErr := tls.LoadX509KeyPair(opts.ClientCertPath, opts.ClientKeyPath)
-		if certErr != nil {
-			return nil, fmt.Errorf("load mTLS client certificate: %w", certErr)
-		}
-		tlsCfg.Certificates = []tls.Certificate{cert}
-	}
-
+	tr := cloneBaseTransport(proxyFunc, tlsCfg)
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	tr.Proxy = proxyFunc
-	tr.TLSClientConfig = tlsCfg
-
 	return &Client{
 		BaseURL:      strings.TrimRight(opts.ServerURL, "/"),
 		Credential:   opts.Credential,
@@ -196,7 +152,104 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			Timeout:   timeout,
 			Transport: tr,
 		},
+		DownloadClient: &http.Client{
+			Timeout:   0, // Bounded by caller ctx; never truncates large streaming downloads at 30s
+			Transport: tr,
+		},
 	}, nil
+}
+
+func isPermittedServerScheme(parsed *url.URL) bool {
+	return parsed.Scheme == "https" || isLoopbackHost(parsed.Hostname())
+}
+
+func validateServerURL(raw string) error {
+	if hasASCIIControlChar(raw) {
+		return errors.New("invalid server URL: control characters are not allowed")
+	}
+	parsedURL, err := url.Parse(strings.TrimRight(raw, "/"))
+	if err != nil || parsedURL.Host == "" {
+		return errors.New("invalid server URL")
+	}
+	if !isPermittedServerScheme(parsedURL) {
+		return errors.New("HTTPS is mandatory for non-loopback control plane URLs")
+	}
+	return nil
+}
+
+func resolveProxyFunc(raw string) (func(*http.Request) (*url.URL, error), error) {
+	if raw == "" {
+		return http.ProxyFromEnvironment, nil
+	}
+	if hasASCIIControlChar(raw) {
+		return nil, errors.New("invalid proxy URL: control characters are not allowed")
+	}
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" {
+		return http.ProxyFromEnvironment, nil
+	}
+	parsedProxy, err := parseProxyURL(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	return http.ProxyURL(parsedProxy), nil
+}
+
+func buildTLSConfig(opts ClientOptions) (*tls.Config, error) {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS13}
+	if err := attachCustomCA(tlsCfg, opts.CACertPath); err != nil {
+		return nil, err
+	}
+	if err := attachClientMTLS(tlsCfg, opts.ClientCertPath, opts.ClientKeyPath); err != nil {
+		return nil, err
+	}
+	return tlsCfg, nil
+}
+
+func attachCustomCA(tlsCfg *tls.Config, caPath string) error {
+	if caPath == "" {
+		return nil
+	}
+	pemBytes, err := os.ReadFile(caPath) // #nosec G304 -- operator-provided CA certificate path
+	if err != nil {
+		return fmt.Errorf("read CA cert: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return errors.New("failed to parse CA certificate PEM")
+	}
+	tlsCfg.RootCAs = pool
+	return nil
+}
+
+func attachClientMTLS(tlsCfg *tls.Config, certPath, keyPath string) error {
+	if (certPath == "") != (keyPath == "") {
+		return errors.New("both client certificate and private key must be specified for mTLS")
+	}
+	if certPath == "" {
+		return nil
+	}
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return fmt.Errorf("load mTLS client certificate: %w", err)
+	}
+	tlsCfg.Certificates = []tls.Certificate{cert}
+	return nil
+}
+
+func cloneBaseTransport(
+	proxyFunc func(*http.Request) (*url.URL, error),
+	tlsCfg *tls.Config,
+) *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = proxyFunc
+	tr.TLSClientConfig = tlsCfg
+	return tr
 }
 
 func hasASCIIControlChar(s string) bool {
@@ -213,26 +266,105 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, errors.New("invalid proxy URL: malformed URL syntax")
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return nil, errors.New("unsupported proxy URL scheme (must be http or https)")
+	if err := validateProxySchemeAndHost(parsed); err != nil {
+		return nil, err
 	}
-	if parsed.Opaque != "" || parsed.Host == "" || parsed.Hostname() == "" {
-		return nil, errors.New("invalid proxy URL: host is required")
-	}
-	if portStr := parsed.Port(); portStr != "" {
-		port, portErr := strconv.Atoi(portStr)
-		if portErr != nil || port < 1 || port > 65535 {
-			return nil, errors.New("invalid proxy URL: port must be between 1 and 65535")
-		}
-	}
-	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, errors.New("invalid proxy URL: path, query, and fragment are not supported")
+	if err := validateProxyPortAndPath(parsed); err != nil {
+		return nil, err
 	}
 	return parsed, nil
 }
 
+func hasProxyHost(parsed *url.URL) bool {
+	return parsed.Opaque == "" && parsed.Host != "" && parsed.Hostname() != ""
+}
+
+func validateProxySchemeAndHost(parsed *url.URL) error {
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return errors.New("unsupported proxy URL scheme (must be http or https)")
+	}
+	if !hasProxyHost(parsed) {
+		return errors.New("invalid proxy URL: host is required")
+	}
+	return nil
+}
+
+func validateProxyPort(portStr string) error {
+	if portStr == "" {
+		return nil
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("invalid proxy URL: port must be between 1 and 65535")
+	}
+	return nil
+}
+
+func hasExtraProxyComponents(parsed *url.URL) bool {
+	hasPath := parsed.Path != "" && parsed.Path != "/"
+	return hasPath || parsed.RawQuery != "" || parsed.Fragment != ""
+}
+
+func validateProxyPortAndPath(parsed *url.URL) error {
+	if err := validateProxyPort(parsed.Port()); err != nil {
+		return err
+	}
+	if hasExtraProxyComponents(parsed) {
+		return errors.New("invalid proxy URL: path, query, and fragment are not supported")
+	}
+	return nil
+}
+
 func isLoopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func (c *Client) buildJSONRequest(
+	ctx context.Context,
+	method, path string,
+	reqBody any,
+	withAuth bool,
+	idempotencyKey string,
+) (*http.Request, error) {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	c.setCommonHeaders(req, reqBody != nil, withAuth, idempotencyKey)
+	return req, nil
+}
+
+func (c *Client) setCommonHeaders(req *http.Request, hasBody, withAuth bool, idempotencyKey string) {
+	req.Header.Set("User-Agent", "hostgrid-agent/"+c.AgentVersion)
+	req.Header.Set("X-HostGrid-Protocol-Version", "1")
+	if hasBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if withAuth && c.Credential != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Credential)
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+}
+
+func decodeJSONResponse(resp *http.Response, respBody any) error {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errPayload, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errPayload)))
+	}
+	if respBody == nil {
+		return nil
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseBytes)).Decode(respBody)
 }
 
 func (c *Client) doJSON(
@@ -243,44 +375,16 @@ func (c *Client) doJSON(
 	withAuth bool,
 	idempotencyKey string,
 ) error {
-	var bodyReader io.Reader
-	if reqBody != nil {
-		raw, err := json.Marshal(reqBody)
-		if err != nil {
-			return err
-		}
-		bodyReader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bodyReader)
+	req, err := c.buildJSONRequest(ctx, method, path, reqBody, withAuth, idempotencyKey)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "hostgrid-agent/"+c.AgentVersion)
-	req.Header.Set("X-HostGrid-Protocol-Version", "1")
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if withAuth && c.Credential != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Credential)
-	}
-	if idempotencyKey != "" {
-		req.Header.Set("Idempotency-Key", idempotencyKey)
-	}
-
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.HTTPClient.Do(req) // #nosec G704 -- BaseURL is validated by validateServerURL (TLS 1.3 enforced)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errPayload, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errPayload)))
-	}
-	if respBody != nil {
-		return json.NewDecoder(resp.Body).Decode(respBody)
-	}
-	return nil
+	defer func() { _ = resp.Body.Close() }()
+	return decodeJSONResponse(resp, respBody)
 }
 
 // Enroll registers the agent using a one-time enrollment token.
@@ -338,23 +442,30 @@ func (c *Client) FetchToolManifest(ctx context.Context, tool, version string) (*
 	return &out, nil
 }
 
-// DownloadToolStream opens an authenticated stream for downloading a tool tarball.
+func (c *Client) streamingClient() *http.Client {
+	if c.DownloadClient != nil {
+		return c.DownloadClient
+	}
+	return c.HTTPClient
+}
+
+func isAllowedBundleDownloadPath(downloadPath string) bool {
+	return strings.HasPrefix(downloadPath, "/api/v1/bundles/") &&
+		!strings.Contains(downloadPath, "..") &&
+		!strings.Contains(downloadPath, "://")
+}
+
+// DownloadToolStream opens an authenticated stream for downloading a tool tarball without a 30s cutoff.
 func (c *Client) DownloadToolStream(ctx context.Context, downloadPath string) (io.ReadCloser, error) {
-	if !strings.HasPrefix(downloadPath, "/api/v1/bundles/") ||
-		strings.Contains(downloadPath, "..") ||
-		strings.Contains(downloadPath, "://") {
+	if !isAllowedBundleDownloadPath(downloadPath) {
 		return nil, fmt.Errorf("disallowed tool bundle download path %q", downloadPath)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+downloadPath, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "hostgrid-agent/"+c.AgentVersion)
-	req.Header.Set("X-HostGrid-Protocol-Version", "1")
-	if c.Credential != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Credential)
-	}
-	resp, err := c.HTTPClient.Do(req)
+	c.setCommonHeaders(req, false, true, "")
+	resp, err := c.streamingClient().Do(req) // #nosec G704 -- BaseURL and relative /api/v1/bundles/ path validated above
 	if err != nil {
 		return nil, err
 	}

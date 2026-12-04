@@ -92,6 +92,28 @@ func TestExportOfflineBundleEd25519AndHMAC(t *testing.T) {
 	if hmacManifest.SignatureMode != "hmac_host" {
 		t.Fatalf("expected hmac_host signature_mode, got %s", hmacManifest.SignatureMode)
 	}
+
+	// Verify HKDF-SHA256 derived signature matches RFC 5869 contract shared with Python server.
+	expectedSig := transport.DeriveExpectedBundleHMACForTest("hg_agent_test_credential_value", hmacEntries["manifest.json"])
+	if string(hmacEntries["manifest.sig"]) != expectedSig {
+		t.Fatalf("HMAC signature does not use HKDF-SHA256 contract: got=%q want=%q", string(hmacEntries["manifest.sig"]), expectedSig)
+	}
+}
+
+func TestDownloadClientHasNo30sCutoff(t *testing.T) {
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    "http://127.0.0.1:8000",
+		AgentVersion: "0.2.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.HTTPClient.Timeout != 30e9 {
+		t.Fatalf("expected default JSON client 30s timeout, got %v", client.HTTPClient.Timeout)
+	}
+	if client.DownloadClient == nil || client.DownloadClient.Timeout != 0 {
+		t.Fatalf("expected dedicated DownloadClient with Timeout=0, got %+v", client.DownloadClient)
+	}
 }
 
 func TestClientRejectsNonHTTPSRemote(t *testing.T) {
@@ -129,12 +151,12 @@ func readTarEntries(t *testing.T, path string) map[string][]byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	gzr, err := gzip.NewReader(f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer gzr.Close()
+	defer func() { _ = gzr.Close() }()
 	tr := tar.NewReader(gzr)
 	out := make(map[string][]byte)
 	for {

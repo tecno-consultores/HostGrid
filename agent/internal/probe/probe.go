@@ -63,7 +63,7 @@ func (e Env) pathExists(rel string) bool {
 }
 
 func (e Env) readTrimmed(rel string) string {
-	data, err := os.ReadFile(e.join(rel))
+	data, err := os.ReadFile(e.join(rel)) // #nosec G304 -- reading fixed system metadata files under RootDir
 	if err != nil {
 		return ""
 	}
@@ -81,8 +81,7 @@ func (e Env) hasBinary(name string) (string, bool) {
 	return p, true
 }
 
-// Run executes the Capability Probe without failing on missing modern binaries.
-func Run(env Env) ProbeResult {
+func fillEnvDefaults(env Env) Env {
 	if env.RootDir == "" {
 		env.RootDir = "/"
 	}
@@ -95,38 +94,52 @@ func Run(env Env) ProbeResult {
 	if env.Arch == "" {
 		env.Arch = runtime.GOARCH
 	}
+	return env
+}
 
+// Run executes the Capability Probe without failing on missing modern binaries.
+func Run(env Env) ProbeResult {
+	env = fillEnvDefaults(env)
+	hostname := resolveHostname(env)
+	osFamily, osName, osVersion := detectOS(env)
+	kernel := fallbackString(env.readTrimmed("/proc/sys/kernel/osrelease"), "unknown")
+	initSystem := detectInitSystem(env)
+
+	return ProbeResult{
+		Hostname:      hostname,
+		MachineIDHash: computeMachineIDHash(env, hostname),
+		OSFamily:      osFamily,
+		OSName:        osName,
+		OSVersion:     osVersion,
+		KernelVersion: kernel,
+		Arch:          normalizeArch(env.Arch),
+		InitSystem:    initSystem,
+		Capabilities:  probeAllCapabilities(env, initSystem),
+	}
+}
+
+func resolveHostname(env Env) string {
 	hostname, err := env.Hostname()
 	if err != nil || strings.TrimSpace(hostname) == "" {
-		hostname = "unknown-host"
+		return "unknown-host"
 	}
-	osFamily, osName, osVersion := detectOS(env)
-	kernel := env.readTrimmed("/proc/sys/kernel/osrelease")
-	if kernel == "" {
-		kernel = "unknown"
-	}
-	initSystem := detectInitSystem(env)
-	machineHash := computeMachineIDHash(env, hostname)
-	arch := normalizeArch(env.Arch)
+	return hostname
+}
 
-	caps := map[string]CapabilityItem{
+func fallbackString(val, fallback string) string {
+	if val == "" {
+		return fallback
+	}
+	return val
+}
+
+func probeAllCapabilities(env Env, initSystem string) map[string]CapabilityItem {
+	return map[string]CapabilityItem{
 		"network_inspector":  probeNetworkInspector(env),
 		"firewall_inspector": probeFirewallInspector(env),
 		"systemd_security":   probeSystemdSecurity(env, initSystem),
 		"mac_framework":      probeMACFramework(env),
 		"package_manager":    probePackageManager(env),
-	}
-
-	return ProbeResult{
-		Hostname:      hostname,
-		MachineIDHash: machineHash,
-		OSFamily:      osFamily,
-		OSName:        osName,
-		OSVersion:     osVersion,
-		KernelVersion: kernel,
-		Arch:          arch,
-		InitSystem:    initSystem,
-		Capabilities:  caps,
 	}
 }
 
@@ -153,36 +166,38 @@ func computeMachineIDHash(env Env, fallbackHostname string) string {
 
 func detectOS(env Env) (string, string, string) {
 	if content := env.readTrimmed("/etc/os-release"); content != "" {
-		kv := parseOSRelease(content)
-		family := normalizeOSFamily(kv["ID"], kv["ID_LIKE"])
-		name := kv["NAME"]
-		if name == "" {
-			name = kv["PRETTY_NAME"]
-		}
-		if name == "" {
-			name = "Linux"
-		}
-		ver := kv["VERSION_ID"]
-		if ver == "" {
-			ver = "unknown"
-		}
-		return family, name, ver
+		return parseOSFromRelease(content)
 	}
+	return detectLegacyOS(env)
+}
+
+func parseOSFromRelease(content string) (string, string, string) {
+	kv := parseOSRelease(content)
+	family := normalizeOSFamily(kv["ID"], kv["ID_LIKE"])
+	name := fallbackString(fallbackString(kv["NAME"], kv["PRETTY_NAME"]), "Linux")
+	ver := fallbackString(kv["VERSION_ID"], "unknown")
+	return family, name, ver
+}
+
+func detectLegacyOS(env Env) (string, string, string) {
 	if debVer := env.readTrimmed("/etc/debian_version"); debVer != "" {
 		return "debian", "Debian GNU/Linux", strings.Split(debVer, ".")[0]
 	}
 	if rh := env.readTrimmed("/etc/redhat-release"); rh != "" {
-		lower := strings.ToLower(rh)
-		family := "rhel"
-		if strings.Contains(lower, "centos") {
-			family = "centos"
-		}
-		return family, rh, extractFirstVersion(rh)
+		return parseRedHatRelease(rh)
 	}
 	if alp := env.readTrimmed("/etc/alpine-release"); alp != "" {
 		return "alpine", "Alpine Linux", alp
 	}
 	return "other", "Unknown Linux", "unknown"
+}
+
+func parseRedHatRelease(rh string) (string, string, string) {
+	family := "rhel"
+	if strings.Contains(strings.ToLower(rh), "centos") {
+		family = "centos"
+	}
+	return family, rh, extractFirstVersion(rh)
 }
 
 func parseOSRelease(content string) map[string]string {
@@ -192,40 +207,48 @@ func parseOSRelease(content string) map[string]string {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		parts := strings.SplitN(trimmed, "=", 2)
-		if len(parts) != 2 {
-			continue
+		if k, v, ok := strings.Cut(trimmed, "="); ok {
+			out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), "\"'")
 		}
-		k := strings.TrimSpace(parts[0])
-		v := strings.Trim(strings.TrimSpace(parts[1]), "\"'")
-		out[k] = v
 	}
 	return out
 }
 
 func normalizeOSFamily(id, idLike string) string {
-	combined := strings.ToLower(strings.TrimSpace(id))
-	switch combined {
+	if family := exactOSFamily(strings.ToLower(strings.TrimSpace(id))); family != "" {
+		return family
+	}
+	return likeOSFamily(strings.ToLower(idLike))
+}
+
+func exactOSFamily(id string) string {
+	switch id {
 	case "debian", "ubuntu", "centos", "rhel", "alpine":
-		return combined
+		return id
 	case "sles", "opensuse", "opensuse-leap", "opensuse-tumbleweed":
 		return "suse"
 	case "rocky", "almalinux", "ol", "fedora":
 		return "rhel"
-	}
-	like := strings.ToLower(idLike)
-	switch {
-	case strings.Contains(like, "ubuntu"):
-		return "ubuntu"
-	case strings.Contains(like, "debian"):
-		return "debian"
-	case strings.Contains(like, "rhel"), strings.Contains(like, "centos"):
-		return "rhel"
-	case strings.Contains(like, "suse"):
-		return "suse"
 	default:
-		return "other"
+		return ""
 	}
+}
+
+var osLikeMappings = []struct{ token, family string }{
+	{"ubuntu", "ubuntu"},
+	{"debian", "debian"},
+	{"rhel", "rhel"},
+	{"centos", "rhel"},
+	{"suse", "suse"},
+}
+
+func likeOSFamily(like string) string {
+	for _, m := range osLikeMappings {
+		if strings.Contains(like, m.token) {
+			return m.family
+		}
+	}
+	return "other"
 }
 
 func extractFirstVersion(text string) string {
@@ -238,17 +261,16 @@ func extractFirstVersion(text string) string {
 }
 
 func detectInitSystem(env Env) string {
-	if env.pathExists("/run/systemd/system") {
-		return "systemd"
+	checks := []struct{ path, init string }{
+		{"/run/systemd/system", "systemd"},
+		{"/run/openrc", "openrc"},
+		{"/sbin/initctl", "upstart"},
+		{"/etc/init.d", "sysvinit"},
 	}
-	if env.pathExists("/run/openrc") {
-		return "openrc"
-	}
-	if env.pathExists("/sbin/initctl") {
-		return "upstart"
-	}
-	if env.pathExists("/etc/init.d") {
-		return "sysvinit"
+	for _, c := range checks {
+		if env.pathExists(c.path) {
+			return c.init
+		}
 	}
 	return "unknown"
 }
@@ -263,11 +285,7 @@ func probeNetworkInspector(env Env) CapabilityItem {
 	if env.pathExists("/proc/net/tcp") {
 		return CapabilityItem{Status: "supported", Binary: "/proc/net/tcp", FallbackUsed: true}
 	}
-	return CapabilityItem{
-		Status:       "not_supported_on_os",
-		Reason:       "no_ss_netstat_or_proc_net_tcp",
-		FallbackUsed: false,
-	}
+	return CapabilityItem{Status: "not_supported_on_os", Reason: "no_ss_netstat_or_proc_net_tcp"}
 }
 
 func probeFirewallInspector(env Env) CapabilityItem {
@@ -277,29 +295,17 @@ func probeFirewallInspector(env Env) CapabilityItem {
 	if _, ok := env.hasBinary("iptables"); ok {
 		return CapabilityItem{Status: "supported", Binary: "iptables", FallbackUsed: true}
 	}
-	return CapabilityItem{
-		Status:       "not_supported_on_os",
-		Reason:       "no_nftables_or_iptables_detected",
-		FallbackUsed: false,
-	}
+	return CapabilityItem{Status: "not_supported_on_os", Reason: "no_nftables_or_iptables_detected"}
 }
 
 func probeSystemdSecurity(env Env, initSystem string) CapabilityItem {
 	if initSystem != "systemd" {
-		return CapabilityItem{
-			Status:       "not_supported_on_os",
-			Reason:       "init_system_is_" + initSystem,
-			FallbackUsed: false,
-		}
+		return CapabilityItem{Status: "not_supported_on_os", Reason: "init_system_is_" + initSystem}
 	}
 	if _, ok := env.hasBinary("systemctl"); ok {
 		return CapabilityItem{Status: "supported", Binary: "systemctl", FallbackUsed: false}
 	}
-	return CapabilityItem{
-		Status:       "not_supported_on_os",
-		Reason:       "systemctl_binary_missing",
-		FallbackUsed: false,
-	}
+	return CapabilityItem{Status: "not_supported_on_os", Reason: "systemctl_binary_missing"}
 }
 
 func probeMACFramework(env Env) CapabilityItem {
@@ -309,26 +315,18 @@ func probeMACFramework(env Env) CapabilityItem {
 	if _, ok := env.hasBinary("getenforce"); ok {
 		return CapabilityItem{Status: "supported", Binary: "getenforce", FallbackUsed: false}
 	}
-	return CapabilityItem{
-		Status:       "not_supported_on_os",
-		Reason:       "no_selinux_or_apparmor_detected",
-		FallbackUsed: false,
-	}
+	return CapabilityItem{Status: "not_supported_on_os", Reason: "no_selinux_or_apparmor_detected"}
 }
 
 func probePackageManager(env Env) CapabilityItem {
 	if env.pathExists("/var/lib/dpkg/status") {
-		return CapabilityItem{Status: "supported", Binary: "/var/lib/dpkg/status", FallbackUsed: false}
+		return CapabilityItem{Status: "supported", Binary: "/var/lib/dpkg/status"}
 	}
 	if _, ok := env.hasBinary("rpm"); ok {
-		return CapabilityItem{Status: "supported", Binary: "rpm", FallbackUsed: false}
+		return CapabilityItem{Status: "supported", Binary: "rpm"}
 	}
 	if env.pathExists("/lib/apk/db/installed") {
-		return CapabilityItem{Status: "supported", Binary: "/lib/apk/db/installed", FallbackUsed: false}
+		return CapabilityItem{Status: "supported", Binary: "/lib/apk/db/installed"}
 	}
-	return CapabilityItem{
-		Status:       "not_supported_on_os",
-		Reason:       "no_supported_package_database",
-		FallbackUsed: false,
-	}
+	return CapabilityItem{Status: "not_supported_on_os", Reason: "no_supported_package_database"}
 }

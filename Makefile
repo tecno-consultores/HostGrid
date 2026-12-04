@@ -2,6 +2,7 @@
 
 VERSION ?= 0.2.0
 GO_IMAGE ?= golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+GOLANGCI_IMAGE ?= golangci/golangci-lint@sha256:2ba875b990f1d8501ad4ec19be1ea0701e316ec3a4b764f7b129f62f01318bbf
 PY_IMAGE ?= python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 NODE_IMAGE ?= node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
 PG_IMAGE ?= postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -64,7 +65,7 @@ build-agent: ## Compila hostgrid-agent estático (CGO_ENABLED=0) para amd64, arm
 			done; \
 			cd /workspace/dist/agent && sha256sum hostgrid-agent-linux-* > SHA256SUMS'
 
-lint-agent: ## Ejecuta gofmt check y go vet sobre el agente Go
+lint-agent: ## Ejecuta gofmt, go vet y golangci-lint (CC <= 5) sobre el agente Go 1.27
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
@@ -76,16 +77,26 @@ lint-agent: ## Ejecuta gofmt check y go vet sobre el agente Go
 			unformatted=$$(gofmt -l .); \
 			if [ -n "$$unformatted" ]; then echo "Archivos sin gofmt:"; echo "$$unformatted"; exit 1; fi; \
 			go vet ./...'
+	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e GOCACHE=/tmp/go-build \
+		-e GOMODCACHE=/tmp/go-mod \
+		-e GOLANGCI_LINT_CACHE=/tmp/golangci-cache \
+		-v "$(CURDIR):/workspace:ro" \
+		-w /workspace/agent \
+		"$(GOLANGCI_IMAGE)" golangci-lint run --config /workspace/.golangci.yml ./...
 
-test-agent: ## Ejecuta pruebas unitarias del agente Go en contenedor efímero
+test-agent: ## Ejecuta pruebas unitarias y cobertura del agente Go en contenedor efímero
+	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
 		-e GOMODCACHE=/tmp/go-mod \
 		-e CGO_ENABLED=0 \
 		-v "$(AGENT_DIR):/src:ro" \
+		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /src \
-		"$(GO_IMAGE)" go test -v ./...
+		"$(GO_IMAGE)" go test -v -coverprofile=/coverage/agent.cover ./...
 
 build-relay: ## Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y arm64
 	@mkdir -p "$(DIST_RELAY_DIR)"
