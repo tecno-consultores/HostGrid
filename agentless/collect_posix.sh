@@ -1,38 +1,62 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
 # HostGrid Plan B Agentless Collector (Pure POSIX /bin/sh — zero external runtime deps).
+# Supports Linux 2.6.x+, Debian/Ubuntu/RHEL/SUSE/Alpine/BusyBox, FreeBSD/OpenBSD, and Solaris.
 # Usage: ssh -T root@legacy-host < agentless/collect_posix.sh > host.json
 # Ingest via: POST /api/v1/snapshots/import-agentless
 
 set -eu
 
+ROOT="${HOSTGRID_ROOT_DIR:-}"
+if [ "$ROOT" = "/" ]; then
+    ROOT=""
+fi
+DISABLE_BIN="${HOSTGRID_DISABLE_HOST_BINARIES:-0}"
+
+# Pure POSIX awk JSON string escaper (zero GNU sed extensions).
 json_escape() {
     printf '%s' "$1" \
         | tr -d '\000-\010\013\014\015\016-\037\177' \
-        | sed \
-            -e 's/\\/\\\\/g' \
-            -e 's/"/\\"/g' \
-            -e 's/	/\\t/g' \
-        | awk 'NR>1{printf "\\n"}{printf "%s",$0}'
+        | awk '
+            BEGIN { RS = "\n"; ORS = "" }
+            {
+                s = $0
+                gsub(/\\/, "\\\\", s)
+                gsub(/"/, "\\\"", s)
+                gsub(/\t/, "\\t", s)
+                if (NR > 1) printf "\\n"
+                printf "%s", s
+            }
+        '
 }
 
 compute_sha256() {
+    raw_in="$1"
     if command -v sha256sum >/dev/null 2>&1; then
-        printf '%s' "$1" | sha256sum | awk '{print $1}'
+        printf '%s' "$raw_in" | sha256sum | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$raw_in" | shasum -a 256 | awk '{print tolower($1)}'
+    elif command -v sha256 >/dev/null 2>&1; then
+        printf '%s' "$raw_in" | sha256 -q 2>/dev/null | awk '{print tolower($1)}'
+    elif command -v digest >/dev/null 2>&1; then
+        printf '%s' "$raw_in" | digest -a sha256 | awk '{print tolower($1)}'
     elif command -v openssl >/dev/null 2>&1; then
-        printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+        printf '%s' "$raw_in" | openssl dgst -sha256 | awk '{print tolower($NF)}'
     else
-        # Fallback deterministic 64-hex pad if neither sha256sum nor openssl exists.
-        printf '%s' "$1" | od -An -tx1 | tr -d ' \n' | cut -c1-64 | awk '{printf "%-64s", $0}' | tr ' ' '0'
+        printf 'hostgrid: error: no SHA-256 utility found (sha256sum/shasum/sha256/digest/openssl)\n' >&2
+        exit 1
     fi
 }
 
 detect_hostname() {
-    if command -v hostname >/dev/null 2>&1; then
-        hostname 2>/dev/null || printf 'unknown-host'
-    elif [ -r /proc/sys/kernel/hostname ]; then
-        cat /proc/sys/kernel/hostname
+    if [ -n "${HOSTGRID_HOSTNAME:-}" ]; then
+        printf '%s' "$HOSTGRID_HOSTNAME"
+    elif [ -r "$ROOT/proc/sys/kernel/hostname" ] && [ -s "$ROOT/proc/sys/kernel/hostname" ]; then
+        tr -d ' \r\n' < "$ROOT/proc/sys/kernel/hostname"
+    elif command -v hostname >/dev/null 2>&1; then
+        hostname 2>/dev/null | tr -d '\r\n' || printf 'unknown-host'
     else
-        printf 'unknown-host'
+        uname -n 2>/dev/null | tr -d '\r\n' || printf 'unknown-host'
     fi
 }
 
@@ -48,12 +72,12 @@ detect_arch() {
 
 detect_os() {
     OS_FAMILY="other"
-    OS_NAME="Unknown Linux"
+    OS_NAME="Unknown Unix"
     OS_VERSION="unknown"
-    if [ -r /etc/os-release ]; then
-        raw_id=$(awk -F= '/^ID=/{gsub(/["\047]/,"",$2); print tolower($2); exit}' /etc/os-release)
-        raw_name=$(awk -F= '/^NAME=/{gsub(/["\047]/,"",$2); print $2; exit}' /etc/os-release)
-        raw_ver=$(awk -F= '/^VERSION_ID=/{gsub(/["\047]/,"",$2); print $2; exit}' /etc/os-release)
+    if [ -r "$ROOT/etc/os-release" ] && [ -s "$ROOT/etc/os-release" ]; then
+        raw_id=$(awk -F= '/^ID=/{gsub(/["\047]/,"",$2); print tolower($2); exit}' "$ROOT/etc/os-release")
+        raw_name=$(awk -F= '/^NAME=/{gsub(/["\047]/,"",$2); print $2; exit}' "$ROOT/etc/os-release")
+        raw_ver=$(awk -F= '/^VERSION_ID=/{gsub(/["\047]/,"",$2); print $2; exit}' "$ROOT/etc/os-release")
         case "$raw_id" in
             debian|ubuntu|centos|rhel|alpine) OS_FAMILY="$raw_id" ;;
             sles|opensuse*) OS_FAMILY="suse" ;;
@@ -62,33 +86,37 @@ detect_os() {
         esac
         [ -n "$raw_name" ] && OS_NAME="$raw_name"
         [ -n "$raw_ver" ] && OS_VERSION="$raw_ver"
-    elif [ -r /etc/debian_version ]; then
+    elif [ -r "$ROOT/etc/debian_version" ] && [ -s "$ROOT/etc/debian_version" ]; then
         OS_FAMILY="debian"
         OS_NAME="Debian GNU/Linux"
-        OS_VERSION=$(cut -d. -f1 /etc/debian_version | tr -d ' \r\n')
-    elif [ -r /etc/redhat-release ]; then
-        OS_NAME=$(tr -d '\r\n' < /etc/redhat-release)
+        OS_VERSION=$(cut -d. -f1 "$ROOT/etc/debian_version" | tr -d ' \r\n')
+    elif [ -r "$ROOT/etc/redhat-release" ] && [ -s "$ROOT/etc/redhat-release" ]; then
+        OS_NAME=$(tr -d '\r\n' < "$ROOT/etc/redhat-release")
         case "$(printf '%s' "$OS_NAME" | tr '[:upper:]' '[:lower:]')" in
             *centos*) OS_FAMILY="centos" ;;
             *) OS_FAMILY="rhel" ;;
         esac
         OS_VERSION=$(printf '%s' "$OS_NAME" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]/){print $i; exit}}')
         [ -z "$OS_VERSION" ] && OS_VERSION="unknown"
-    elif [ -r /etc/alpine-release ]; then
+    elif [ -r "$ROOT/etc/alpine-release" ] && [ -s "$ROOT/etc/alpine-release" ]; then
         OS_FAMILY="alpine"
         OS_NAME="Alpine Linux"
-        OS_VERSION=$(tr -d ' \r\n' < /etc/alpine-release)
+        OS_VERSION=$(tr -d ' \r\n' < "$ROOT/etc/alpine-release")
+    else
+        sys_name=$(uname -s 2>/dev/null || printf 'Linux')
+        OS_NAME="$sys_name"
+        OS_VERSION=$(uname -r 2>/dev/null | awk -F- '{print $1}' || printf 'unknown')
     fi
 }
 
 detect_init() {
-    if [ -d /run/systemd/system ]; then
+    if [ -d "$ROOT/run/systemd/system" ]; then
         printf 'systemd'
-    elif [ -d /run/openrc ]; then
+    elif [ -d "$ROOT/run/openrc" ]; then
         printf 'openrc'
-    elif [ -x /sbin/initctl ]; then
+    elif [ -x "$ROOT/sbin/initctl" ]; then
         printf 'upstart'
-    elif [ -d /etc/init.d ]; then
+    elif [ -d "$ROOT/etc/init.d" ] || [ -d "$ROOT/etc/rc.d" ]; then
         printf 'sysvinit'
     else
         printf 'unknown'
@@ -97,7 +125,7 @@ detect_init() {
 
 emit_packages() {
     printf '['
-    if [ -r /var/lib/dpkg/status ]; then
+    if [ -r "$ROOT/var/lib/dpkg/status" ]; then
         awk '
             BEGIN { pkg=""; ver=""; src=""; arch="unknown"; inst=0 }
             /^Package:/ { pkg=$2 }
@@ -105,29 +133,56 @@ emit_packages() {
             /^Source:/ { src=$2 }
             /^Version:/ { ver=$2 }
             /^Architecture:/ { arch=$2 }
-            /^$/ {
+            function flush_pkg(    ep, v) {
                 if (inst && pkg != "" && ver != "") {
                     if (src == "") src=pkg
-                    printf "%s\t%s\t%s\t%s\n", pkg, src, ver, arch
+                    ep=""
+                    v=ver
+                    if (match(v, /^[0-9]+:/)) {
+                        ep=substr(v, 1, RLENGTH-1)
+                        v=substr(v, RLENGTH+1)
+                    }
+                    printf "%s\t%s\t%s\t%s\t%s\n", pkg, src, ep, v, arch
                 }
                 pkg=""; ver=""; src=""; arch="unknown"; inst=0
             }
-            END {
-                if (inst && pkg != "" && ver != "") {
+            /^$/ { flush_pkg() }
+            END { flush_pkg() }
+        ' "$ROOT/var/lib/dpkg/status" | {
+            first_dpkg=1
+            while IFS='	' read -r p_name p_src p_epoch p_ver p_arch; do
+                [ "$first_dpkg" -eq 0 ] && printf ','
+                first_dpkg=0
+                printf '{"package_manager":"dpkg","name":"%s","source_package":"%s","epoch":"%s","version":"%s","release":"","arch":"%s"}' \
+                    "$(json_escape "$p_name")" "$(json_escape "$p_src")" "$(json_escape "$p_epoch")" "$(json_escape "$p_ver")" "$(json_escape "$p_arch")"
+            done
+        }
+    elif [ -r "$ROOT/lib/apk/db/installed" ]; then
+        awk '
+            BEGIN { pkg=""; ver=""; src=""; arch="unknown" }
+            /^P:/ { pkg=substr($0,3) }
+            /^V:/ { ver=substr($0,3) }
+            /^A:/ { arch=substr($0,3) }
+            /^o:/ { src=substr($0,3) }
+            function flush_apk() {
+                if (pkg != "" && ver != "") {
                     if (src == "") src=pkg
                     printf "%s\t%s\t%s\t%s\n", pkg, src, ver, arch
                 }
+                pkg=""; ver=""; src=""; arch="unknown"
             }
-        ' /var/lib/dpkg/status | {
-            first_dpkg=1
+            /^$/ { flush_apk() }
+            END { flush_apk() }
+        ' "$ROOT/lib/apk/db/installed" | {
+            first_apk=1
             while IFS='	' read -r p_name p_src p_ver p_arch; do
-                [ "$first_dpkg" -eq 0 ] && printf ','
-                first_dpkg=0
-                printf '{"package_manager":"dpkg","name":"%s","source_package":"%s","epoch":"","version":"%s","release":"","arch":"%s"}' \
+                [ "$first_apk" -eq 0 ] && printf ','
+                first_apk=0
+                printf '{"package_manager":"apk","name":"%s","source_package":"%s","epoch":"","version":"%s","release":"","arch":"%s"}' \
                     "$(json_escape "$p_name")" "$(json_escape "$p_src")" "$(json_escape "$p_ver")" "$(json_escape "$p_arch")"
             done
         }
-    elif command -v rpm >/dev/null 2>&1; then
+    elif [ "$DISABLE_BIN" != "1" ] && command -v rpm >/dev/null 2>&1; then
         rpm -qa --qf '%{NAME}\t%{SOURCERPM}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' 2>/dev/null | {
             first_rpm=1
             while IFS='	' read -r p_name p_srpm p_epoch p_ver p_rel p_arch; do
@@ -146,135 +201,204 @@ emit_packages() {
                     "$(json_escape "$p_name")" "$(json_escape "$p_src")" "$(json_escape "$p_epoch")" "$(json_escape "$p_ver")" "$(json_escape "$p_rel")" "$(json_escape "$p_arch")"
             done
         }
-    elif [ -r /lib/apk/db/installed ]; then
-        awk '
-            BEGIN { pkg=""; ver=""; src=""; arch="unknown" }
-            /^P:/ { pkg=substr($0,3) }
-            /^V:/ { ver=substr($0,3) }
-            /^A:/ { arch=substr($0,3) }
-            /^o:/ { src=substr($0,3) }
+    elif [ "$DISABLE_BIN" != "1" ] && command -v pkg >/dev/null 2>&1; then
+        pkg query '%n	%v	%q' 2>/dev/null | {
+            first_bsd=1
+            while IFS='	' read -r p_name p_ver p_arch; do
+                [ -z "$p_name" ] && continue
+                [ -z "$p_arch" ] && p_arch="unknown"
+                [ "$first_bsd" -eq 0 ] && printf ','
+                first_bsd=0
+                printf '{"package_manager":"pkg","name":"%s","source_package":"%s","epoch":"","version":"%s","release":"","arch":"%s"}' \
+                    "$(json_escape "$p_name")" "$(json_escape "$p_name")" "$(json_escape "$p_ver")" "$(json_escape "$p_arch")"
+            done
+        }
+    elif [ "$DISABLE_BIN" != "1" ] && command -v pkginfo >/dev/null 2>&1; then
+        pkginfo -l 2>/dev/null | awk '
+            /PKGINST:/ { pkg=$2 }
+            /VERSION:/ { ver=$2 }
+            /ARCH:/ { arch=$2 }
             /^$/ {
-                if (pkg != "" && ver != "") {
-                    if (src == "") src=pkg
-                    printf "%s\t%s\t%s\t%s\n", pkg, src, ver, arch
-                }
-                pkg=""; ver=""; src=""; arch="unknown"
+                if (pkg != "" && ver != "") printf "%s\t%s\t%s\n", pkg, ver, (arch==""?"unknown":arch)
+                pkg=""; ver=""; arch=""
             }
-            END {
-                if (pkg != "" && ver != "") {
-                    if (src == "") src=pkg
-                    printf "%s\t%s\t%s\t%s\n", pkg, src, ver, arch
-                }
-            }
-        ' /lib/apk/db/installed | {
-            first_apk=1
-            while IFS='	' read -r p_name p_src p_ver p_arch; do
-                [ "$first_apk" -eq 0 ] && printf ','
-                first_apk=0
-                printf '{"package_manager":"apk","name":"%s","source_package":"%s","epoch":"","version":"%s","release":"","arch":"%s"}' \
-                    "$(json_escape "$p_name")" "$(json_escape "$p_src")" "$(json_escape "$p_ver")" "$(json_escape "$p_arch")"
+            END { if (pkg != "" && ver != "") printf "%s\t%s\t%s\n", pkg, ver, (arch==""?"unknown":arch) }
+        ' | {
+            first_sol=1
+            while IFS='	' read -r p_name p_ver p_arch; do
+                [ "$first_sol" -eq 0 ] && printf ','
+                first_sol=0
+                printf '{"package_manager":"pkginfo","name":"%s","source_package":"%s","epoch":"","version":"%s","release":"","arch":"%s"}' \
+                    "$(json_escape "$p_name")" "$(json_escape "$p_name")" "$(json_escape "$p_ver")" "$(json_escape "$p_arch")"
             done
         }
     fi
     printf ']'
 }
 
+emit_proc_net_file() {
+    proc_file="$1"
+    proto_name="$2"
+    state_hex="$3"
+    [ -r "$proc_file" ] || return 0
+    awk -v proto="$proto_name" -v want_st="$state_hex" '
+        function hex2dec(h,    i, c, v, n) {
+            h = toupper(h)
+            n = 0
+            for (i = 1; i <= length(h); i++) {
+                c = substr(h, i, 1)
+                v = index("0123456789ABCDEF", c) - 1
+                if (v < 0) return -1
+                n = n * 16 + v
+            }
+            return n
+        }
+        function decode_ip(hexip,    o1, o2, o3, o4, w, base, seg, out) {
+            if (length(hexip) == 8) {
+                o1 = hex2dec(substr(hexip, 7, 2))
+                o2 = hex2dec(substr(hexip, 5, 2))
+                o3 = hex2dec(substr(hexip, 3, 2))
+                o4 = hex2dec(substr(hexip, 1, 2))
+                if (o1 < 0) return ""
+                return sprintf("%d.%d.%d.%d", o1, o2, o3, o4)
+            }
+            if (length(hexip) == 32) {
+                if (hexip == "00000000000000000000000000000000") return "::"
+                if (hexip == "00000000000000000000000001000000") return "::1"
+                out = ""
+                for (w = 0; w < 4; w++) {
+                    base = w * 8 + 1
+                    seg = substr(hexip, base+6, 2) substr(hexip, base+4, 2) ":" substr(hexip, base+2, 2) substr(hexip, base, 2)
+                    out = (w == 0 ? seg : out ":" seg)
+                }
+                return tolower(out)
+            }
+            return ""
+        }
+        NR > 1 && $4 == want_st {
+            split($2, parts, ":")
+            ip = decode_ip(parts[1])
+            port = hex2dec(parts[2])
+            if (ip != "" && port >= 0) {
+                printf "%s\t%s\t%d\t\n", proto, ip, port
+            }
+        }
+    ' "$proc_file"
+}
+
+emit_socket_rows_json() {
+    first_sock=1
+    while IFS='	' read -r s_proto s_addr s_port s_proc; do
+        [ -z "$s_proto" ] && continue
+        case "$s_port" in
+            *[!0-9]*|"") continue ;;
+        esac
+        [ "$first_sock" -eq 0 ] && printf ','
+        first_sock=0
+        printf '{"proto":"%s","local_addr":"%s","port":%s,"process":"%s"}' \
+            "$(json_escape "$s_proto")" "$(json_escape "$s_addr")" "$s_port" "$(json_escape "$s_proc")"
+    done
+}
+
 emit_sockets() {
     printf '['
-    if command -v ss >/dev/null 2>&1; then
-        # Omit -H for legacy iproute2 compatibility; filter valid proto lines directly.
+    if [ "$DISABLE_BIN" != "1" ] && command -v ss >/dev/null 2>&1; then
         ss -tulnp 2>/dev/null | awk '
             $1 ~ /^(tcp|tcp6|udp|udp6)$/ {
                 proc=""
-                if (match($0, /\(\("[^"]+"/)) {
-                    proc=substr($0, RSTART+3, RLENGTH-4)
-                }
-                print $1 "\t" $5 "\t" proc
+                if (match($0, /\(\("[^"]+"/)) proc=substr($0, RSTART+3, RLENGTH-4)
+                ep=$5
+                n=split(ep, p, ":")
+                port=p[n]
+                sub(/:[^:]*$/, "", ep)
+                gsub(/[\[\]]/, "", ep)
+                sub(/%.*$/, "", ep)
+                if (ep == "*" || ep == "") ep="0.0.0.0"
+                print $1 "\t" ep "\t" port "\t" proc
             }
-        ' | {
-            first_ss=1
-            while IFS='	' read -r s_proto s_local s_proc; do
-                s_port=$(printf '%s' "$s_local" | awk -F: '{print $NF}')
-                s_addr=$(printf '%s' "$s_local" | sed 's/:[^:]*$//' | tr -d '[]' | sed 's/%.*$//')
-                [ "$s_addr" = "*" ] && s_addr="0.0.0.0"
-                [ -z "$s_addr" ] && s_addr="0.0.0.0"
-                case "$s_port" in
-                    *[!0-9]*|"") continue ;;
-                esac
-                [ "$first_ss" -eq 0 ] && printf ','
-                first_ss=0
-                printf '{"proto":"%s","local_addr":"%s","port":%s,"process":"%s"}' \
-                    "$s_proto" "$(json_escape "$s_addr")" "$s_port" "$(json_escape "$s_proc")"
-            done
-        }
-    elif command -v netstat >/dev/null 2>&1; then
-        netstat -tulnp 2>/dev/null | awk '
-            /^(tcp|tcp6|udp|udp6)[[:space:]]/ {
-                proc=""
-                for (i=6; i<=NF; i++) {
-                    if ($i ~ /^[0-9]+\//) {
-                        proc=$i
-                        sub(/^[0-9]+\//, "", proc)
-                        sub(/:$/, "", proc)
-                        break
+        ' | emit_socket_rows_json
+    elif [ "$DISABLE_BIN" != "1" ] && command -v netstat >/dev/null 2>&1; then
+        # Try GNU Linux netstat -tulnp first; fall back to BSD/Solaris netstat -an.
+        if ns_out=$(netstat -tulnp 2>/dev/null); then
+            printf '%s\n' "$ns_out" | awk '
+                /^(tcp|tcp6|udp|udp6)[[:space:]]/ {
+                    proc=""
+                    for (i=6; i<=NF; i++) {
+                        if ($i ~ /^[0-9]+\//) {
+                            proc=$i; sub(/^[0-9]+\//, "", proc); sub(/:$/, "", proc); break
+                        }
                     }
+                    ep=$4
+                    n=split(ep, p, ":")
+                    port=p[n]
+                    sub(/:[^:]*$/, "", ep)
+                    gsub(/[\[\]]/, "", ep)
+                    sub(/%.*$/, "", ep)
+                    if (ep == "*" || ep == "") ep="0.0.0.0"
+                    print $1 "\t" ep "\t" port "\t" proc
                 }
-                print $1 "\t" $4 "\t" proc
-            }
-        ' | {
-            first_ns=1
-            while IFS='	' read -r s_proto s_local s_proc; do
-                s_port=$(printf '%s' "$s_local" | awk -F: '{print $NF}')
-                s_addr=$(printf '%s' "$s_local" | sed 's/:[^:]*$//' | tr -d '[]' | sed 's/%.*$//')
-                [ "$s_addr" = "*" ] && s_addr="0.0.0.0"
-                [ -z "$s_addr" ] && s_addr="0.0.0.0"
-                case "$s_port" in
-                    *[!0-9]*|"") continue ;;
-                esac
-                [ "$first_ns" -eq 0 ] && printf ','
-                first_ns=0
-                printf '{"proto":"%s","local_addr":"%s","port":%s,"process":"%s"}' \
-                    "$s_proto" "$(json_escape "$s_addr")" "$s_port" "$(json_escape "$s_proc")"
-            done
-        }
-    elif [ -r /proc/net/tcp ]; then
-        awk '
-            function hex2dec(h,    i, c, v, n) {
-                h = toupper(h)
-                n = 0
-                for (i = 1; i <= length(h); i++) {
-                    c = substr(h, i, 1)
-                    v = index("0123456789ABCDEF", c) - 1
-                    if (v < 0) return -1
-                    n = n * 16 + v
+            ' | emit_socket_rows_json
+        else
+            netstat -an 2>/dev/null | awk '
+                /LISTEN/ && ($1 ~ /^(tcp|tcp4|tcp6)/) {
+                    proto = ($1 ~ /6/) ? "tcp6" : "tcp"
+                    ep = $4
+                    sep = (index(ep, ":") > 0) ? ":" : "."
+                    n = split(ep, p, sep)
+                    port = p[n]
+                    sub((sep == ":" ? /:[^:]*$/ : /\.[^.]*$/), "", ep)
+                    if (ep == "*" || ep == "") ep = (proto == "tcp6" ? "::" : "0.0.0.0")
+                    print proto "\t" ep "\t" port "\t"
                 }
-                return n
-            }
-            NR > 1 && $4 == "0A" {
-                split($2, parts, ":")
-                if (length(parts[1]) == 8) {
-                    o1 = hex2dec(substr(parts[1], 7, 2))
-                    o2 = hex2dec(substr(parts[1], 5, 2))
-                    o3 = hex2dec(substr(parts[1], 3, 2))
-                    o4 = hex2dec(substr(parts[1], 1, 2))
-                    port = hex2dec(parts[2])
-                    if (o1 >= 0 && port >= 0) {
-                        if (emitted > 0) printf ","
-                        emitted++
-                        printf "{\"proto\":\"tcp\",\"local_addr\":\"%d.%d.%d.%d\",\"port\":%d,\"process\":\"\"}", o1, o2, o3, o4, port
-                    }
-                }
-            }
-        ' /proc/net/tcp
+            ' | emit_socket_rows_json
+        fi
+    else
+        {
+            emit_proc_net_file "$ROOT/proc/net/tcp" "tcp" "0A"
+            emit_proc_net_file "$ROOT/proc/net/tcp6" "tcp6" "0A"
+            emit_proc_net_file "$ROOT/proc/net/udp" "udp" "07"
+        } | emit_socket_rows_json
     fi
     printf ']'
+}
+
+probe_init_script_state() {
+    entry_path="$1"
+    svc_name="$2"
+    if [ -x "$entry_path" ]; then
+        if "$entry_path" status >/dev/null 2>&1; then
+            printf 'running'
+            return 0
+        fi
+        printf 'stopped'
+        return 0
+    fi
+    if [ -d "$ROOT/proc" ]; then
+        for comm_file in "$ROOT"/proc/[0-9]*/comm; do
+            [ -r "$comm_file" ] || continue
+            comm_val=$(tr -d '\r\n' < "$comm_file" 2>/dev/null || true)
+            if [ "$comm_val" = "$svc_name" ]; then
+                printf 'running'
+                return 0
+            fi
+        done
+    fi
+    printf 'stopped'
 }
 
 emit_services() {
     init_sys="$1"
     printf '['
     if [ "$init_sys" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
-        systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null | awk '{print $1 "\t" $4}' | {
+        systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null | awk '
+            {
+                if ($1 ~ /\.service$/ && NF >= 4) {
+                    print $1 "\t" $4
+                } else if ($2 ~ /\.service$/ && NF >= 5) {
+                    print $2 "\t" $5
+                }
+            }
+        ' | {
             first_sc=1
             while IFS='	' read -r svc_unit svc_state; do
                 svc_name=$(printf '%s' "$svc_unit" | sed 's/\.service$//')
@@ -285,48 +409,155 @@ emit_services() {
                     "$(json_escape "$svc_name")" "$(json_escape "$svc_state")"
             done
         }
-    elif [ -d /etc/init.d ]; then
+    elif [ -d "$ROOT/etc/init.d" ]; then
         first_init=1
-        for entry in /etc/init.d/*; do
+        for entry in "$ROOT"/etc/init.d/*; do
             [ -f "$entry" ] || continue
             svc_name=$(basename "$entry")
             [ "$svc_name" = "README" ] && continue
+            svc_state=$(probe_init_script_state "$entry" "$svc_name")
             [ "$first_init" -eq 0 ] && printf ','
             first_init=0
-            printf '{"name":"%s","state":"configured","init_system":"%s"}' \
-                "$(json_escape "$svc_name")" "$(json_escape "$init_sys")"
+            printf '{"name":"%s","state":"%s","init_system":"%s"}' \
+                "$(json_escape "$svc_name")" "$(json_escape "$svc_state")" "$(json_escape "$init_sys")"
         done
     fi
     printf ']'
 }
 
+extract_ssh_directive() {
+    directive="$1"
+    # Check sshd_config.d/*.conf first (OpenSSH drop-in precedence), then main sshd_config.
+    if [ -d "$ROOT/etc/ssh/sshd_config.d" ]; then
+        for conf in "$ROOT"/etc/ssh/sshd_config.d/*.conf; do
+            [ -r "$conf" ] || continue
+            found=$(awk -v key="$directive" 'tolower($1)==tolower(key) && $1 !~ /^#/ {print $2; exit}' "$conf" 2>/dev/null || true)
+            if [ -n "$found" ]; then
+                printf '%s' "$found"
+                return 0
+            fi
+        done
+    fi
+    if [ -r "$ROOT/etc/ssh/sshd_config" ]; then
+        awk -v key="$directive" 'tolower($1)==tolower(key) && $1 !~ /^#/ {print $2; exit}' "$ROOT/etc/ssh/sshd_config" 2>/dev/null || true
+    fi
+}
+
 emit_sysctl() {
     first=1
     printf '{'
-    for key in net.ipv4.ip_forward kernel.kptr_restrict kernel.randomize_va_space; do
+    for key in \
+        net.ipv4.ip_forward \
+        kernel.kptr_restrict \
+        kernel.randomize_va_space \
+        net.ipv4.conf.all.rp_filter \
+        net.ipv4.tcp_syncookies \
+        fs.protected_symlinks \
+        fs.protected_hardlinks; do
         rel=$(printf '%s' "$key" | tr '.' '/')
-        if [ -r "/proc/sys/$rel" ]; then
-            val=$(tr -d ' \r\n' < "/proc/sys/$rel")
+        if [ -r "$ROOT/proc/sys/$rel" ]; then
+            val=$(tr -d ' \r\n' < "$ROOT/proc/sys/$rel")
             [ "$first" -eq 0 ] && printf ','
             first=0
             printf '"%s":"%s"' "$key" "$(json_escape "$val")"
         fi
     done
-    if [ -r /etc/ssh/sshd_config ]; then
-        root_login=$(awk '/^[[:space:]]*PermitRootLogin[[:space:]]+/{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null || true)
-        if [ -n "$root_login" ]; then
-            [ "$first" -eq 0 ] && printf ','
-            first=0
-            printf '"ssh.PermitRootLogin":"%s"' "$(json_escape "$root_login")"
-        fi
-        pass_auth=$(awk '/^[[:space:]]*PasswordAuthentication[[:space:]]+/{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null || true)
-        if [ -n "$pass_auth" ]; then
-            [ "$first" -eq 0 ] && printf ','
-            first=0
-            printf '"ssh.PasswordAuthentication":"%s"' "$(json_escape "$pass_auth")"
-        fi
+    root_login=$(extract_ssh_directive "PermitRootLogin")
+    if [ -n "$root_login" ]; then
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        printf '"ssh.PermitRootLogin":"%s"' "$(json_escape "$root_login")"
+    fi
+    pass_auth=$(extract_ssh_directive "PasswordAuthentication")
+    if [ -n "$pass_auth" ]; then
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        printf '"ssh.PasswordAuthentication":"%s"' "$(json_escape "$pass_auth")"
     fi
     printf '}'
+}
+
+emit_repo_sources() {
+    printf '['
+    {
+        if [ -r "$ROOT/etc/apt/sources.list" ]; then
+            awk '!/^[[:space:]]*($|#)/ {print $0}' "$ROOT/etc/apt/sources.list"
+        fi
+        if [ -d "$ROOT/etc/apt/sources.list.d" ]; then
+            for f in "$ROOT"/etc/apt/sources.list.d/*.list; do
+                [ -r "$f" ] || continue
+                awk '!/^[[:space:]]*($|#)/ {print $0}' "$f"
+            done
+        fi
+        for repodir in "$ROOT/etc/yum.repos.d" "$ROOT/etc/zypp/repos.d"; do
+            [ -d "$repodir" ] || continue
+            for f in "$repodir"/*.repo; do
+                [ -r "$f" ] || continue
+                awk 'tolower($0) ~ /^[[:space:]]*(baseurl|mirrorlist|metalink)=/ {gsub(/^[[:space:]]+/,""); print $0}' "$f"
+            done
+        done
+        if [ -r "$ROOT/etc/apk/repositories" ]; then
+            awk '!/^[[:space:]]*($|#)/ {print $0}' "$ROOT/etc/apk/repositories"
+        fi
+    } | {
+        first_repo=1
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            [ "$first_repo" -eq 0 ] && printf ','
+            first_repo=0
+            printf '"%s"' "$(json_escape "$line")"
+        done
+    }
+    printf ']'
+}
+
+emit_capabilities() {
+    init_sys="$1"
+    net_bin="none"; net_st="not_supported_on_os"; net_fb="false"
+    if [ "$DISABLE_BIN" != "1" ] && command -v ss >/dev/null 2>&1; then
+        net_bin="ss"; net_st="supported"
+    elif [ "$DISABLE_BIN" != "1" ] && command -v netstat >/dev/null 2>&1; then
+        net_bin="netstat"; net_st="supported"; net_fb="true"
+    elif [ -r "$ROOT/proc/net/tcp" ]; then
+        net_bin="/proc/net/tcp"; net_st="supported"; net_fb="true"
+    fi
+
+    fw_bin=""; fw_st="not_supported_on_os"; fw_fb="false"
+    if [ "$DISABLE_BIN" != "1" ] && command -v nft >/dev/null 2>&1; then
+        fw_bin="nft"; fw_st="supported"
+    elif [ "$DISABLE_BIN" != "1" ] && command -v iptables >/dev/null 2>&1; then
+        fw_bin="iptables"; fw_st="supported"; fw_fb="true"
+    fi
+
+    sd_bin=""; sd_st="not_supported_on_os"
+    if [ "$init_sys" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
+        sd_bin="systemctl"; sd_st="supported"
+    fi
+
+    mac_bin=""; mac_st="not_supported_on_os"
+    if [ "$DISABLE_BIN" != "1" ] && command -v aa-status >/dev/null 2>&1; then
+        mac_bin="aa-status"; mac_st="supported"
+    elif [ "$DISABLE_BIN" != "1" ] && command -v getenforce >/dev/null 2>&1; then
+        mac_bin="getenforce"; mac_st="supported"
+    fi
+
+    pm_bin=""; pm_st="not_supported_on_os"
+    if [ -r "$ROOT/var/lib/dpkg/status" ]; then
+        pm_bin="/var/lib/dpkg/status"; pm_st="supported"
+    elif [ -r "$ROOT/lib/apk/db/installed" ]; then
+        pm_bin="/lib/apk/db/installed"; pm_st="supported"
+    elif [ "$DISABLE_BIN" != "1" ] && command -v rpm >/dev/null 2>&1; then
+        pm_bin="rpm"; pm_st="supported"
+    elif [ "$DISABLE_BIN" != "1" ] && command -v pkg >/dev/null 2>&1; then
+        pm_bin="pkg"; pm_st="supported"
+    fi
+
+    printf '{"network_inspector":{"status":"%s","binary":"%s","fallback_used":%s},"firewall_inspector":{"status":"%s","binary":"%s","fallback_used":%s},"systemd_security":{"status":"%s","binary":"%s","fallback_used":false},"mac_framework":{"status":"%s","binary":"%s","fallback_used":false},"package_manager":{"status":"%s","binary":"%s","fallback_used":false}}' \
+        "$net_st" "$net_bin" "$net_fb" \
+        "$fw_st" "$fw_bin" "$fw_fb" \
+        "$sd_st" "$sd_bin" \
+        "$mac_st" "$mac_bin" \
+        "$pm_st" "$pm_bin"
 }
 
 HOSTNAME_VAL=$(detect_hostname)
@@ -335,33 +566,20 @@ KERNEL_VAL=$(uname -r 2>/dev/null || printf 'unknown')
 INIT_VAL=$(detect_init)
 detect_os
 
-if [ -r /etc/machine-id ]; then
-    RAW_MID=$(tr -d ' \r\n' < /etc/machine-id)
-elif [ -r /var/lib/dbus/machine-id ]; then
-    RAW_MID=$(tr -d ' \r\n' < /var/lib/dbus/machine-id)
-else
-    RAW_MID="hostgrid-agentless:$HOSTNAME_VAL"
+RAW_MID=""
+if [ -s "$ROOT/etc/machine-id" ] && [ -r "$ROOT/etc/machine-id" ]; then
+    RAW_MID=$(tr -d ' \r\n' < "$ROOT/etc/machine-id")
+fi
+if [ -z "$RAW_MID" ] && [ -s "$ROOT/var/lib/dbus/machine-id" ] && [ -r "$ROOT/var/lib/dbus/machine-id" ]; then
+    RAW_MID=$(tr -d ' \r\n' < "$ROOT/var/lib/dbus/machine-id")
+fi
+if [ -z "$RAW_MID" ]; then
+    RAW_MID="hostgrid-fallback:$HOSTNAME_VAL"
 fi
 MACHINE_HASH=$(compute_sha256 "$RAW_MID")
 COLLECTED_AT=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z" 2>/dev/null || printf '1970-01-01T00:00:00.000Z')
 
-NET_CAP_BIN="none"
-NET_CAP_STATUS="not_supported_on_os"
-NET_CAP_FALLBACK="false"
-if command -v ss >/dev/null 2>&1; then
-    NET_CAP_BIN="ss"
-    NET_CAP_STATUS="supported"
-elif command -v netstat >/dev/null 2>&1; then
-    NET_CAP_BIN="netstat"
-    NET_CAP_STATUS="supported"
-    NET_CAP_FALLBACK="true"
-elif [ -r /proc/net/tcp ]; then
-    NET_CAP_BIN="/proc/net/tcp"
-    NET_CAP_STATUS="supported"
-    NET_CAP_FALLBACK="true"
-fi
-
-printf '{"hostname":"%s","machine_id_hash":"%s","environment":"prod","collected_at":"%s","agent_version":"agentless-posix-1.0","connectivity_mode":"agentless","probe":{"os_family":"%s","os_name":"%s","os_version":"%s","kernel_version":"%s","arch":"%s","init_system":"%s","capabilities":{"network_inspector":{"status":"%s","binary":"%s","fallback_used":%s}}},"packages":' \
+printf '{"hostname":"%s","machine_id_hash":"%s","environment":"prod","collected_at":"%s","agent_version":"agentless-posix-2.0","connectivity_mode":"agentless","probe":{"os_family":"%s","os_name":"%s","os_version":"%s","kernel_version":"%s","arch":"%s","init_system":"%s","capabilities":' \
     "$(json_escape "$HOSTNAME_VAL")" \
     "$MACHINE_HASH" \
     "$COLLECTED_AT" \
@@ -370,11 +588,9 @@ printf '{"hostname":"%s","machine_id_hash":"%s","environment":"prod","collected_
     "$(json_escape "$OS_VERSION")" \
     "$(json_escape "$KERNEL_VAL")" \
     "$ARCH_VAL" \
-    "$INIT_VAL" \
-    "$NET_CAP_STATUS" \
-    "$NET_CAP_BIN" \
-    "$NET_CAP_FALLBACK"
-
+    "$INIT_VAL"
+emit_capabilities "$INIT_VAL"
+printf '},"packages":'
 emit_packages
 printf ',"network":{"listening_sockets":'
 emit_sockets
@@ -382,4 +598,6 @@ printf '},"services":'
 emit_services "$INIT_VAL"
 printf ',"sysctl":'
 emit_sysctl
-printf ',"repos":{"access_ok":null,"configured_sources":[],"check_detail":"agentless_readonly"},"lynis":{"executed":false,"report_dat":""}}\n'
+printf ',"repos":{"access_ok":null,"configured_sources":'
+emit_repo_sources
+printf ',"check_detail":"agentless_readonly"},"lynis":{"executed":false,"report_dat":""}}\n'

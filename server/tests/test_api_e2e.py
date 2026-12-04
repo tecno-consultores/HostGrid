@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import os
 import tarfile
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -458,3 +461,137 @@ async def test_airgapped_bundle_security_and_tool_bundles(
     dl = await api_client.get("/api/v1/bundles/lynis/3.1.4/download", headers=oper_hdr)
     assert dl.status_code == 200
     assert dl.content == tar_payload
+
+
+def _find_collect_posix_script() -> Path:
+    candidates = [
+        Path("/agentless/collect_posix.sh"),
+        Path(__file__).resolve().parents[2] / "agentless" / "collect_posix.sh",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError("agentless/collect_posix.sh not found")
+
+
+def _write_fixture_file(root: Path, rel: str, content: str, mode: int = 0o644) -> None:
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    target.chmod(mode)
+
+
+async def _run_collect_posix(script: Path, root: Path, hostname: str) -> dict[str, object]:
+    env = {
+        **os.environ,
+        "HOSTGRID_ROOT_DIR": str(root),
+        "HOSTGRID_HOSTNAME": hostname,
+        "HOSTGRID_DISABLE_HOST_BINARIES": "1",
+    }
+    proc = await asyncio.create_subprocess_exec(
+        "/bin/sh",
+        str(script),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=15)
+    assert proc.returncode == 0, stderr_bytes.decode("utf-8", errors="replace")
+    parsed: dict[str, object] = json.loads(stdout_bytes.decode("utf-8"))
+    return parsed
+
+
+@pytest.mark.asyncio
+async def test_live_collect_posix_sh_imports_into_agentless_api(
+    api_client: httpx.AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """Execute real POSIX collect_posix.sh across OS profiles and ingest JSON directly via API."""
+    script = _find_collect_posix_script()
+    oper_jwt = await login_as(api_client, "operator_u", "OperPass!123")
+    oper_hdr = {"Authorization": f"Bearer {oper_jwt}"}
+
+    # 1. Debian 8 legacy with 0-byte /etc/machine-id, dpkg epoch, sshd_config.d, and /proc/net/tcp
+    deb_root = tmp_path / "debian8"
+    _write_fixture_file(deb_root, "etc/machine-id", "")
+    _write_fixture_file(deb_root, "etc/debian_version", "8.11\n")
+    _write_fixture_file(
+        deb_root,
+        "var/lib/dpkg/status",
+        (
+            "Package: openssh-server\n"
+            "Status: install ok installed\n"
+            "Architecture: amd64\n"
+            "Source: openssh (1:6.7p1-5+deb8u4)\n"
+            "Version: 1:6.7p1-5+deb8u4\n\n"
+        ),
+    )
+    _write_fixture_file(
+        deb_root,
+        "etc/apt/sources.list",
+        "deb http://archive.debian.org/debian jessie main\n",
+    )
+    _write_fixture_file(deb_root, "etc/ssh/sshd_config", "PermitRootLogin yes\n")
+    _write_fixture_file(
+        deb_root, "etc/ssh/sshd_config.d/10-auth.conf", "PasswordAuthentication yes\n"
+    )
+    _write_fixture_file(deb_root, "proc/sys/net/ipv4/ip_forward", "1\n")
+    _write_fixture_file(
+        deb_root,
+        "proc/net/tcp",
+        "  sl local_address rem_address st\n   0: 00000000:0016 00000000:0000 0A 0\n",
+    )
+    _write_fixture_file(deb_root, "etc/init.d/sshd", "#!/bin/sh\nexit 0\n", mode=0o755)
+
+    payload = await _run_collect_posix(script, deb_root, "legacy-deb8.internal")
+    assert payload["machine_id_hash"] == sha256_hex("hostgrid-fallback:legacy-deb8.internal")
+    probe_obj = payload["probe"]
+    assert isinstance(probe_obj, dict)
+    assert probe_obj["os_family"] == "debian"
+    assert probe_obj["os_version"] == "8"
+    caps = probe_obj["capabilities"]
+    assert isinstance(caps, dict) and len(caps) == 5
+    pkgs = payload["packages"]
+    assert isinstance(pkgs, list) and len(pkgs) == 1
+    assert pkgs[0]["epoch"] == "1"
+    assert pkgs[0]["version"] == "6.7p1-5+deb8u4"
+    sysctl_obj = payload["sysctl"]
+    assert isinstance(sysctl_obj, dict)
+    assert sysctl_obj["ssh.PermitRootLogin"] == "yes"
+    assert sysctl_obj["ssh.PasswordAuthentication"] == "yes"
+    repos_obj = payload["repos"]
+    assert isinstance(repos_obj, dict)
+    assert repos_obj["configured_sources"] == [
+        "deb http://archive.debian.org/debian jessie main"
+    ]
+
+    resp = await api_client.post(
+        "/api/v1/snapshots/import-agentless",
+        headers=oper_hdr,
+        json=payload,
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["eol_status"] == "eol"
+
+    # 2. Alpine BusyBox simulation
+    alp_root = tmp_path / "alpine"
+    _write_fixture_file(alp_root, "etc/alpine-release", "3.16.2\n")
+    _write_fixture_file(
+        alp_root,
+        "lib/apk/db/installed",
+        "P:busybox\nV:1.35.0-r17\nA:x86_64\no:busybox\n\n",
+    )
+    _write_fixture_file(
+        alp_root, "etc/apk/repositories", "https://dl-cdn.alpinelinux.org/alpine/v3.16/main\n"
+    )
+    alp_payload = await _run_collect_posix(script, alp_root, "alpine-edge-01")
+    alp_probe = alp_payload["probe"]
+    assert isinstance(alp_probe, dict) and alp_probe["os_family"] == "alpine"
+    alp_pkgs = alp_payload["packages"]
+    assert isinstance(alp_pkgs, list) and alp_pkgs[0]["package_manager"] == "apk"
+    alp_resp = await api_client.post(
+        "/api/v1/snapshots/import-agentless",
+        headers=oper_hdr,
+        json=alp_payload,
+    )
+    assert alp_resp.status_code == 201, alp_resp.text

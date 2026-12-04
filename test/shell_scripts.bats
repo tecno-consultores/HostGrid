@@ -89,6 +89,40 @@
   [[ "$output" == *'"packages"'* ]]
 }
 
+@test "agentless/collect_posix.sh handles empty machine-id, dpkg epoch, systemctl bullet, sshd_config.d, and all 5 capabilities" {
+  tmproot="$(mktemp -d /tmp/hostgrid-posix-test.XXXXXX)"
+  tmpbin="$(mktemp -d /tmp/hostgrid-posix-bin.XXXXXX)"
+  mkdir -p "$tmproot/etc/apt" "$tmproot/etc/ssh/sshd_config.d" "$tmproot/var/lib/dpkg" "$tmproot/run/systemd/system" "$tmproot/proc/sys/net/ipv4" "$tmproot/proc/net"
+  # Empty 0-byte /etc/machine-id MUST trigger hostgrid-fallback:<hostname>
+  : > "$tmproot/etc/machine-id"
+  printf '8.11\n' > "$tmproot/etc/debian_version"
+  printf 'Package: openssh-server\nStatus: install ok installed\nArchitecture: amd64\nSource: openssh\nVersion: 1:6.7p1-5+deb8u4\n\n' > "$tmproot/var/lib/dpkg/status"
+  printf 'deb http://archive.debian.org/debian jessie main\n' > "$tmproot/etc/apt/sources.list"
+  printf 'PermitRootLogin no\n' > "$tmproot/etc/ssh/sshd_config"
+  printf 'PasswordAuthentication yes\n' > "$tmproot/etc/ssh/sshd_config.d/99-override.conf"
+  printf '1\n' > "$tmproot/proc/sys/net/ipv4/ip_forward"
+  printf '  sl  local_address rem_address st\n   0: 00000000:0016 00000000:0000 0A 0\n' > "$tmproot/proc/net/tcp"
+  cat > "$tmpbin/systemctl" <<'EOF'
+#!/bin/sh
+printf '● sshd.service loaded active running OpenSSH Daemon\n'
+EOF
+  chmod +x "$tmpbin/systemctl"
+
+  expected_hash="$(printf '%s' 'hostgrid-fallback:posix-deb8' | sha256sum | awk '{print $1}')"
+  run env HOSTGRID_ROOT_DIR="$tmproot" HOSTGRID_HOSTNAME="posix-deb8" PATH="$tmpbin:$PATH" sh agentless/collect_posix.sh
+  rm -rf "$tmproot" "$tmpbin"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"\"machine_id_hash\":\"$expected_hash\""* ]]
+  [[ "$output" == *'"epoch":"1","version":"6.7p1-5+deb8u4"'* ]]
+  [[ "$output" == *'"name":"sshd","state":"running","init_system":"systemd"'* ]]
+  [[ "$output" == *'"ssh.PasswordAuthentication":"yes"'* ]]
+  [[ "$output" == *'archive.debian.org'* ]]
+  [[ "$output" == *'"firewall_inspector"'* ]]
+  [[ "$output" == *'"systemd_security"'* ]]
+  [[ "$output" == *'"mac_framework"'* ]]
+  [[ "$output" == *'"package_manager"'* ]]
+}
+
 @test "scripts/backup-postgres.sh prints usage on --help and validates identifiers past arg check" {
   run sh scripts/backup-postgres.sh --help
   [ "$status" -eq 0 ]

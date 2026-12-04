@@ -175,6 +175,7 @@ test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
 		-e COVERAGE_FILE=/tmp/.coverage \
 		-e PYTHONDONTWRITEBYTECODE=1 \
 		-v "$(SERVER_DIR):/src:ro" \
+		-v "$(CURDIR)/agentless:/agentless:ro" \
 		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /src \
 		"$(PY_UV_IMAGE)" bash -c '\
