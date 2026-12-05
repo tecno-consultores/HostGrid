@@ -28,10 +28,10 @@
       "kind": "layers",
       "root": "agent/internal",
       "layers": [
+        "transport",
         "updater",
         "tools",
         "collectors",
-        "transport",
         "probe",
         "config"
       ]

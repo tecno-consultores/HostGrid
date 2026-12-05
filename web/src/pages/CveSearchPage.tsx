@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 import { useCallback, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { CalendarClock, Database, RefreshCw, Search } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
 import { EolBadge, SeverityBadge } from "../components/Badges";
+import { PaginationBar } from "../components/PaginationBar";
 import { useAuth } from "../context/AuthContext";
 import type {
+  CveAdvisoryIn,
   CveFeedFormat,
   CveFeedImportResponse,
   CveSearchResponse,
@@ -15,21 +19,27 @@ import type {
   FleetRescanResponse,
 } from "../types/api";
 
+type UiFeedFormat = CveFeedFormat | "normalized";
+
+const PAGE_LIMIT = 25;
+
 export function CveSearchPage() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<CveSearchResponse | null>(null);
+  const [resultOffset, setResultOffset] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [feedFormat, setFeedFormat] = useState<CveFeedFormat>("osv");
+  const [feedFormat, setFeedFormat] = useState<UiFeedFormat>("osv");
   const [feedEcosystem, setFeedEcosystem] = useState("");
   const [feedPayload, setFeedPayload] = useState("");
   const [rescanOnImport, setRescanOnImport] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncResult, setSyncResult] = useState<CveFeedImportResponse | null>(null);
+  const [normalizedSyncCount, setNormalizedSyncCount] = useState<number | null>(null);
   const [rescanResult, setRescanResult] = useState<FleetRescanResponse | null>(null);
 
   const [eolLoaded, setEolLoaded] = useState(false);
@@ -37,18 +47,22 @@ export function CveSearchPage() {
   const [eolError, setEolError] = useState<string | null>(null);
   const [eolFamilyFilter, setEolFamilyFilter] = useState("");
   const [eolItems, setEolItems] = useState<readonly EolCatalogItem[]>([]);
+  const [eolTotal, setEolTotal] = useState(0);
+  const [eolOffset, setEolOffset] = useState(0);
   const [eolJsonPayload, setEolJsonPayload] = useState("");
   const [eolReevaluate, setEolReevaluate] = useState(true);
   const [eolSaving, setEolSaving] = useState(false);
   const [eolImportResult, setEolImportResult] = useState<EolCatalogImportResponse | null>(null);
   const [eolReevalResult, setEolReevalResult] = useState<EolFleetReevaluateResponse | null>(null);
 
-  const loadEolCatalog = useCallback(async (familyFilter: string) => {
+  const loadEolCatalog = useCallback(async (familyFilter: string, offset = 0) => {
     setEolLoading(true);
     setEolError(null);
     try {
-      const res = await hostGridApi.listEolCatalog(familyFilter);
+      const res = await hostGridApi.listEolCatalog(familyFilter, PAGE_LIMIT, offset);
       setEolItems(res.items);
+      setEolTotal(res.total);
+      setEolOffset(offset);
       setEolLoaded(true);
     } catch (err) {
       setEolError(err instanceof ApiError ? err.detail : "Error cargando catálogo EOL offline.");
@@ -81,7 +95,7 @@ export function CveSearchPage() {
       });
       setEolImportResult(res);
       setEolJsonPayload("");
-      await loadEolCatalog(eolFamilyFilter);
+      await loadEolCatalog(eolFamilyFilter, 0);
     } catch (err) {
       setEolError(
         err instanceof ApiError
@@ -114,6 +128,7 @@ export function CveSearchPage() {
     if (!query.trim()) return;
     setLoading(true);
     setError(null);
+    setResultOffset(0);
     try {
       const res = await hostGridApi.searchCves(query.trim());
       setResult(res);
@@ -130,14 +145,35 @@ export function CveSearchPage() {
     setSyncing(true);
     setSyncError(null);
     setSyncResult(null);
+    setNormalizedSyncCount(null);
     try {
-      const res = await hostGridApi.importCveFeed({
-        feed_format: feedFormat,
-        ecosystem: feedEcosystem.trim() || null,
-        payload: feedPayload,
-        rescan_fleet: rescanOnImport,
-      });
-      setSyncResult(res);
+      if (feedFormat === "normalized") {
+        const parsed: unknown = JSON.parse(feedPayload);
+        const advisories = (
+          Array.isArray(parsed)
+            ? parsed
+            : (parsed as { advisories?: unknown }).advisories
+        ) as CveAdvisoryIn[];
+        if (!Array.isArray(advisories) || advisories.length === 0) {
+          setSyncError("El JSON normalizado debe ser un arreglo de advisories o {\"advisories\":[...]}.");
+          setSyncing(false);
+          return;
+        }
+        const syncRes = await hostGridApi.syncCveAdvisories({ advisories });
+        setNormalizedSyncCount(syncRes.upserted);
+        if (rescanOnImport) {
+          const resc = await hostGridApi.rescanFleetCves();
+          setRescanResult(resc);
+        }
+      } else {
+        const res = await hostGridApi.importCveFeed({
+          feed_format: feedFormat,
+          ecosystem: feedEcosystem.trim() || null,
+          payload: feedPayload,
+          rescan_fleet: rescanOnImport,
+        });
+        setSyncResult(res);
+      }
       setFeedPayload("");
     } catch (err) {
       setSyncError(
@@ -164,6 +200,10 @@ export function CveSearchPage() {
     }
   };
 
+  const visibleSearchItems = result
+    ? result.items.slice(resultOffset, resultOffset + PAGE_LIMIT)
+    : [];
+
   return (
     <div className="space-y-5">
       <div>
@@ -183,12 +223,12 @@ export function CveSearchPage() {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Ej: CVE-2024-6387, openssh-server, openssl..."
-          className="min-w-[260px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500"
+          className="min-w-[260px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         />
         <button
           type="submit"
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60"
+          className="inline-flex min-h-8 items-center gap-1.5 rounded-md bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-300"
         >
           <Search className="h-4 w-4" aria-hidden="true" />
           <span>{loading ? "Buscando..." : "Buscar en flota"}</span>
@@ -199,7 +239,7 @@ export function CveSearchPage() {
         <details className="hg-disclosure rounded-md border border-slate-800 bg-[#0f172a] p-4">
           <summary className="text-sm font-semibold text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">
             <Database className="h-4 w-4 text-sky-400" aria-hidden="true" />
-            <span>Sincronización Offline de Feeds CVE (OSV / Trivy / OVAL) — Admin</span>
+            <span>Sincronización Offline de Feeds CVE (OSV / Trivy / OVAL / Normalizado) — Admin</span>
           </summary>
 
           <div className="mt-4 space-y-4 border-t border-slate-800 pt-4">
@@ -221,6 +261,16 @@ export function CveSearchPage() {
                 importado: {syncResult.parsed} avisos analizados, {syncResult.upserted} guardados,{" "}
                 {syncResult.hosts_rescanned} servidores re-evaluados ({syncResult.total_cve_matches}{" "}
                 coincidencias activas).
+              </div>
+            )}
+
+            {normalizedSyncCount !== null && (
+              <div
+                role="status"
+                className="rounded-md border border-emerald-700 bg-emerald-950 p-3 text-xs text-emerald-100 tabular-nums"
+              >
+                Feed normalizado sincronizado vía <code className="font-mono">/sync-feed</code>:{" "}
+                {normalizedSyncCount} avisos guardados.
               </div>
             )}
 
@@ -247,12 +297,13 @@ export function CveSearchPage() {
                   <select
                     id="cve-feed-format"
                     value={feedFormat}
-                    onChange={(e) => setFeedFormat(e.target.value as CveFeedFormat)}
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                    onChange={(e) => setFeedFormat(e.target.value as UiFeedFormat)}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                   >
                     <option value="osv">OSV JSON (vulns / array / objeto)</option>
                     <option value="trivy">Trivy JSON (Results / Vulnerabilities)</option>
                     <option value="oval">OVAL XML (definiciones distro)</option>
+                    <option value="normalized">Normalizado JSON (/api/v1/cves/sync-feed)</option>
                   </select>
                 </div>
 
@@ -266,10 +317,11 @@ export function CveSearchPage() {
                   <input
                     id="cve-feed-eco"
                     type="text"
+                    disabled={feedFormat === "normalized"}
                     value={feedEcosystem}
                     onChange={(e) => setFeedEcosystem(e.target.value)}
                     placeholder="Ej: Debian:12, Ubuntu:22.04, RedHat:9"
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                   />
                 </div>
               </div>
@@ -286,8 +338,8 @@ export function CveSearchPage() {
                   rows={5}
                   value={feedPayload}
                   onChange={(e) => setFeedPayload(e.target.value)}
-                  placeholder='{"vulns":[...]} o reporte Trivy JSON / OVAL XML...'
-                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+                  placeholder='{"vulns":[...]} o reporte Trivy JSON / OVAL XML / [{"cve_id":"CVE-..."}]'
+                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 />
               </div>
 
@@ -307,7 +359,7 @@ export function CveSearchPage() {
                     type="button"
                     disabled={syncing}
                     onClick={() => void handleRescanFleet()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                    className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Re-escanear Flota</span>
@@ -315,7 +367,7 @@ export function CveSearchPage() {
                   <button
                     type="submit"
                     disabled={!feedPayload.trim() || syncing}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                    className="inline-flex min-h-7 items-center gap-1.5 rounded-md bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-300"
                   >
                     <span>{syncing ? "Procesando..." : "Importar Feed Offline"}</span>
                   </button>
@@ -330,7 +382,7 @@ export function CveSearchPage() {
         className="hg-disclosure rounded-md border border-slate-800 bg-[#0f172a] p-4"
         onToggle={(e) => {
           if (e.currentTarget.open && !eolLoaded && !eolLoading) {
-            void loadEolCatalog(eolFamilyFilter);
+            void loadEolCatalog(eolFamilyFilter, 0);
           }
         }}
       >
@@ -385,9 +437,9 @@ export function CveSearchPage() {
                 onChange={(e) => {
                   const val = e.target.value;
                   setEolFamilyFilter(val);
-                  void loadEolCatalog(val);
+                  void loadEolCatalog(val, 0);
                 }}
-                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
               >
                 <option value="">Todas las distribuciones</option>
                 <option value="debian">Debian</option>
@@ -396,6 +448,7 @@ export function CveSearchPage() {
                 <option value="centos">CentOS</option>
                 <option value="alpine">Alpine</option>
                 <option value="suse">SUSE</option>
+                <option value="other">Otro / UNIX</option>
               </select>
             </div>
 
@@ -404,7 +457,7 @@ export function CveSearchPage() {
                 type="button"
                 disabled={eolSaving}
                 onClick={() => void handleReevaluateEol()}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Re-evaluar EOL de Flota</span>
@@ -473,6 +526,15 @@ export function CveSearchPage() {
             </table>
           </div>
 
+          <PaginationBar
+            label="catálogo EOL"
+            total={eolTotal}
+            limit={PAGE_LIMIT}
+            offset={eolOffset}
+            disabled={eolLoading}
+            onPageChange={(next) => void loadEolCatalog(eolFamilyFilter, next)}
+          />
+
           {isAdmin && (
             <form onSubmit={(e) => void handleEolImport(e)} className="space-y-3 border-t border-slate-800 pt-3">
               <div>
@@ -488,7 +550,7 @@ export function CveSearchPage() {
                   value={eolJsonPayload}
                   onChange={(e) => setEolJsonPayload(e.target.value)}
                   placeholder='[{"os_family":"debian","os_version":"12","codename":"bookworm","standard_eol_date":"2026-06-10","notes":"LTS"}]'
-                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 />
               </div>
 
@@ -506,7 +568,7 @@ export function CveSearchPage() {
                 <button
                   type="submit"
                   disabled={!eolJsonPayload.trim() || eolSaving}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                  className="inline-flex min-h-7 items-center gap-1.5 rounded-md bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-300"
                 >
                   <span>{eolSaving ? "Importando..." : "Importar Catálogo EOL"}</span>
                 </button>
@@ -524,7 +586,7 @@ export function CveSearchPage() {
 
       {result && (
         <div className="space-y-2">
-          <p className="text-xs text-slate-300 tabular-nums">
+          <p aria-live="polite" className="text-xs text-slate-300 tabular-nums">
             Resultados para <strong className="font-mono text-sky-300">{result.query}</strong>:{" "}
             <strong>{result.total}</strong> coincidencias
           </p>
@@ -550,14 +612,14 @@ export function CveSearchPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {result.items.length === 0 ? (
+                {visibleSearchItems.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="px-3 py-6 text-center text-slate-400">
                       Ningún servidor afectado para la consulta indicada.
                     </td>
                   </tr>
                 ) : (
-                  result.items.map((item, idx) => (
+                  visibleSearchItems.map((item, idx) => (
                     <tr key={`${item.host_id}-${item.package_name}-${item.cve_id ?? idx}`} className="hover:bg-slate-900/70">
                       <th scope="row" className="px-3 py-2.5 font-mono text-sky-300">
                         <Link to={`/hosts/${item.host_id}`} className="hover:underline">
@@ -600,6 +662,14 @@ export function CveSearchPage() {
               </tbody>
             </table>
           </div>
+
+          <PaginationBar
+            label="resultados CVE"
+            total={result.items.length}
+            limit={PAGE_LIMIT}
+            offset={resultOffset}
+            onPageChange={setResultOffset}
+          />
         </div>
       )}
     </div>

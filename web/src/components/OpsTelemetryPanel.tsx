@@ -5,11 +5,15 @@ import { Activity, Bell, RefreshCw } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
 import type { AlertDeliveryItem, AlertWebhookItem } from "../types/api";
 import { parsePrometheusMetrics, type ParsedOpsMetrics } from "../utils/prometheus";
+import { PaginationBar } from "./PaginationBar";
 
 interface OpsTelemetryPanelProps {
   readonly webhooks: readonly AlertWebhookItem[];
   readonly refreshToken?: number;
+  readonly showDeliveries?: boolean;
 }
+
+const DELIVERY_PAGE_LIMIT = 25;
 
 const DELIVERY_STATUS_STYLE: Readonly<
   Record<string, { readonly symbol: string; readonly label: string; readonly cls: string }>
@@ -78,7 +82,11 @@ function MetricCard({
   );
 }
 
-export function OpsTelemetryPanel({ webhooks, refreshToken = 0 }: OpsTelemetryPanelProps) {
+export function OpsTelemetryPanel({
+  webhooks,
+  refreshToken = 0,
+  showDeliveries = true,
+}: OpsTelemetryPanelProps) {
   const [rawMetrics, setRawMetrics] = useState<string>("");
   const [parsedMetrics, setParsedMetrics] = useState<ParsedOpsMetrics | null>(null);
   const [metricsLoading, setMetricsLoading] = useState(false);
@@ -86,6 +94,7 @@ export function OpsTelemetryPanel({ webhooks, refreshToken = 0 }: OpsTelemetryPa
 
   const [deliveries, setDeliveries] = useState<readonly AlertDeliveryItem[]>([]);
   const [deliveriesTotal, setDeliveriesTotal] = useState(0);
+  const [deliveriesOffset, setDeliveriesOffset] = useState(0);
   const [deliveriesLoading, setDeliveriesLoading] = useState(false);
   const [deliveriesError, setDeliveriesError] = useState<string | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
@@ -115,31 +124,40 @@ export function OpsTelemetryPanel({ webhooks, refreshToken = 0 }: OpsTelemetryPa
     }
   }, []);
 
-  const loadDeliveries = useCallback(async (announce = false) => {
-    setDeliveriesLoading(true);
-    setDeliveriesError(null);
-    try {
-      const res = await hostGridApi.listAlertDeliveries(50, 0);
-      if (res && Array.isArray(res.items)) {
-        setDeliveries(res.items);
-        setDeliveriesTotal(typeof res.total === "number" ? res.total : res.items.length);
+  const loadDeliveries = useCallback(
+    async (offset: number, announce = false) => {
+      if (!showDeliveries) return;
+      setDeliveriesLoading(true);
+      setDeliveriesError(null);
+      try {
+        const res = await hostGridApi.listAlertDeliveries(DELIVERY_PAGE_LIMIT, offset);
+        if (res && Array.isArray(res.items)) {
+          setDeliveries(res.items);
+          setDeliveriesTotal(typeof res.total === "number" ? res.total : res.items.length);
+        }
+        if (announce) {
+          setStatusAnnouncement("Historial de entregas de webhooks actualizado.");
+        }
+      } catch (err) {
+        setDeliveriesError(
+          err instanceof ApiError ? err.detail : "Error consultando entregas de webhooks."
+        );
+      } finally {
+        setDeliveriesLoading(false);
       }
-      if (announce) {
-        setStatusAnnouncement("Historial de entregas de webhooks actualizado.");
-      }
-    } catch (err) {
-      setDeliveriesError(
-        err instanceof ApiError ? err.detail : "Error consultando entregas de webhooks."
-      );
-    } finally {
-      setDeliveriesLoading(false);
-    }
-  }, []);
+    },
+    [showDeliveries]
+  );
 
   useEffect(() => {
     void loadMetrics(false);
-    void loadDeliveries(false);
-  }, [loadMetrics, loadDeliveries, refreshToken]);
+  }, [loadMetrics, refreshToken]);
+
+  useEffect(() => {
+    if (showDeliveries) {
+      void loadDeliveries(deliveriesOffset, false);
+    }
+  }, [loadDeliveries, deliveriesOffset, refreshToken, showDeliveries]);
 
   const webhookNameById = new Map(webhooks.map((w) => [w.id, w.name]));
 
@@ -164,9 +182,11 @@ export function OpsTelemetryPanel({ webhooks, refreshToken = 0 }: OpsTelemetryPa
           disabled={metricsLoading || deliveriesLoading}
           onClick={() => {
             void loadMetrics(true);
-            void loadDeliveries(true);
+            if (showDeliveries) {
+              void loadDeliveries(deliveriesOffset, true);
+            }
           }}
-          className="inline-flex min-h-[28px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
           <span>
@@ -175,7 +195,6 @@ export function OpsTelemetryPanel({ webhooks, refreshToken = 0 }: OpsTelemetryPa
         </button>
       </div>
 
-      {/* 1. Prometheus Operational Metrics */}
       <div className="space-y-3 rounded border border-slate-800 bg-slate-950 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-semibold text-slate-100">
@@ -249,108 +268,119 @@ export function OpsTelemetryPanel({ webhooks, refreshToken = 0 }: OpsTelemetryPa
         )}
       </div>
 
-      {/* 2. Outbound Alert Webhook Deliveries History */}
-      <div className="space-y-3 rounded border border-slate-800 bg-slate-950 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Bell className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-            <h3 className="text-xs font-semibold text-slate-100">
-              Historial de Entregas de Webhooks (<code className="font-mono">/api/v1/alerts/deliveries</code>)
-            </h3>
+      {showDeliveries && (
+        <div className="space-y-3 rounded border border-slate-800 bg-slate-950 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+              <h3 className="text-xs font-semibold text-slate-100">
+                Historial de Entregas de Webhooks (<code className="font-mono">/api/v1/alerts/deliveries</code>)
+              </h3>
+            </div>
+            <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+              Total: {deliveriesTotal}
+            </span>
           </div>
-          <span className="font-mono text-[11px] text-slate-300 tabular-nums">
-            Total: {deliveriesTotal}
-          </span>
+
+          {deliveriesError && (
+            <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-xs text-red-200">
+              {deliveriesError}
+            </div>
+          )}
+
+          {deliveries.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              {deliveriesLoading
+                ? "Cargando historial de entregas..."
+                : "No se han registrado entregas de webhooks todavía."}
+            </p>
+          ) : (
+            <>
+              <div
+                tabIndex={0}
+                role="region"
+                aria-labelledby="webhook-deliveries-caption"
+                className="hg-table-wrapper hg-scroller rounded border border-slate-800"
+              >
+                <table className="hg-data-table text-left text-xs">
+                  <caption id="webhook-deliveries-caption" className="sr-only">
+                    Historial reciente de entregas firmadas de webhooks HMAC-SHA256
+                  </caption>
+                  <thead className="text-[11px] uppercase tracking-wider text-slate-300">
+                    <tr>
+                      <th scope="col" className="border-b border-slate-800 px-3 py-2">
+                        Fecha (UTC)
+                      </th>
+                      <th scope="col" className="border-b border-slate-800 px-3 py-2">
+                        Webhook
+                      </th>
+                      <th scope="col" className="border-b border-slate-800 px-3 py-2">
+                        Evento
+                      </th>
+                      <th scope="col" className="border-b border-slate-800 px-3 py-2">
+                        Estado
+                      </th>
+                      <th scope="col" className="border-b border-slate-800 px-3 py-2 text-right">
+                        HTTP
+                      </th>
+                      <th scope="col" className="border-b border-slate-800 px-3 py-2">
+                        Payload SHA-256
+                      </th>
+                      <th scope="col" className="border-b border-slate-800 px-3 py-2">
+                        Detalle
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    {deliveries.map((item) => (
+                      <tr key={item.id} className="hover:bg-slate-900">
+                        <th
+                          scope="row"
+                          className="whitespace-nowrap px-3 py-2 font-mono text-[11px] font-normal text-slate-200 tabular-nums"
+                        >
+                          {item.delivered_at.replace("T", " ").slice(0, 19)}Z
+                        </th>
+                        <td data-label="Webhook" className="px-3 py-2 text-slate-100">
+                          {webhookNameById.get(item.webhook_id) ?? item.webhook_id.slice(0, 8)}
+                        </td>
+                        <td data-label="Evento" className="px-3 py-2 font-mono text-[11px] text-sky-200">
+                          {item.event_type}
+                        </td>
+                        <td data-label="Estado" className="px-3 py-2">
+                          <DeliveryStatusBadge status={item.status} />
+                        </td>
+                        <td
+                          data-label="HTTP"
+                          className="px-3 py-2 text-right font-mono text-slate-200 tabular-nums"
+                        >
+                          {item.http_status ?? "—"}
+                        </td>
+                        <td
+                          data-label="Payload SHA-256"
+                          className="px-3 py-2 font-mono text-[11px] text-slate-300"
+                        >
+                          {item.payload_sha256.slice(0, 12)}…
+                        </td>
+                        <td data-label="Detalle" className="px-3 py-2 text-slate-300">
+                          {item.error_detail ?? "OK"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <PaginationBar
+                label="entregas de webhooks"
+                total={deliveriesTotal}
+                limit={DELIVERY_PAGE_LIMIT}
+                offset={deliveriesOffset}
+                disabled={deliveriesLoading}
+                onPageChange={setDeliveriesOffset}
+              />
+            </>
+          )}
         </div>
-
-        {deliveriesError && (
-          <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-xs text-red-200">
-            {deliveriesError}
-          </div>
-        )}
-
-        {deliveries.length === 0 ? (
-          <p className="text-xs text-slate-400">
-            {deliveriesLoading
-              ? "Cargando historial de entregas..."
-              : "No se han registrado entregas de webhooks todavía."}
-          </p>
-        ) : (
-          <div
-            tabIndex={0}
-            role="region"
-            aria-labelledby="webhook-deliveries-caption"
-            className="hg-table-wrapper hg-scroller rounded border border-slate-800"
-          >
-            <table className="hg-data-table text-left text-xs">
-              <caption id="webhook-deliveries-caption" className="sr-only">
-                Historial reciente de entregas firmadas de webhooks HMAC-SHA256
-              </caption>
-              <thead className="text-[11px] uppercase tracking-wider text-slate-300">
-                <tr>
-                  <th scope="col" className="border-b border-slate-800 px-3 py-2">
-                    Fecha (UTC)
-                  </th>
-                  <th scope="col" className="border-b border-slate-800 px-3 py-2">
-                    Webhook
-                  </th>
-                  <th scope="col" className="border-b border-slate-800 px-3 py-2">
-                    Evento
-                  </th>
-                  <th scope="col" className="border-b border-slate-800 px-3 py-2">
-                    Estado
-                  </th>
-                  <th scope="col" className="border-b border-slate-800 px-3 py-2 text-right">
-                    HTTP
-                  </th>
-                  <th scope="col" className="border-b border-slate-800 px-3 py-2">
-                    Payload SHA-256
-                  </th>
-                  <th scope="col" className="border-b border-slate-800 px-3 py-2">
-                    Detalle
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800">
-                {deliveries.map((item) => (
-                  <tr key={item.id} className="hover:bg-slate-900">
-                    <th
-                      scope="row"
-                      className="whitespace-nowrap px-3 py-2 font-mono text-[11px] font-normal text-slate-200 tabular-nums"
-                    >
-                      {item.delivered_at.replace("T", " ").slice(0, 19)}Z
-                    </th>
-                    <td data-label="Webhook" className="px-3 py-2 text-slate-100">
-                      {webhookNameById.get(item.webhook_id) ?? item.webhook_id.slice(0, 8)}
-                    </td>
-                    <td data-label="Evento" className="px-3 py-2 font-mono text-[11px] text-sky-200">
-                      {item.event_type}
-                    </td>
-                    <td data-label="Estado" className="px-3 py-2">
-                      <DeliveryStatusBadge status={item.status} />
-                    </td>
-                    <td
-                      data-label="HTTP"
-                      className="px-3 py-2 text-right font-mono text-slate-200 tabular-nums"
-                    >
-                      {item.http_status ?? "—"}
-                    </td>
-                    <td
-                      data-label="Payload SHA-256"
-                      className="px-3 py-2 font-mono text-[11px] text-slate-300"
-                    >
-                      {item.payload_sha256.slice(0, 12)}…
-                    </td>
-                    <td data-label="Detalle" className="px-3 py-2 text-slate-300">
-                      {item.error_detail ?? "OK"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      )}
     </section>
   );
 }

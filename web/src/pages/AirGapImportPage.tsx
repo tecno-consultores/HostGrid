@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 import { useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { FileArchive, UploadCloud } from "lucide-react";
@@ -18,6 +20,7 @@ export function AirGapImportPage() {
   const [result, setResult] = useState<SnapshotCreatedResponse | null>(null);
 
   const pickFile = (file: File | null) => {
+    if (!canImport) return;
     setError(null);
     setResult(null);
     if (!file) {
@@ -45,12 +48,13 @@ export function AirGapImportPage() {
   const handleDrop = (evt: DragEvent<HTMLDivElement>) => {
     evt.preventDefault();
     setDragging(false);
+    if (!canImport) return;
     pickFile(evt.dataTransfer.files?.[0] ?? null);
   };
 
   const handleBundleUpload = async (evt: FormEvent<HTMLFormElement>) => {
     evt.preventDefault();
-    if (!selectedFile) return;
+    if (!canImport || !selectedFile) return;
     setUploading(true);
     setError(null);
     setResult(null);
@@ -71,7 +75,7 @@ export function AirGapImportPage() {
 
   const handleAgentlessSubmit = async (evt: FormEvent<HTMLFormElement>) => {
     evt.preventDefault();
-    if (!agentlessJson.trim()) return;
+    if (!canImport || !agentlessJson.trim()) return;
     setUploading(true);
     setError(null);
     setResult(null);
@@ -138,7 +142,7 @@ export function AirGapImportPage() {
           )}
           <Link
             to={`/hosts/${result.host_id}`}
-            className="mt-2 inline-block font-semibold text-sky-300 underline"
+            className="mt-2 inline-block font-semibold text-sky-300 underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
             Ver detalle completo del servidor →
           </Link>
@@ -160,12 +164,16 @@ export function AirGapImportPage() {
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              setDragging(true);
+              if (canImport) setDragging(true);
             }}
             onDragLeave={() => setDragging(false)}
             onDrop={handleDrop}
-            className={`flex flex-col items-center justify-center rounded-md border-2 border-dashed p-6 text-center transition-colors ${
-              dragging ? "border-sky-400 bg-slate-900" : "border-slate-700 bg-slate-950"
+            className={`flex flex-col items-center justify-center rounded-md border-2 border-dashed p-6 text-center transition-colors focus-within:outline focus-within:outline-2 focus-within:outline-sky-400 ${
+              !canImport
+                ? "border-slate-800 bg-slate-950/50 opacity-60"
+                : dragging
+                  ? "border-sky-400 bg-slate-900"
+                  : "border-slate-700 bg-slate-950"
             }`}
           >
             <UploadCloud className="mb-2 h-8 w-8 text-slate-400" aria-hidden="true" />
@@ -173,11 +181,16 @@ export function AirGapImportPage() {
               Arrastra un archivo <code className="font-mono text-sky-300">.bundle</code> aquí o
               selecciónalo desde disco
             </p>
-            <label className="mt-3 cursor-pointer rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800">
+            <label
+              className={`mt-3 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 ${
+                canImport ? "cursor-pointer hover:bg-slate-800" : "cursor-not-allowed opacity-50"
+              }`}
+            >
               <span>Seleccionar archivo .bundle</span>
               <input
                 type="file"
                 accept=".bundle,.tar.gz"
+                disabled={!canImport || uploading}
                 onChange={handleFileChange}
                 className="sr-only"
               />
@@ -191,8 +204,8 @@ export function AirGapImportPage() {
 
           <button
             type="submit"
-            disabled={!selectedFile || uploading}
-            className="w-full rounded-md bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+            disabled={!canImport || !selectedFile || uploading}
+            className="min-h-8 w-full rounded-md bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-300"
           >
             {uploading ? "Verificando firma e ingiriendo..." : "Validar e Ingerir .bundle"}
           </button>
@@ -217,15 +230,16 @@ export function AirGapImportPage() {
           <textarea
             id="agentless-json"
             rows={8}
+            disabled={!canImport || uploading}
             value={agentlessJson}
             onChange={(e) => setAgentlessJson(e.target.value)}
             placeholder='{"hostname":"legacy-01","machine_id_hash":"...","connectivity_mode":"agentless",...}'
-            className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+            className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           />
           <button
             type="submit"
-            disabled={!agentlessJson.trim() || uploading}
-            className="w-full rounded-md border border-sky-500 bg-slate-900 px-4 py-2 text-sm font-semibold text-sky-300 hover:bg-slate-800 disabled:opacity-50"
+            disabled={!canImport || !agentlessJson.trim() || uploading}
+            className="min-h-8 w-full rounded-md border border-sky-500 bg-slate-900 px-4 py-2 text-sm font-semibold text-sky-300 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
             {uploading ? "Ingiriendo JSON..." : "Ingerir reporte Agentless"}
           </button>

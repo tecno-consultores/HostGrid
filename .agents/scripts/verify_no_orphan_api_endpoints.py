@@ -81,7 +81,7 @@ _FRONT_REQUEST_HEAD_RE = re.compile(
 )
 _FETCH_CALL_HEAD_RE = re.compile(
     r"(?<![.\w$])(?:(?:(?:window|globalThis|event|ctx)\.)?fetch"
-    r"|\$fetch|useFetch|useLazyFetch|apiRequest|apiTextRequest)\b"
+    r"|\$fetch|useFetch|useLazyFetch|apiRequest|apiTextRequest|apiBlobRequest)\b"
 )
 _GO_CLIENT_CALL_RE = re.compile(
     r"http\.Method(Get|Post|Put|Patch|Delete)\s*,\s*([^,\n]+)"

@@ -761,7 +761,7 @@ describe("HostGrid Web MVP", () => {
 
     // 1. Trigger Markdown and HTML/PDF report downloads on HostDetailPage
     const mdBtn = await screen.findByRole("button", { name: /Exportar Markdown/i });
-    const htmlBtn = screen.getByRole("button", { name: /Reporte Ejecutivo HTML\/PDF/i });
+    const htmlBtn = screen.getByRole("button", { name: /^Reporte Ejecutivo HTML$/i });
     await user.click(mdBtn);
     await user.click(htmlBtn);
     await waitFor(() => {
@@ -1225,7 +1225,7 @@ describe("HostGrid Web MVP", () => {
 
     const resetBtn = await screen.findByRole("button", { name: /Restablecer clave de operator_u/i });
     await user.click(resetBtn);
-    const resetInput = screen.getByLabelText(/Nueva contraseña \(mín\. 12 caracteres\)/i, {
+    const resetInput = screen.getByLabelText(/Nueva contraseña \(mín\. 15 caracteres\)/i, {
       selector: "#admin-reset-pw-input",
     });
     await user.type(resetInput, "fake-AdminResetPass!1");
@@ -1234,7 +1234,7 @@ describe("HostGrid Web MVP", () => {
 
     await user.click(screen.getByRole("button", { name: /Cambiar contraseña/i }));
     await user.type(screen.getByLabelText(/Contraseña actual/i), "fake-OldAdminPass!1");
-    const selfNewInput = screen.getByLabelText(/Nueva contraseña \(mín\. 12 caracteres\)/i, {
+    const selfNewInput = screen.getByLabelText(/Nueva contraseña \(mín\. 15 caracteres\)/i, {
       selector: "#self-new-password",
     });
     await user.type(selfNewInput, "fake-NewAdminPass!2");
@@ -1509,8 +1509,9 @@ describe("HostGrid Web MVP", () => {
     await user.click(screen.getByRole("button", { name: /Reiniciar MFA de operator_u/i }));
     expect(await screen.findByText(/MFA TOTP reiniciado para "operator_u"/i)).toBeInTheDocument();
 
-    // 3. Open MFA setup dialog in Layout and confirm TOTP enrollment
+    // 3. Open MFA setup dialog in Layout, explicitly generate TOTP secret, and confirm enrollment
     await user.click(screen.getByRole("button", { name: /Activar MFA/i }));
+    await user.click(screen.getByRole("button", { name: /Generar secreto TOTP/i }));
     expect(await screen.findByText("JBSWY3DPEHPK3PXP")).toBeInTheDocument();
     const enrollOtp = screen.getByLabelText(/Confirmar con código TOTP/i);
     await user.type(enrollOtp, "123456");
@@ -1763,6 +1764,7 @@ describe("HostGrid Web MVP", () => {
     expect(screen.getByText("ops.test")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Eliminar webhook SOC Webhook/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
     expect(await screen.findByText(/Webhook "SOC Webhook" eliminado/i)).toBeInTheDocument();
   });
 });
