@@ -37,7 +37,7 @@ DOCKER_HARDEN := --rm --restart=no --init --cpus=2 --memory=2g --pids-limit=256 
         backup-pg restore-pg \
         generate-pki bundle-lynis validate-compose \
         qa-lint qa-unit qa-parity qa-orphans qa-contracts \
-        qa-bdd qa-mutation qa-dast qa-perf qa-chaos \
+        qa-bdd qa-e2e-browser qa-mutation qa-dast qa-perf qa-chaos \
         qa-calm qa-ast qa-all certify clean-cache qa-clean \
         up down logs clean
 
@@ -305,18 +305,21 @@ test-e2e-stack: ## Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server +
 	PY_IMAGE="$(PY_IMAGE)" "$(CURDIR)/scripts/integration-e2e.sh"
 
 scan-trivy: ## Escanea Dockerfiles, Compose y dependencias con Trivy (0 HIGH/CRITICAL)
+	@mkdir -p "$(CURDIR)/.agents/.cache/trivy-db"
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e TRIVY_CACHE_DIR=/tmp/trivy-cache \
 		-v "$(CURDIR):/workspace:ro" \
+		-v "$(CURDIR)/.agents/.cache/trivy-db:/tmp/trivy-cache" \
 		-w /workspace \
-		"$(TRIVY_IMAGE)" config --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
+		"$(TRIVY_IMAGE)" config --timeout 10m --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e TRIVY_CACHE_DIR=/tmp/trivy-cache \
 		-v "$(CURDIR):/workspace:ro" \
+		-v "$(CURDIR)/.agents/.cache/trivy-db:/tmp/trivy-cache" \
 		-w /workspace \
-		"$(TRIVY_IMAGE)" fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
+		"$(TRIVY_IMAGE)" fs --scanners vuln,secret,misconfig --db-repository public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2 --timeout 10m --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
 
 generate-pki: ## Genera PKI TLS 1.3/mTLS y par Ed25519 en deploy/certs/ en contenedor Docker (admite PKI_ARGS="...")
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
@@ -406,6 +409,12 @@ qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd down -v --remove-orphans' EXIT INT TERM; \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 90 api && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs
+
+qa-e2e-browser: ## Compuerta QA-11X L07 (Playwright Chromium real + @axe-core/playwright WCAG 2.2 AA)
+	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e down -v --remove-orphans' EXIT INT TERM; \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e build web && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e up -d --wait --wait-timeout 120 web && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e run --rm -T playwright
 
 qa-mutation: ## Compuerta QA-11X L08 (mutación real Mutmut en server/ + Stryker en web/ con MSI >= 80%)
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \

@@ -82,6 +82,7 @@ services:
       HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD: "placeholder-qa-admin-pass-2026!"
       HOSTGRID_BUNDLES_DIR: /tmp/hostgrid-bundles
       HOSTGRID_CVE_CACHE_DIR: /tmp/hostgrid-cve-cache
+      HOSTGRID_CORS_ORIGINS: "http://web:8080,http://127.0.0.1:8080,http://localhost:5173"
       PYTHONPATH: /tmp/srv_qa
     depends_on:
       uv-cache-init:
@@ -100,15 +101,86 @@ services:
       timeout: 3s
       retries: 15
       start_period: 25s
+    command:
+      - bash
+      - -eu
+      - -c
+      - |
+        mkdir -p /tmp/srv_qa /tmp/hostgrid-bundles /tmp/hostgrid-cve-cache
+        cp /app/server/pyproject.toml /app/server/uv.lock /app/server/alembic.ini /tmp/srv_qa/
+        cp -r /app/server/app /app/server/alembic /tmp/srv_qa/
+        cd /tmp/srv_qa
+        uv sync --frozen --no-dev --no-install-project -q
+        /tmp/qa-venv/bin/alembic upgrade head
+        eval "$$(/tmp/qa-venv/bin/python -c 'import base64; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat; k=Ed25519PrivateKey.generate(); print("export HOSTGRID_BUNDLE_SIGNING_PRIVKEY_B64=" + base64.b64encode(k.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())).decode()); print("export HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64=" + base64.b64encode(k.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode())')"
+        exec /tmp/qa-venv/bin/uvicorn app.main:get_asgi_app --factory --host 0.0.0.0 --port 8000
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    hostname: hostgrid_qa_web
+    mem_limit: 256m
+    restart: "no"
+    cpus: "1.0"
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=96M,noexec,nosuid,nodev
+      - /var/cache/nginx:size=32M,noexec,nosuid,nodev
+      - /var/run:size=16M,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    profiles:
+      - e2e
+    environment:
+      HOSTGRID_WEB_UPSTREAM_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  playwright:
+    image: mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+    hostname: hostgrid_qa_playwright
+    pull_policy: if_not_present
+    mem_limit: 2g
+    shm_size: 512m
+    restart: "no"
+    cpus: "${QA_CPU_LIMIT:-2.0}"
+    pids_limit: 512
+    user: "${QA_UID:-1000}:${QA_GID:-1000}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    profiles:
+      - e2e
+    environment:
+      HOME: /tmp
+      npm_config_cache: /tmp/npm-cache
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+      E2E_BASE_URL: "http://web:8080"
+      E2E_API_URL: "http://api:8000"
+      HOSTGRID_QA_ADMIN_USER: "qa_admin"
+      HOSTGRID_QA_ADMIN_PASS: "placeholder-qa-admin-pass-2026!"
+    depends_on:
+      web:
+        condition: service_healthy
+    volumes:
+      - ./web:/src:ro
     command: >
-      bash -c "set -eu;
-      mkdir -p /tmp/srv_qa /tmp/hostgrid-bundles /tmp/hostgrid-cve-cache;
-      cp /app/server/pyproject.toml /app/server/uv.lock /app/server/alembic.ini /tmp/srv_qa/;
-      cp -r /app/server/app /app/server/alembic /tmp/srv_qa/;
-      cd /tmp/srv_qa;
-      uv sync --frozen --no-dev --no-install-project -q;
-      /tmp/qa-venv/bin/alembic upgrade head;
-      exec /tmp/qa-venv/bin/uvicorn app.main:get_asgi_app --factory --host 0.0.0.0 --port 8000"
+      sh -c "set -eu;
+      cp -r /src /tmp/web;
+      rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage;
+      cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npx playwright test"
 
   karatelabs:
     image: sinfallas/karatelabs:2.1.4@sha256:f6e88a5936594eb2f64528b177f25a34f55ca21e8b3dac1a7c1d015d7c620465

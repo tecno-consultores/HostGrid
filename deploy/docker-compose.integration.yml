@@ -69,6 +69,7 @@ services:
       HOSTGRID_BOOTSTRAP_ADMIN_USERNAME: e2e_admin
       HOSTGRID_BOOTSTRAP_ADMIN_EMAIL: e2e-admin@hostgrid.local
       HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD: ${HOSTGRID_E2E_ADMIN_PASSWORD:?HOSTGRID_E2E_ADMIN_PASSWORD is required}
+      HOSTGRID_SYSLOG_SIEM_URL: ${HOSTGRID_E2E_SYSLOG_SIEM_URL:-}
     volumes:
       - e2e_bundles:/var/lib/hostgrid/bundles
       - e2e_cve_cache:/var/lib/hostgrid/cve-cache

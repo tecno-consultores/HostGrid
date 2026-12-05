@@ -68,10 +68,20 @@ jobs:
     needs: [lint, unit-tests]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Build static binaries, Linux packages, and run full-stack mTLS E2E via containerized make
+      - name: Build static binaries, Linux packages, and run full-stack mTLS + Patching + Syslog E2E
         run: |
           ./scripts/make-in-docker.sh package-linux
           ./scripts/make-in-docker.sh test-e2e-stack
+
+  e2e-browser-playwright:
+    name: Real Chromium E2E & WCAG 2.2 AA Accessibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [lint, unit-tests]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run Playwright Chromium + axe-core WCAG 2.2 AA suite via containerized make
+        run: ./scripts/make-in-docker.sh qa-e2e-browser
 
   security-trivy:
     name: Trivy IaC, Secret & Vulnerability Scan

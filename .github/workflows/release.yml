@@ -55,6 +55,7 @@ jobs:
           ./scripts/make-in-docker.sh test-web
           ./scripts/make-in-docker.sh test-bats
           ./scripts/make-in-docker.sh test-pg
+          ./scripts/make-in-docker.sh qa-e2e-browser
           ./scripts/make-in-docker.sh test-e2e-stack
           ./scripts/make-in-docker.sh scan-trivy
 
