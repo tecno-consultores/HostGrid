@@ -23,6 +23,11 @@ describe("ErrorBoundary", () => {
 
   it("catches render errors and displays accessible recovery alert", () => {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const reloadSpy = vi.fn();
+    Object.defineProperty(window, "location", {
+      value: { ...window.location, reload: reloadSpy },
+      configurable: true,
+    });
     render(
       <ErrorBoundary>
         <Boom shouldThrow={true} />
@@ -31,7 +36,12 @@ describe("ErrorBoundary", () => {
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(screen.getByText(/Error inesperado en la consola HostGrid/i)).toBeInTheDocument();
     expect(screen.getByText(/Explosión controlada de prueba/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Recargar consola/i })).toBeInTheDocument();
+    screen.getByRole("button", { name: /Recargar consola/i }).click();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(ErrorBoundary.getDerivedStateFromError(new Error(""))).toMatchObject({
+      hasError: true,
+      message: "Error inesperado en la interfaz.",
+    });
     consoleSpy.mockRestore();
   });
 });

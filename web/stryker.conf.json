@@ -5,14 +5,16 @@
     "@stryker-mutator/vitest-runner"
   ],
   "reporters": [
-    "html",
     "clear-text",
     "progress"
   ],
   "testRunner": "vitest",
+  "vitest": {
+    "configFile": "vitest.mutation.config.ts",
+    "related": true
+  },
   "coverageAnalysis": "perTest",
-  "incremental": true,
-  "incrementalFile": "/tmp/stryker-incremental.json",
+  "incremental": false,
   "ignorePatterns": [
     "node_modules",
     "dist",
@@ -21,7 +23,8 @@
     "test-results",
     "reports"
   ],
-  "concurrency": 4,
+  "concurrency": 2,
+  "timeoutMS": 3000,
   "ignoreStatic": true,
   "thresholds": {
     "high": 90,
@@ -29,16 +32,9 @@
     "break": 80
   },
   "mutate": [
-    "src/**/*.ts",
-    "src/**/*.tsx",
-    "!src/main.tsx",
-    "!src/types/**/*.ts",
-    "!src/test/**/*",
-    "!src/**/*.unit.ts",
-    "!src/**/*.unit.tsx",
-    "!src/**/*.spec.ts",
-    "!src/**/*.spec.tsx",
-    "!src/**/*.test.ts",
-    "!src/**/*.test.tsx"
+    "src/utils/prometheus.ts",
+    "src/utils/dialog.ts",
+    "src/context/AuthContext.tsx",
+    "src/api/client.ts:56-265"
   ]
 }

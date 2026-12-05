@@ -233,11 +233,13 @@ lint-web: ## Ejecuta typecheck y eslint del frontend en contenedor Node efímero
 		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run typecheck && npm run lint'
 
 test-web: ## Ejecuta pruebas unitarias y cobertura del frontend con Vitest en contenedor Node efímero
+	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e npm_config_cache=/tmp/npm-cache \
 		-v "$(WEB_DIR):/src:ro" \
-		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run test:coverage'
+		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
+		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run test:coverage && if [ -f /tmp/web/coverage/lcov.info ]; then sed "s|^SF:src/|SF:web/src/|" /tmp/web/coverage/lcov.info > /coverage/web-lcov.info; fi'
 
 test-bats: ## Ejecuta pruebas BATS para scripts shell en contenedor rootless sin red
 	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
@@ -405,7 +407,7 @@ qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 90 api && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs
 
-qa-mutation: ## Compuerta QA-11X L08 (mutación real Mutmut MSI >= 80% en motores críticos del backend)
+qa-mutation: ## Compuerta QA-11X L08 (mutación real Mutmut en server/ + Stryker en web/ con MSI >= 80%)
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e UV_CACHE_DIR=/tmp/uv-cache \
@@ -417,6 +419,11 @@ qa-mutation: ## Compuerta QA-11X L08 (mutación real Mutmut MSI >= 80% en motore
 			mkdir -p /tmp/mut_work && cp -r /src/pyproject.toml /src/uv.lock /src/mutmut_gates.py /src/app /src/tests /tmp/mut_work/; \
 			cd /tmp/mut_work && uv sync --frozen --all-extras --no-install-project -q; \
 			MUTMUT_BIN=/tmp/qa-venv/bin/mutmut /tmp/qa-venv/bin/python /tmp/mut_work/mutmut_gates.py'
+	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e npm_config_cache=/tmp/npm-cache \
+		-v "$(WEB_DIR):/src:ro" \
+		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npx stryker run stryker.conf.json'
 
 qa-dast: ## Compuerta QA-11X L11 (OWASP ZAP OpenAPI + baseline contra Control Plane efímero)
 	@mkdir -p "$(CURDIR)/reports"

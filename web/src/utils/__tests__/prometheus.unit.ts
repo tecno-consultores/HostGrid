@@ -77,4 +77,34 @@ describe("parsePrometheusMetrics", () => {
     expect(parsed.webhookDeliveriesByStatus).toEqual({ delivered: 3 });
     expect(parsed.seriesCount).toBe(5);
   });
+
+  it("rejects malformed label blocks/non-finite values, preserves scalar gauge isolation, unescapes \\n/\\\\, and aggregates repeated statuses", () => {
+    const raw = [
+      "",
+      "   # comment ending with number 5",
+      'hostgrid_hosts_total{unclosed="1" 99',
+      "  hostgrid_hosts_total 12  ",
+      'hostgrid_hosts_total{env="prod"} 999',
+      "hostgrid_inf +Inf",
+      "hostgrid_ninf -Inf",
+      "123invalid 1",
+      'hostgrid_http_requests_total{method="GET"} 1',
+      'hostgrid_http_requests_total{status="205"} 4',
+      'hostgrid_http_requests_total{status="405"} 6',
+      'hostgrid_http_requests_total{status="502"} 3',
+      'hostgrid_webhook_deliveries_total{status="delivered"} 2',
+      'hostgrid_webhook_deliveries_total{status="delivered"} 5',
+      'hostgrid_webhook_deliveries_total{status="a\\nb\\\\c"} 1',
+    ].join("\r\n");
+
+    const parsed = parsePrometheusMetrics(raw);
+    expect(parsed.hostsTotal).toBe(12);
+    expect(parsed.httpRequestsTotal).toBe(14);
+    expect(parsed.httpServerErrorsTotal).toBe(3);
+    expect(parsed.webhookDeliveriesByStatus).toEqual({
+      delivered: 7,
+      "a\nb\\c": 1,
+    });
+    expect(parsed.seriesCount).toBe(9);
+  });
 });

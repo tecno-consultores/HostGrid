@@ -36,7 +36,7 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-function computeRefreshDelayMs(expiresAtIso: string | null): number {
+export function computeRefreshDelayMs(expiresAtIso: string | null): number {
   if (!expiresAtIso) {
     return FALLBACK_REFRESH_INTERVAL_MS;
   }

@@ -77,4 +77,85 @@ describe("FleetPage", () => {
     expect(await screen.findByText(/Error interno de flota/i)).toBeInTheDocument();
     await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(3));
   });
+
+  it("exercises all fleet filters, edit/delete error paths, and null avg_hardening_index KPI", async () => {
+    setStoredToken("jwt-adm");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "adm",
+      email: "adm@hostgrid.local",
+      role: "admin",
+      is_active: true,
+    });
+    const hostItem = {
+      id: "h-2",
+      hostname: "srv-edit-01",
+      os_family: "debian",
+      os_name: "Debian",
+      os_version: "12",
+      kernel_version: "6.1.0",
+      arch: "amd64",
+      init_system: "systemd",
+      connectivity_mode: "lan" as const,
+      environment: "prod" as const,
+      eol_status: "eol" as const,
+      eol_date: null,
+      repo_access_ok: false,
+      gpg_verified: true,
+      last_hardening_index: null,
+      last_hardening_delta: 0,
+      last_lynis_version: null,
+      critical_cves_count: 2,
+      high_cves_count: 1,
+      last_seen_at: "2026-12-04T20:00:00.000Z",
+    };
+    const listHostsSpy = vi.spyOn(hostGridApi, "listHosts").mockResolvedValue({
+      items: [hostItem],
+      total: 1,
+      limit: 25,
+      offset: 0,
+      summary: {
+        total_hosts: 1,
+        eol_hosts: 1,
+        total_critical_cves: 2,
+        avg_hardening_index: null,
+      },
+    });
+    vi.spyOn(hostGridApi, "updateHost").mockRejectedValueOnce(new ApiError(409, "Hostname duplicado"));
+    vi.spyOn(hostGridApi, "deleteHost").mockRejectedValueOnce(new ApiError(500, "No se pudo eliminar"));
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <FleetPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("srv-edit-01")).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText(/Estado EOL/i), "eol");
+    await user.selectOptions(screen.getByLabelText(/Conectividad/i, { selector: "#flt-mode" }), "lan");
+    await user.selectOptions(screen.getByLabelText(/Acceso a repositorios/i), "false");
+    await user.type(screen.getByLabelText(/Buscar hostname/i), "srv");
+    await waitFor(() =>
+      expect(listHostsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ search: "srv" }),
+        expect.anything()
+      )
+    );
+
+    // Edit error & cancel
+    await user.click(await screen.findByRole("button", { name: /Editar srv-edit-01/i }));
+    await user.selectOptions(screen.getByLabelText(/Entorno/i), "dmz");
+    await user.selectOptions(screen.getByLabelText(/^Conectividad$/i, { selector: "#edit-host-mode" }), "relay");
+    await user.click(screen.getByRole("button", { name: /Guardar cambios/i }));
+    expect(await screen.findByText(/Hostname duplicado/i)).toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: /Cancelar/i })[0]!);
+
+    // Delete error
+    await user.click(await screen.findByRole("button", { name: /Eliminar srv-edit-01/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
+    expect(await screen.findByText(/No se pudo eliminar/i)).toBeInTheDocument();
+  });
 });

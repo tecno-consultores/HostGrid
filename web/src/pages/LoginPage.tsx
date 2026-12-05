@@ -50,7 +50,10 @@ export function LoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#090e1a] px-4">
+    <main
+      id="main-content"
+      className="flex min-h-screen items-center justify-center bg-[#090e1a] px-4"
+    >
       <div className="w-full max-w-md rounded-md border border-slate-800 bg-[#0f172a] p-6 shadow-xl">
         <div className="mb-6 flex items-center gap-2.5">
           <ShieldCheck className="h-7 w-7 text-sky-400" aria-hidden="true" />
@@ -133,7 +136,7 @@ export function LoginPage() {
                   setMfaCode("");
                   setError(null);
                 }}
-                className="text-sky-300 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                className="min-h-6 text-sky-300 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
               >
                 {useRecovery ? "Usar código TOTP de 6 dígitos" : "Usar código de recuperación"}
               </button>
@@ -144,7 +147,7 @@ export function LoginPage() {
                   setMfaCode("");
                   setError(null);
                 }}
-                className="text-slate-400 hover:text-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                className="min-h-6 text-slate-400 hover:text-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
               >
                 Volver al login
               </button>
@@ -205,6 +208,6 @@ export function LoginPage() {
           </form>
         )}
       </div>
-    </div>
+    </main>
   );
 }

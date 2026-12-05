@@ -73,5 +73,47 @@ describe("AirGapImportPage", () => {
     await user.click(screen.getByRole("button", { name: /Ingerir reporte Agentless/i }));
     expect(await screen.findByText(/Esquema agentless inválido/i)).toBeInTheDocument();
     expect(importAgentlessSpy).toHaveBeenCalledTimes(2);
+
+    // Syntax error JSON
+    await user.clear(textarea);
+    await user.click(textarea);
+    await user.paste("not-json");
+    await user.click(screen.getByRole("button", { name: /Ingerir reporte Agentless/i }));
+    expect(await screen.findByText(/JSON agentless inválido/i)).toBeInTheDocument();
+
+    // Drag leave, empty drop, valid .bundle upload error
+    fireEvent.dragLeave(dropzone);
+    fireEvent.drop(dropzone, { dataTransfer: { files: [] } });
+    const bundleSpy = vi
+      .spyOn(hostGridApi, "importBundle")
+      .mockRejectedValueOnce(new ApiError(400, "Firma Ed25519 inválida"));
+    const goodFile = new File(["ok"], "snap.bundle", { type: "application/gzip" });
+    fireEvent.drop(dropzone, { dataTransfer: { files: [goodFile] } });
+    await user.click(screen.getByRole("button", { name: /Validar e Ingerir \.bundle/i }));
+    expect(await screen.findByText(/Firma Ed25519 inválida/i)).toBeInTheDocument();
+    expect(bundleSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables dropzone and forms for viewer role", async () => {
+    setStoredToken("jwt-viewer");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-v",
+      username: "viewer1",
+      email: "v@hostgrid.local",
+      role: "viewer",
+      is_active: true,
+    });
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <AirGapImportPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText(/solo lectura para importaciones/i)).toBeInTheDocument();
+    const dropzone = screen.getByText(/Arrastra un archivo/i).closest("div")!;
+    fireEvent.dragOver(dropzone);
+    fireEvent.drop(dropzone, { dataTransfer: { files: [new File(["x"], "a.bundle")] } });
+    expect(screen.getByLabelText(/JSON de collect_posix\.sh/i)).toBeDisabled();
   });
 });

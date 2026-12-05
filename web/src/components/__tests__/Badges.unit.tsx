@@ -19,13 +19,18 @@ describe("Badges components", () => {
         <SeverityBadge severity="medium" />
         <SeverityBadge severity="low" />
         <SeverityBadge severity="info" />
+        <SeverityBadge severity={"other" as never} />
+        <EolBadge status={"other" as never} />
+        <ModeBadge mode={"custom" as never} />
       </div>
     );
     expect(screen.getByText("CRÍTICO")).toBeInTheDocument();
     expect(screen.getByText("ALTO")).toBeInTheDocument();
     expect(screen.getByText("MEDIO")).toBeInTheDocument();
     expect(screen.getByText("BAJO")).toBeInTheDocument();
-    expect(screen.getByText("INFO")).toBeInTheDocument();
+    expect(screen.getAllByText("INFO")).toHaveLength(2);
+    expect(screen.getByText("DESCONOCIDO")).toBeInTheDocument();
+    expect(screen.getByText("custom")).toBeInTheDocument();
   });
 
   it("renders all EolBadge and ModeBadge states", () => {
@@ -69,6 +74,9 @@ describe("Badges components", () => {
         <CapabilityBadge
           cap={{ status: "error", reason: "probe_timeout", fallback_used: false }}
         />
+        <CapabilityBadge cap={{ status: "supported", fallback_used: false }} />
+        <CapabilityBadge cap={{ status: "supported", fallback_used: true }} />
+        <CapabilityBadge cap={{ status: "not_supported_on_os", fallback_used: false }} />
       </div>
     );
     expect(screen.getByText("OK")).toBeInTheDocument();
@@ -76,7 +84,9 @@ describe("Badges components", () => {
     expect(screen.getByText("Offline / N/D")).toBeInTheDocument();
     expect(screen.getByText("Fallback (netstat)")).toBeInTheDocument();
     expect(screen.getByText("Soportado (ss)")).toBeInTheDocument();
-    expect(screen.getByText("not_supported_on_os")).toBeInTheDocument();
+    expect(screen.getAllByText("not_supported_on_os")).toHaveLength(2);
     expect(screen.getByText("Error de sonda")).toBeInTheDocument();
+    expect(screen.getByText("Soportado (nativo)")).toBeInTheDocument();
+    expect(screen.getByText("Fallback (clásico)")).toBeInTheDocument();
   });
 });

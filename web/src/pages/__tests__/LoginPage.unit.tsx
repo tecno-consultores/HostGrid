@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, hostGridApi, setStoredToken } from "../../api/client";
@@ -51,5 +51,43 @@ describe("LoginPage", () => {
     await user.click(screen.getByRole("button", { name: /Volver al login/i }));
     await waitFor(() => expect(screen.getByLabelText(/Usuario/i)).toBeInTheDocument());
     expect(loginSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("main")).toBeInTheDocument();
+  });
+
+  it("displays idle logout notice when session expired due to STIG inactivity", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(hostGridApi, "login").mockResolvedValueOnce({
+      access_token: "tok-idle",
+      token_type: "bearer",
+      expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      user: {
+        id: "u-idle",
+        username: "idle_user",
+        email: "idle@hostgrid.local",
+        role: "viewer",
+        is_active: true,
+        mfa_enabled: false,
+      },
+    });
+    vi.spyOn(hostGridApi, "logout").mockResolvedValue({
+      status: "logged_out",
+      revoked_at: new Date().toISOString(),
+    });
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>
+    );
+    fireEvent.change(screen.getByLabelText(/Usuario/i), { target: { value: "idle_user" } });
+    fireEvent.change(screen.getByLabelText(/Contraseña/i), { target: { value: "LongEnoughPass12345!" } });
+    await act(async () => {
+      fireEvent.submit(screen.getByRole("button", { name: /Iniciar sesión/i }).closest("form")!);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000 + 20_000);
+    });
+    expect(screen.getByText(/15 minutos de inactividad/i)).toBeInTheDocument();
+    vi.useRealTimers();
   });
 });

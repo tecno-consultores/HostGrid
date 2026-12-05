@@ -71,5 +71,103 @@ describe("CveSearchPage", () => {
     await waitFor(() =>
       expect(screen.getByText(/Re-evaluación EOL completada: 3 servidores/i)).toBeInTheDocument()
     );
+
+    // Exercise feed import error + oval/trivy formats + EOL import success & error
+    vi.spyOn(hostGridApi, "importCveFeed").mockRejectedValueOnce(new ApiError(400, "Feed OVAL malformado"));
+    vi.spyOn(hostGridApi, "importEolCatalog")
+      .mockResolvedValueOnce({
+        upserted: 1,
+        hosts_reevaluated: 2,
+        eol_hosts_count: 0,
+        approaching_eol_count: 1,
+      })
+      .mockRejectedValueOnce(new ApiError(422, "Catálogo EOL inválido"));
+
+    await user.selectOptions(screen.getByLabelText(/Formato del feed offline/i), "oval");
+    const feedBox = screen.getByLabelText(/Contenido exportado \(JSON o XML\)/i);
+    await user.click(feedBox);
+    await user.paste("<oval_definitions/>");
+    await user.click(screen.getByRole("button", { name: /Importar Feed Offline/i }));
+    expect(await screen.findByText(/Feed OVAL malformado/i)).toBeInTheDocument();
+
+    const eolBox = screen.getByLabelText(/Importar \/ actualizar catálogo EOL offline/i);
+    await user.click(eolBox);
+    await user.paste("not-json");
+    await user.click(screen.getByRole("button", { name: /Importar Catálogo EOL/i }));
+    await waitFor(() =>
+      expect(screen.getAllByRole("alert").some((el) => /JSON|inválido|Error/i.test(el.textContent ?? ""))).toBe(true)
+    );
+
+    await user.clear(eolBox);
+    await user.click(eolBox);
+    await user.paste('{"entries":[{"os_family":"suse","os_version":"15","standard_eol_date":"2028-07-31"}]}');
+    await user.click(screen.getByRole("button", { name: /Importar Catálogo EOL/i }));
+    expect(await screen.findByText(/Catálogo EOL actualizado/i)).toBeInTheDocument();
+
+    await user.click(eolBox);
+    await user.paste('{"entries":[{"os_family":"suse","os_version":"15","standard_eol_date":"2028-07-31"}]}');
+    await user.click(screen.getByRole("button", { name: /Importar Catálogo EOL/i }));
+    expect(await screen.findByText(/Catálogo EOL inválido/i)).toBeInTheDocument();
+
+    // Exercise remaining checkbox, ecosystem input, and rescan/reevaluate/eol list error branches
+    await user.type(screen.getByLabelText(/Ecosistema por defecto/i), "Debian:12");
+    await user.click(screen.getByLabelText(/Re-evaluar automáticamente los últimos snapshots/i));
+    await user.click(screen.getByLabelText(/Re-evaluar automáticamente el estado EOL/i));
+    vi.spyOn(hostGridApi, "rescanFleetCves").mockRejectedValueOnce(new Error("rescan err"));
+    await user.click(screen.getByRole("button", { name: /Re-escanear Flota/i }));
+    expect(await screen.findByText(/Error re-evaluando flota contra catálogo CVE/i)).toBeInTheDocument();
+    vi.spyOn(hostGridApi, "reevaluateFleetEol").mockRejectedValueOnce(new Error("eol err"));
+    await user.click(screen.getByRole("button", { name: /Re-evaluar EOL de Flota/i }));
+    expect(await screen.findByText(/Error re-evaluando estado EOL de la flota/i)).toBeInTheDocument();
+    vi.spyOn(hostGridApi, "listEolCatalog").mockRejectedValueOnce(new Error("eol list err"));
+    await user.selectOptions(screen.getByLabelText(/Filtrar por familia/i), "debian");
+    expect(await screen.findByText(/Error cargando catálogo EOL/i)).toBeInTheDocument();
+    vi.spyOn(hostGridApi, "searchCves").mockResolvedValueOnce({
+      query: "openssl",
+      total: 1,
+      items: [
+        {
+          host_id: "h1",
+          hostname: "srv-internal",
+          os: "Debian 12",
+          eol_status: "supported",
+          cve_id: null,
+          package_name: "openssl",
+          installed_version: "3.0.11",
+          fixed_version: null,
+          effective_severity: "low",
+          exposed_network: false,
+          exposed_ports: [],
+          last_snapshot_at: "2026-12-04T20:00:00.000Z",
+        },
+      ],
+    });
+    await user.click(screen.getByRole("button", { name: /Buscar en flota/i }));
+    expect(await screen.findByText(/Interno \/ No expuesto/i)).toBeInTheDocument();
+
+    // Empty EOL entries validation + empty normalized advisories validation + non-ApiError fallbacks
+    await user.clear(eolBox);
+    await user.click(eolBox);
+    await user.paste('{"entries":[]}');
+    await user.click(screen.getByRole("button", { name: /Importar Catálogo EOL/i }));
+    expect(await screen.findByText(/arreglo de entradas EOL/i)).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText(/Formato del feed offline/i), "normalized");
+    await user.clear(feedBox);
+    await user.click(feedBox);
+    await user.paste('{"advisories":[]}');
+    await user.click(screen.getByRole("button", { name: /Importar Feed Offline/i }));
+    expect(await screen.findByText(/arreglo de advisories/i)).toBeInTheDocument();
+
+    vi.spyOn(hostGridApi, "searchCves").mockRejectedValueOnce(new Error("net err"));
+    await user.click(screen.getByRole("button", { name: /Buscar en flota/i }));
+    expect(await screen.findByText(/Error realizando búsqueda inversa/i)).toBeInTheDocument();
+
+    vi.spyOn(hostGridApi, "syncCveAdvisories").mockRejectedValueOnce(new Error("sync err"));
+    await user.clear(feedBox);
+    await user.click(feedBox);
+    await user.paste('[{"cve_id":"CVE-2026-1","ecosystem":"Debian:12","package_name":"openssl"}]');
+    await user.click(screen.getByRole("button", { name: /Importar Feed Offline/i }));
+    expect(await screen.findByText(/Error importando feed CVE offline/i)).toBeInTheDocument();
   });
 });
