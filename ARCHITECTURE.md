@@ -11,7 +11,7 @@ El diseño completo de HostGrid se rige por siete invariantes técnicos que cond
 | # | Principio | Invariante de Diseño | Implementación en HostGrid |
 | :--- | :--- | :--- | :--- |
 | **1** | **Offline-First** | Cero acceso a Internet desde nodos monitoreados. | El Servidor Central es el único punto autorizado para actualizar bases de CVEs, tablas EOL y empaquetar herramientas portables firmadas. |
-| **2** | **Cero Dependencias en Agente** | Binario único estático sin Python, Node ni `glibc` moderna. | Agente en Go 1.22+ compilado con `CGO_ENABLED=0` para `linux/amd64`, `linux/arm64` y `linux/386` (compatible desde Debian 8 / CentOS 6 / Ubuntu 14.04 hasta Ubuntu 26.04 / Debian 13 / RHEL 9). |
+| **2** | **Cero Dependencias en Agente** | Binario único estático sin Python, Node ni `glibc` moderna. | Agente en Go `1.27` compilado con `CGO_ENABLED=0` para `linux/amd64`, `linux/arm64` y `linux/386` (kernels Linux `>= 3.2`); para kernels `2.6.x`, BusyBox, BSD o Solaris se usa el colector POSIX `agentless/collect_posix.sh`. |
 | **3** | **Modelo Pull Seguro** | Cero puertos de escucha en los servidores auditados. | El agente inicia siempre conexiones salientes TLS 1.3 (HTTPS/mTLS) hacia el Control Plane o nodo Relay. |
 | **4** | **Herramientas Aisladas** | Prohibido instalar paquetes en el host (`apt`/`yum`). | Toda herramienta externa (ej. Lynis portable) se distribuye desde el servidor, se verifica con Ed25519 + SHA-256 y se ejecuta aislada bajo `/opt/hostgrid/tools/`. |
 | **5** | **CVE Distro-Aware** | Sin falsos positivos por *backports* ni escaneo local. | El agente extrae solo el inventario SBOM (`/var/lib/dpkg/status`, base RPM o `apk`); el servidor cruza contra OSV/OVAL/Trivy offline y catálogo EOL. |
@@ -114,7 +114,7 @@ flowchart LR
 
 ### 3.2. Modo 2: Subred Cerrada vía Nodo Relay (DMZ)
 
-El nodo Relay actúa exclusivamente como proxy de reenvío y caché de artefactos firmados. **El Relay nunca posee la clave privada Ed25519**; si un Relay fuera comprometido, no puede falsificar herramientas ejecutables en los agentes porque cada agente valida la firma contra la clave pública fijada durante su enrolamiento.
+El nodo Relay actúa exclusivamente como proxy de reenvío allow-list (fail-closed en TLS 1.3 entrante salvo `--allow-insecure-http` en loopback) y caché en disco por *streaming* (`http.ServeContent`) con deduplicación `singleflight`, cuota LRU configurable (`--max-cache-bytes`, 512 MiB por defecto) y `AuthCacheTTL=30s`. **El Relay nunca posee la clave privada Ed25519**; si un Relay fuera comprometido, no puede falsificar herramientas ejecutables en los agentes porque cada agente valida la firma contra la clave pública fijada durante su enrolamiento.
 
 ```mermaid
 sequenceDiagram
@@ -149,7 +149,7 @@ flowchart LR
 
 ### 3.4. Plan B Agentless (Sistemas Legacy Extremos)
 
-En servidores donde no es viable ejecutar un binario compilado en Go 1.22 (por ejemplo, kernels 2.6 muy antiguos sin soporte de `epoll`/syscalls requeridas o *appliances* de solo lectura), un operador o bastión ejecuta `agentless/collect_posix.sh` vía SSH (`ssh -T host < collect_posix.sh > host.json`) y envía el JSON resultante al endpoint `POST /api/v1/snapshots/import-agentless`.
+En servidores donde no es viable ejecutar un binario compilado en Go `1.27` (por ejemplo, kernels `2.6.x`, entornos BusyBox/BSD/Solaris o *appliances* de solo lectura), un operador o bastión ejecuta `agentless/collect_posix.sh` vía SSH (`ssh -T host < collect_posix.sh > host.json`) y envía el JSON resultante al endpoint `POST /api/v1/snapshots/import-agentless`.
 
 ---
 
@@ -206,11 +206,11 @@ flowchart LR
   - Validación de manifiesto y descarga atómica en directorio temporal con limpieza garantizada ante fallo.
 - **Control Plane Python**:
   - Todos los esquemas Pydantic de entrada aplican `ConfigDict(extra="forbid")`, normalización Unicode `NFKC` y rechazo de caracteres de control `\x00-\x1F`.
-  - Parseo OVAL XML mediante `defusedxml` (`forbid_dtd`, `forbid_entities`, `forbid_external`), verificación Argon2id en tiempo constante contra enumeración por temporización, historial de contraseñas (profundidad configurable `5`) y bloqueo configurable.
+  - Parseo OVAL XML mediante `defusedxml` (`forbid_dtd`, `forbid_entities`, `forbid_external`), caché local SHA-256 de feeds CVE en `HOSTGRID_CVE_CACHE_DIR`, verificación Argon2id en tiempo constante (`>= 15` chars DISA STIG V6R5), historial de contraseñas (`5`), bloqueo tras `3` intentos (`15` min, `423 Locked`), JWT de `15` min con renovación deslizante `/api/v1/auth/refresh`, arranque fail-fast en `HOSTGRID_ENV=production` ante SQLite o `HOSTGRID_VAULT_KEYRING_JSON` vacío y trigger PostgreSQL `trg_audit_logs_worm_immutable` (`0006`).
   - Cabeceras HTTP OWASP (OSHP): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy` diferenciada para SPA/API/HTML report, `Cache-Control: no-store` en `/api/*`, `Strict-Transport-Security` condicional bajo HTTPS, `server_tokens off`, `proxy_ssl_protocols TLSv1.3;` en Nginx y deshabilitación de `/docs` y `/openapi.json` en `HOSTGRID_ENV=production`.
-  - MFA TOTP RFC 6238 (con guard anti-replay `mfa_last_totp_step`, desafíos pre-auth CSPRNG de 300s / máx. 5 intentos, códigos de recuperación de un solo uso y validación **Step-Up MFA** vía cabecera `X-HostGrid-StepUp-Code` en aprobaciones/ejecución de parcheo y rotación Vault) respaldado por `VaultCryptoEnvelope` AES-256-GCM con keyring versionado (`kid`) y zeroización en memoria (`ephemeral_secret_buffer`).
-  - Generación offline de SBOM **CycloneDX 1.5** (`make sbom` / `tools-packaging/build_sbom.sh`) con firma Ed25519 opcional y pipeline de lanzamiento reproducible `.github/workflows/release.yml` fijado por SHA-40.
-  - Operación en producción (Hito 6): *rate limiting* deslizante por IP (`429` en FastAPI + `limit_req` Nginx sobre login/MFA/enrolamiento), correlación `X-Request-ID`, logs JSON estructurados, métricas Prometheus `/metrics` y `/api/v1/ops/metrics`, mantenimiento `/api/v1/ops/maintenance/prune`, respaldos PostgreSQL 17 verificados (`scripts/backup-postgres.sh`, `scripts/restore-postgres.sh`) y webhooks salientes HMAC-SHA256 con secreto protegido en Vault y guardia SSRF.
+  - MFA TOTP RFC 6238 (QR SVG offline ISO/IEC 18004, guard anti-replay `mfa_last_totp_step`, desafíos pre-auth CSPRNG de 300s / máx. 5 intentos, códigos de recuperación regenerables y validación **Step-Up MFA** vía cabecera `X-HostGrid-StepUp-Code` aceptando TOTP o recuperación de 19 chars) respaldado por `VaultCryptoEnvelope` AES-256-GCM con keyring versionado (`kid`) y zeroización en memoria (`ephemeral_secret_buffer`).
+  - Generación offline de SBOM **CycloneDX 1.5** exacto desde lockfiles (`make sbom` / `tools-packaging/build_sbom.sh`) con firma Ed25519 opcional y pipeline de lanzamiento reproducible `.github/workflows/release.yml` fijado por SHA-40.
+  - Operación en producción y logging dual: *rate limiting* deslizante por IP (`429` en FastAPI + `limit_req` Nginx), correlación `X-Request-ID`, logs JSON con rotación `json-file` (`10m × 5`) por defecto, overlay oficial `deploy/docker-compose.syslog.yml` (Syslog RFC 5424) + sink SIEM `HOSTGRID_SYSLOG_SIEM_URL`, métricas Prometheus `/metrics` y `/api/v1/ops/metrics` (`/telemetry` para `viewer+`), mantenimiento `/api/v1/ops/maintenance/prune`, respaldos PostgreSQL 17 verificados y webhooks salientes HMAC-SHA256 con secreto en Vault y guardia SSRF con resolución DNS.
   - Contenedores en `deploy/docker-compose.yml` con `read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]` y red interna aislada para PostgreSQL.
 
 ---
@@ -224,16 +224,22 @@ stateDiagram-v2
     [*] --> DRAFT: "Operador crea Plan de Parcheo"
     DRAFT --> REPO_PRECHECK: "Verifica conectividad y firma de repositorios en hosts"
     REPO_PRECHECK --> FAILED_PRECHECK: "Repo inalcanzable o sin GPG"
-    REPO_PRECHECK --> DRY_RUN_READY: "Simulación apt/dnf --dry-run exitosa"
-    DRY_RUN_READY --> PENDING_APPROVAL: "Solicitud Maker enviada"
+    REPO_PRECHECK --> DRY_RUN_READY: "Precheck OK (repo_access_ok y gpg_verified)"
+    DRY_RUN_READY --> FAILED_DRY_RUN: "Simulación apt/dnf/yum/zypper/apk falla"
+    DRY_RUN_READY --> PENDING_APPROVAL: "Simulación Dry-Run verificada"
+    DRY_RUN_READY --> CANCELLED: "Operador cancela (WORM)"
     PENDING_APPROVAL --> REJECTED: "Approver rechaza (WORM)"
+    PENDING_APPROVAL --> CANCELLED: "Operador cancela (WORM)"
     PENDING_APPROVAL --> APPROVED: "Approver distinto al creador aprueba"
+    APPROVED --> CANCELLED: "Operador cancela antes de ejecutar (WORM)"
     APPROVED --> CANARY_WAVE: "Ejecución en grupo canario (Wave 1)"
-    CANARY_WAVE --> ROLLED_BACK: "Safe Mode detecta fallo post-parche"
+    CANARY_WAVE --> ROLLED_BACK: "Safe Mode detecta fallo post-parche (rollback desacoplado)"
     CANARY_WAVE --> ROLLOUT_IN_PROGRESS: "Canario saludable"
     ROLLOUT_IN_PROGRESS --> ROLLED_BACK: "Degradación en oleada N"
     ROLLOUT_IN_PROGRESS --> COMPLETED: "Todas las oleadas exitosas (WORM)"
     FAILED_PRECHECK --> [*]
+    FAILED_DRY_RUN --> [*]
+    CANCELLED --> [*]
     REJECTED --> [*]
     ROLLED_BACK --> [*]
     COMPLETED --> [*]
@@ -241,8 +247,8 @@ stateDiagram-v2
 
 Invariantes de gobernanza:
 1. **Separación de funciones (`Maker-Checker`)**: El usuario que solicita/crea un `PatchPlan` (`operator` o `admin`) no puede aprobarlo (`approver_id != created_by`).
-2. **Pre-verificación de repositorios**: Un agente sin acceso a un repositorio interno firmado (APT/RPM espejo local) jamás entra en cola de ejecución.
-3. **Safe Mode y Rollback**: Antes de aplicar cambios críticos, el agente registra estado de servicios activos y versión de paquetes/kernel, verificando conectividad y salud de servicios tras el parcheo.
+2. **Pre-verificación activa de repositorios y GPG**: El agente comprueba activamente repositorios y llaveros firmados (`access_ok` + `gpg_verified`) para `apt`, `dnf`, `yum`, `zypper` y `apk`; un nodo sin firma verificada es bloqueado en `FAILED_PRECHECK`.
+3. **Safe Mode y Rollback Offline Desacoplado**: Antes de aplicar cambios críticos, el agente guarda versiones y archivos de paquetes previos en `/var/lib/hostgrid/rollback/<plan_id>/`, verifica el estado real de servicios (`systemd`, `OpenRC` y `SysVinit status`) más conectividad al Control Plane, y ejecuta el rollback con contexto desacoplado (`context.WithoutCancel`) para sobrevivir a cancelaciones o timeouts del contexto principal.
 
 ---
 

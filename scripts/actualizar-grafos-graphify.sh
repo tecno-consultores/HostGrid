@@ -55,7 +55,7 @@ fi
 extract_graph_in_dir() {
   local target_dir="$1"
   local log_file=""
-  log_file="$(mktemp /tmp/graphify_ast.XXXXXX.log)"
+  log_file="$(mktemp /tmp/graphify_ast.XXXXXX)"
   trap 'rm -f "${log_file}"' RETURN
   if ! docker run --rm --restart=no --network none \
     --security-opt=no-new-privileges:true \

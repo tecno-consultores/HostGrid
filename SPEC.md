@@ -61,7 +61,7 @@ erDiagram
 2. **`enrollment_tokens`**:
    - `id` (UUID PK), `token_hash` (CHAR 64 UNIQUE, SHA-256 del token), `label` (VARCHAR 128), `environment` (`prod|staging|dev|dmz`), `created_by` (UUID FK -> `users.id`), `expires_at` (TIMESTAMP), `used_at` (TIMESTAMP NULL), `used_by_host_id` (UUID NULL), `created_at`.
 3. **`hosts`**:
-   - `id` (UUID PK), `hostname` (VARCHAR 255), `machine_id_hash` (CHAR 64 UNIQUE), `os_family` (VARCHAR 32: `debian|ubuntu|rhel|centos|alpine|suse|other`), `os_name` (VARCHAR 128), `os_version` (VARCHAR 64), `kernel_version` (VARCHAR 128), `arch` (VARCHAR 16: `amd64|arm64|386`), `init_system` (VARCHAR 32: `systemd|sysvinit|upstart|openrc|unknown`), `connectivity_mode` (`lan|relay|airgapped|agentless`), `environment` (`prod|staging|dev|dmz`), `eol_status` (`supported|approaching_eol|eol|unknown`), `eol_date` (DATE NULL), `repo_access_ok` (BOOLEAN NULL), `last_hardening_index` (INT NULL), `last_hardening_delta` (INT NULL), `last_lynis_version` (VARCHAR 32 NULL), `critical_cves_count` (INT), `high_cves_count` (INT), `credential_hash` (CHAR 64 NULL), `capabilities_json` (JSON), `last_seen_at` (TIMESTAMP NULL), `created_at`, `updated_at`.
+   - `id` (UUID PK), `hostname` (VARCHAR 255), `machine_id_hash` (CHAR 64 UNIQUE), `os_family` (VARCHAR 32: `debian|ubuntu|rhel|centos|alpine|suse|other`), `os_name` (VARCHAR 128), `os_version` (VARCHAR 64), `kernel_version` (VARCHAR 128), `arch` (VARCHAR 16: `amd64|arm64|386`), `init_system` (VARCHAR 32: `systemd|sysvinit|upstart|openrc|unknown`), `connectivity_mode` (`lan|relay|airgapped|agentless`), `environment` (`prod|staging|dev|dmz`), `eol_status` (`supported|approaching_eol|eol|unknown`), `eol_date` (DATE NULL), `repo_access_ok` (BOOLEAN NULL), `gpg_verified` (BOOLEAN NULL), `last_hardening_index` (INT NULL), `last_hardening_delta` (INT NULL), `last_lynis_version` (VARCHAR 32 NULL), `critical_cves_count` (INT), `high_cves_count` (INT), `credential_hash` (CHAR 64 NULL), `capabilities_json` (JSON), `last_seen_at` (TIMESTAMP NULL), `created_at`, `updated_at`.
 4. **`snapshots`**:
    - `id` (UUID PK), `host_id` (UUID FK -> `hosts.id`, INDEX), `previous_snapshot_id` (UUID NULL FK -> `snapshots.id`), `ingestion_source` (`agent_push|relay_push|offline_bundle|agentless_ssh`), `agent_version` (VARCHAR 32), `collected_at` (TIMESTAMP), `ingested_at` (TIMESTAMP), `hardening_index` (INT NULL), `lynis_version` (VARCHAR 32 NULL), `tests_executed` (INT), `tests_skipped` (INT), `warnings_count` (INT), `suggestions_count` (INT), `critical_cves_count` (INT), `high_cves_count` (INT), `raw_probe_json` (JSON), `raw_network_json` (JSON), `raw_services_json` (JSON), `raw_sysctl_json` (JSON), `raw_repos_json` (JSON), `bundle_sha256` (CHAR 64 NULL).
 5. **`snapshot_packages`**:
@@ -84,9 +84,9 @@ erDiagram
     - Restricción `UNIQUE (tool_name, version, arch)`.
 12. **`audit_logs` (WORM Inmutable)**:
     - `seq_num` (BIGINT PK / secuencia monotónica), `id` (UUID UNIQUE), `occurred_at` (TIMESTAMP), `actor_id` (UUID NULL), `actor_username` (VARCHAR 64), `action` (VARCHAR 128), `resource_type` (VARCHAR 64), `resource_id` (VARCHAR 128), `details_json` (JSON), `prev_record_hash` (CHAR 64), `record_hash` (CHAR 64 UNIQUE).
-    - **Regla de serialización**: En PostgreSQL se adquiere `SELECT pg_advisory_xact_lock(hashtext('hostgrid_worm_audit'))` antes de leer el último `seq_num` y `record_hash`, calculando `record_hash = SHA256(canonical_json(seq_num, prev_record_hash, occurred_at_iso, actor_username, action, resource_type, resource_id, details_json))`. Para el primer registro (`seq_num = 1`), `prev_record_hash = "0" * 64`.
+    - **Regla de serialización e inmutabilidad**: En PostgreSQL se adquiere `SELECT pg_advisory_xact_lock(hashtext('hostgrid_worm_audit'))` antes de leer el último `seq_num` y `record_hash`, calculando `record_hash = SHA256(canonical_json(seq_num, prev_record_hash, occurred_at_iso, actor_username, action, resource_type, resource_id, details_json))`. Para el primer registro (`seq_num = 1`), `prev_record_hash = "0" * 64`. La migración `0006` crea además el trigger `trg_audit_logs_worm_immutable` (`BEFORE UPDATE OR DELETE ON audit_logs`) que impide cualquier mutación retroactiva a nivel de motor PostgreSQL.
 13. **`patch_plans` (Fase 3)**:
-    - `id` (UUID PK), `title` (VARCHAR 255), `target_host_ids_json` (JSON), `packages_json` (JSON), `canary_percent` (INT), `status` (`DRAFT|REPO_PRECHECK|DRY_RUN_READY|PENDING_APPROVAL|APPROVED|REJECTED|CANARY_WAVE|ROLLOUT_IN_PROGRESS|COMPLETED|ROLLED_BACK`), `dry_run_report_json` (JSON NULL), `created_by` (UUID FK -> `users.id`), `created_at`, `updated_at`.
+    - `id` (UUID PK), `title` (VARCHAR 255), `target_host_ids_json` (JSON), `packages_json` (JSON), `canary_percent` (INT), `status` (`DRAFT|REPO_PRECHECK|FAILED_PRECHECK|DRY_RUN_READY|FAILED_DRY_RUN|PENDING_APPROVAL|APPROVED|REJECTED|CANCELLED|CANARY_WAVE|ROLLOUT_IN_PROGRESS|COMPLETED|ROLLED_BACK`), `dry_run_report_json` (JSON NULL), `created_by` (UUID FK -> `users.id`), `created_at`, `updated_at`.
 14. **`patch_approvals` (Fase 3)**:
     - `id` (UUID PK), `patch_plan_id` (UUID FK -> `patch_plans.id`), `approver_id` (UUID FK -> `users.id`), `decision` (`approved|rejected`), `rationale` (TEXT), `decided_at`.
     - Regla de negocio obligatoria: `approver_id != patch_plans.created_by`.
@@ -219,7 +219,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 
 ```json
 {
-  "agent_version": "0.1.0",
+  "agent_version": "0.2.0",
   "lynis_version": "3.1.4",
   "uptime_sec": 482910,
   "last_scan_at": "2026-11-19T22:00:00.000Z",
@@ -257,7 +257,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 {
   "host_id": "550e8400-e29b-41d4-a716-446655440000",
   "collected_at": "2026-11-19T23:10:00.000Z",
-  "agent_version": "0.1.0",
+  "agent_version": "0.2.0",
   "connectivity_mode": "lan",
   "probe": {
     "os_family": "debian",
@@ -299,6 +299,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
   },
   "repos": {
     "access_ok": false,
+    "gpg_verified": false,
     "configured_sources": ["deb http://archive.debian.org/debian jessie main"],
     "check_detail": "eol_archive_unreachable_offline"
   },
@@ -320,7 +321,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 - **Límites de seguridad**: Máximo `25 MB` comprimido, máximo `100 MB` descomprimido, máximo `16` entradas en el archivo tar, solo archivos regulares (permisos `0600`/`0644`), prohibidos directorios transversales (`..`), rutas absolutas, *symlinks* y *hardlinks*.
 - **Contenido interno obligatorio**:
   1. `manifest.json`
-  2. `manifest.sig` (firma Ed25519 Base64 o HMAC-SHA256 del host cuando exista credencial enrolada; en nodos no enrolados aún, `signature_mode = "sha256_integrity_only"` indicando verificación de operador).
+  2. `manifest.sig` (firma Ed25519 Base64 o HMAC-SHA256 con clave derivada vía HKDF-SHA256 desde `credential_hash` con salt `hostgrid-bundle-hmac-v1` e info `hostgrid:bundle:hmac_host:v1` cuando exista credencial enrolada; en nodos no enrolados aún, `signature_mode = "sha256_integrity_only"` indicando verificación de operador).
   3. `snapshot.json` (idéntico al esquema de `POST /api/v1/snapshots`, excluyendo o embebiendo `lynis.report_dat` referenciado).
   4. `lynis-report.dat` (opcional si Lynis se ejecutó; su SHA-256 debe coincidir con `manifest.json`).
 
@@ -332,7 +333,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
   "created_at": "2026-11-19T23:12:00.000Z",
   "hostname": "srv-airgap-01",
   "machine_id_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-  "agent_version": "0.1.0",
+  "agent_version": "0.2.0",
   "signature_mode": "ed25519|hmac_host|sha256_integrity_only",
   "files": {
     "snapshot.json": {
@@ -374,25 +375,31 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Auth** | `POST` | `/api/v1/auth/mfa/verify` | Público | Verifica TOTP / código recuperación de un solo uso -> JWT acceso. |
 | **Auth** | `POST` | `/api/v1/auth/mfa/enroll` | Autenticado | Provisiona secreto TOTP cifrado AES-256-GCM y URI `otpauth://`. |
 | **Auth** | `POST` | `/api/v1/auth/mfa/confirm` | Autenticado | Confirma código TOTP, activa MFA, rota sesiones y emite códigos recuperación. |
-| **Auth** | `POST` | `/api/v1/auth/mfa/disable` | Autenticado | Desactiva MFA propio con contraseña actual + código TOTP (step-up). |
+| **Auth** | `POST` | `/api/v1/auth/mfa/recovery-codes/regenerate` | Autenticado + Step-Up | Regenera los 8 códigos de recuperación de un solo uso invalidando los anteriores. |
+| **Auth** | `POST` | `/api/v1/auth/mfa/disable` | Autenticado | Desactiva MFA propio con contraseña actual + código TOTP o recuperación (step-up). |
 | **Auth** | `GET` | `/api/v1/auth/me` | Autenticado | Perfil, rol y estado `mfa_enabled` del usuario actual. |
+| **Auth** | `POST` | `/api/v1/auth/refresh` | Autenticado | Renovación deslizante de JWT de 15 minutos con revocación del token previo (DISA STIG). |
 | **Auth** | `POST` | `/api/v1/auth/logout` | Autenticado | Revoca el JWT actual en `revoked_tokens` (WORM). |
-| **Auth** | `POST` | `/api/v1/auth/change-password` | Autenticado | Rota contraseña propia, incrementa `token_version` y emite nuevo JWT. |
-| **Users** | `GET` | `/api/v1/users` | `admin` | Lista cuentas RBAC registradas. |
-| **Users** | `POST` | `/api/v1/users` | `admin` | Crea nueva cuenta RBAC con hash Argon2id. |
+| **Auth** | `POST` | `/api/v1/auth/change-password` | Autenticado | Rota contraseña propia (`>= 15` chars), incrementa `token_version` y emite nuevo JWT. |
+| **Users** | `GET` | `/api/v1/users` | `admin` | Lista paginada de cuentas RBAC registradas. |
+| **Users** | `POST` | `/api/v1/users` | `admin` | Crea nueva cuenta RBAC con hash Argon2id (`>= 15` chars). |
 | **Users** | `PATCH` | `/api/v1/users/{user_id}` | `admin` | Actualiza rol, estado activo (revocando JWTs) o desbloquea lockout. |
 | **Users** | `POST` | `/api/v1/users/{user_id}/reset-password` | `admin` | Restablece contraseña, desbloquea cuenta y revoca sesiones JWT previas. |
 | **Users** | `POST` | `/api/v1/users/{user_id}/reset-mfa` | `admin` | Limpia MFA TOTP del usuario objetivo y revoca sus sesiones JWT previas. |
 | **Vault** | `GET` | `/api/v1/vault/status` | `admin` | Estado del keyring AES-256-GCM y secretos pendientes de rotación. |
 | **Vault** | `POST` | `/api/v1/vault/rotate-secrets` | `admin` + Step-Up | Re-cifra sobres AES-256-GCM antiguos al `kid` activo (exige `X-HostGrid-StepUp-Code` si MFA está activo; WORM). |
+| **Enrollments** | `GET` | `/api/v1/enrollments/tokens` | `operator+` | Lista paginada de tokens de enrolamiento emitidos (sin secreto plano). |
 | **Enrollments** | `POST` | `/api/v1/enrollments/tokens` | `operator+` | Emite token de enrolamiento de un solo uso con TTL. |
+| **Enrollments** | `DELETE` | `/api/v1/enrollments/tokens/{token_id}` | `operator+` | Revoca un token de enrolamiento no consumido (WORM). |
 | **Enrollments** | `POST` | `/api/v1/enrollments/register` | Token enrolamiento | Registra host y entrega credencial del agente + pubkey. |
 | **Agents** | `POST` | `/api/v1/agents/{host_id}/heartbeat` | Agente | Actualiza conectividad, estado de repos y versión Lynis. |
 | **Agents** | `POST` | `/api/v1/agents/{host_id}/rotate-credential` | Agente | Rota la credencial Bearer del agente e invalida la anterior. |
 | **Agents** | `GET` | `/api/v1/agents/{host_id}/patch-jobs` | Agente | Obtiene tareas *pull* (`dry_run` o `apply`) asignadas al host. |
 | **Agents** | `POST` | `/api/v1/agents/{host_id}/patch-jobs/{plan_id}/result` | Agente | Reporta resultado de `dry_run` o ejecución `Safe Mode` de oleada. |
-| **Hosts** | `GET` | `/api/v1/hosts` | `viewer+` | Lista filtrable de flota (SO, EOL, modo, repo_ok, score, CVEs). |
-| **Hosts** | `GET` | `/api/v1/hosts/{host_id}` | `viewer+` | Detalle de host, Capability Probe, estado de credencial y resumen del último snapshot. |
+| **Hosts** | `GET` | `/api/v1/hosts` | `viewer+` | Lista paginada y filtrable de flota + `summary` SQL global (KPIs de flota). |
+| **Hosts** | `GET` | `/api/v1/hosts/{host_id}` | `viewer+` | Detalle de host, Capability Probe, estado `gpg_verified`/credencial y resumen del último snapshot. |
+| **Hosts** | `PATCH` | `/api/v1/hosts/{host_id}` | `operator+` | Actualiza metadatos del servidor (`hostname`, `environment`, `connectivity_mode`; WORM). |
+| **Hosts** | `DELETE` | `/api/v1/hosts/{host_id}` | `admin` | Descomisiona un servidor y sus registros dependientes (WORM). |
 | **Hosts** | `GET` | `/api/v1/hosts/{host_id}/packages` | `viewer+` | Paquetes SBOM del último snapshot del host. |
 | **Hosts** | `POST` | `/api/v1/hosts/{host_id}/revoke-credential` | `operator+` | Revoca inmediatamente la credencial activa del agente del host (WORM). |
 | **Snapshots** | `POST` | `/api/v1/snapshots` | Agente | Ingesta directa de snapshot desde agente (LAN / Relay). |
@@ -409,7 +416,9 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **EOL** | `POST` | `/api/v1/eol/import` | `admin` | Importa/actualiza fechas EOL offline y re-evalúa la flota opcionalmente. |
 | **EOL** | `POST` | `/api/v1/eol/reevaluate-fleet` | `admin` | Re-evalúa estado EOL y hallazgos `eol_engine` de todos los hosts. |
 | **MCP** | `POST` | `/api/v1/mcp` | Autenticado | Servidor JSON-RPC 2.0 MCP con RBAC por servicio y compuerta `propose_patch_plan`. |
-| **Bundles** | `POST` | `/api/v1/bundles/register` | `operator+` | Registra y firma Ed25519 un tarball portable de herramienta. |
+| **Bundles** | `GET` | `/api/v1/bundles` | `viewer+` | Lista paginada del catálogo de bundles portables registrados. |
+| **Bundles** | `POST` | `/api/v1/bundles/register` | `operator+` | Registra y firma Ed25519 un tarball portable de herramienta (hasta 50 MB). |
+| **Bundles** | `PATCH` | `/api/v1/bundles/{bundle_id}` | `admin` | Activa o desactiva un bundle portable registrado (WORM). |
 | **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/manifest` | Agente / `viewer+` | Manifiesto firmado Ed25519 del bundle de herramienta (`?arch=`). |
 | **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/download` | Agente / `operator+` | Descarga binaria del tarball firmado (`?arch=`). |
 | **Reports** | `GET` | `/api/v1/reports/hosts/{host_id}` | `viewer+` | Exportación en `format=json|sarif|markdown|html` (Fase 2). |
@@ -417,19 +426,21 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Audit** | `GET` | `/api/v1/audit/verify` | `viewer+` | Verificación íntegra de toda la cadena hash SHA-256 WORM. |
 | **Patching** | `GET` | `/api/v1/patching/plans` | `viewer+` | Lista planes de parcheo gobernados (filtrable por estado). |
 | **Patching** | `GET` | `/api/v1/patching/plans/{plan_id}` | `viewer+` | Detalle de plan de parcheo, oleadas canario, dry-run y aprobaciones. |
-| **Patching** | `POST` | `/api/v1/patching/plans` | `operator+` | Crea plan de parcheo y ejecuta precheck de repositorios (Fase 3). |
-| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/dry-run` | `operator+` | Registra resultados de simulación `Dry-Run` (`DRY_RUN_READY -> PENDING_APPROVAL`). |
-| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/decision` | `approver+` (+ Step-Up) | Aprueba o rechaza plan (`Maker-Checker`, exige `X-HostGrid-StepUp-Code` si MFA está activo, Fase 3). |
+| **Patching** | `POST` | `/api/v1/patching/plans` | `operator+` | Crea plan de parcheo y ejecuta precheck de repositorios (`repo_access_ok` + `gpg_verified`). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/dry-run` | `operator+` | Registra resultados de simulación `Dry-Run` (`DRY_RUN_READY -> PENDING_APPROVAL` o `FAILED_DRY_RUN`). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/decision` | `approver+` (+ Step-Up) | Aprueba o rechaza plan (`Maker-Checker`, exige `X-HostGrid-StepUp-Code` si MFA está activo). |
+| **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/cancel` | `operator+` | Cancela un plan no iniciado registrando motivo en bitácora WORM (`-> CANCELLED`). |
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/execute` | `operator+` (+ Step-Up) | Inicia ejecución progresiva por oleadas canario (`APPROVED -> CANARY_WAVE`, Step-Up si MFA activo). |
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/wave-report` | `operator+` | Registra salud de oleada o activa rollback `Safe Mode`. |
 | **Ops** | `GET` | `/metrics` | Bearer Token (`HOSTGRID_METRICS_TOKEN`) | Exposición Prometheus 0.0.4 (404 si token vacío). |
-| **Ops** | `GET` | `/api/v1/ops/metrics` | Autenticado (`viewer+`) | Exposición Prometheus 0.0.4 para consola/auditoría. |
+| **Ops** | `GET` | `/api/v1/ops/metrics` | Autenticado (`viewer+`) | Exposición Prometheus 0.0.4 para consola (`/telemetry`, `/operations`) y auditoría. |
 | **Ops** | `POST` | `/api/v1/ops/maintenance/prune` | `admin` | Purga tokens JWT expirados y desafíos MFA caducados (WORM). |
-| **Alerts** | `GET` | `/api/v1/alerts/webhooks` | `operator+` | Lista suscripciones webhook cifradas con Vault (sin secreto). |
+| **Alerts** | `GET` | `/api/v1/alerts/webhooks` | `operator+` | Lista paginada de suscripciones webhook cifradas con Vault (sin secreto). |
 | **Alerts** | `POST` | `/api/v1/alerts/webhooks` | `admin` | Crea suscripción webhook HMAC-SHA256 con guardia SSRF. |
+| **Alerts** | `PATCH` | `/api/v1/alerts/webhooks/{webhook_id}` | `admin` | Actualiza nombre, URL, eventos, secreto o estado activo del webhook (WORM). |
 | **Alerts** | `DELETE` | `/api/v1/alerts/webhooks/{webhook_id}` | `admin` | Elimina webhook de alertas (WORM). |
 | **Alerts** | `POST` | `/api/v1/alerts/webhooks/{webhook_id}/test` | `admin` | Envía entrega firmada `ops.test` verificando guardia SSRF. |
-| **Alerts** | `GET` | `/api/v1/alerts/deliveries` | `operator+` | Lista entregas e historial de estado de webhooks. |
+| **Alerts** | `GET` | `/api/v1/alerts/deliveries` | `operator+` | Lista paginada de entregas e historial de estado de webhooks. |
 
 ### 6.2. Ejemplos de Respuestas Clave
 

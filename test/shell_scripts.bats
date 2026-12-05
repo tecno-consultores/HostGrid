@@ -304,3 +304,15 @@ EOF
 
   rm -rf "$tmpdir"
 }
+
+@test "scripts/actualizar-grafos-graphify.sh prints usage, rejects unknown flags, and uses BusyBox-safe mktemp templates" {
+  run bash scripts/actualizar-grafos-graphify.sh --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"actualizar-grafos-graphify.sh"* ]]
+
+  run bash scripts/actualizar-grafos-graphify.sh --unknown-flag
+  [ "$status" -eq 1 ]
+
+  # BusyBox mktemp (used inside make-in-docker.sh Alpine) requires XXXXXX at the end of template
+  ! grep -Eq 'mktemp .*XXXXXX\.[^"'"'"' ]+' scripts/actualizar-grafos-graphify.sh
+}

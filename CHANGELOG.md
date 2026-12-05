@@ -4,20 +4,32 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-04
+
 ### Añadido
-- **Publicación Multi-Arquitectura en Docker Hub (`scripts/build.sh`)**: compilación `linux/amd64,linux/arm64` con `docker buildx`, verificación de coherencia de versión, smoke tests no-root, escaneo obligatorio `Trivy image` (`0 HIGH/CRITICAL`) y publicación de `sinfallas/hostgrid-{server,web,relay}:{0.1.0,latest}` + target `make publish-images`.
-- **Documentación Docker Hub por imagen**: creados `README.hostgrid-server.md`, `README.hostgrid-web.md` y `README.hostgrid-relay.md` en la raíz con especificaciones de puertos, variables de entorno, volúmenes, endurecimiento y ejemplos Compose.
-- **Consola Web Hito 6 (Paridad API ↔ UI)**: panel `OpsTelemetryPanel` en `/operations` con visor de métricas Prometheus 0.0.4 (`GET /api/v1/ops/metrics`), historial responsivo accesible de entregas de webhooks HMAC-SHA256 (`GET /api/v1/alerts/deliveries`) y pruebas unitarias dedicadas (`Badges`, `ScoreTrendChart`, `OpsTelemetryPanel`, `prometheus.ts`) con soporte de cobertura `@vitest/coverage-v8`.
-- **Endurecimiento de Builds y Reproducibilidad**: `web/.npmrc` (`ignore-scripts=true`, `engine-strict=true`), lockfile congelado `server/uv.lock` en `server/Dockerfile` (`uv export --frozen --no-dev`), bandera `-mod=readonly` en `relay/Dockerfile` y compilación Go, más configuración `.golangci.yml` y `web/stryker.conf.json`.
-- **Gobernanza QA-11X Enterprise**: `.qa-11x.json` (`tier: enterprise`), `AGENTS.md`, `TESTING.md`, `SECURITY.md`, `ROADMAP.md`, `.github/CODEOWNERS`, modelo arquitectónico FINOS CALM (`architecture/hostgrid.calm.json`), ADRs en `docs/adr/`, fronteras AST (`.agents/boundaries.json`), `docker-compose.qa.yml` multi-capa (PG17, Karate, ZAP, k6, Locust, Pumba, BATS, Stryker/Mutmut), `lefthook.yml`, `.trivy.yaml`, scripts QA-11X y pruebas BATS para scripts shell.
+- **Logging Dual y Syslog RFC 5424 Real**: rotación `json-file` (`10m × 5`) por defecto en `deploy/docker-compose.yml`, overlay oficial `deploy/docker-compose.syslog.yml` (`driver: syslog`, `syslog-format: rfc5424`, `tag: hostgrid/{{.Name}}`), sink SIEM `HOSTGRID_SYSLOG_SIEM_URL` en `server/app/core/syslog_sink.py` (`udp://`/`tcp://`) y logging SysVinit con `logger`/logrotate.
+- **Ciclo de Vida CRUD Completo y Paridad 100% API ↔ UI**:
+  - Nuevos endpoints REST: `POST /api/v1/auth/refresh`, `POST /api/v1/auth/mfa/recovery-codes/regenerate`, `GET/DELETE /api/v1/enrollments/tokens`, `PATCH/DELETE /api/v1/hosts/{host_id}`, `GET/PATCH /api/v1/bundles`, `POST /api/v1/patching/plans/{plan_id}/cancel`, `PATCH /api/v1/alerts/webhooks/{webhook_id}` y `summary` SQL global (`FleetKpiSummary`) en `GET /api/v1/hosts`.
+  - Consola Web modularizada (`pages/governance/*`, `pages/host-detail/*`, `pages/operations/*`), vista `/telemetry` para `viewer+`, paginación real `PaginationBar` en las 7 tablas, código QR TOTP SVG offline (ISO/IEC 18004) con botón explícito `"Generar secreto TOTP"`, entrada Step-Up MFA de 24 caracteres y cierre automático por inactividad de 15 minutos.
+- **Parcheo Gobernado Ampliado y Soporte SUSE (`zypper`)**:
+  - Verificación activa de repositorios y GPG (`access_ok` + `gpg_verified`), caché offline de rollback por plan (`/var/lib/hostgrid/rollback/<plan_id>/`), comprobación real de estado de servicios en SysVinit/OpenRC, rollback con contexto desacoplado (`context.WithoutCancel`) y soporte completo de `zypper`.
+  - Estado `FAILED_DRY_RUN` y `CANCELLED` en `PatchPlan`, caché local SHA-256 de feeds CVE en `HOSTGRID_CVE_CACHE_DIR` y generación de SBOM CycloneDX 1.5 exacto desde lockfiles (`uv.lock`, `package-lock.json`, `go.mod`).
+- **Suite E2E Real (Chromium Playwright + `@axe-core/playwright` + Syslog RFC 5424 + Patching en Vivo)**:
+  - Target `make qa-e2e-browser`: 4 specs en Chromium headless real (login + `<dialog>` nativo `showModal()` + QR offline + STIG lockout `401×3→423`, ingesta `.bundle`/`collect_posix.sh` + `ScoreTrendChart` `getBBox()` + 4 descargas reales + revocación, parcheo multi-rol + Step-Up 19 chars + WORM, telemetría Prometheus `{id}` + subida 45 MB por Nginx `201` + `0` violaciones WCAG 2.2 AA en 6 rutas + geometría responsive).
+  - `scripts/integration-e2e.sh` extendido con colector RFC 5424 real (verificando `deploy/docker-compose.syslog.yml` y `HOSTGRID_SYSLOG_SIEM_URL`) y ciclo `hostgrid-agent patch` en vivo hasta `COMPLETED` con caché de rollback y WORM íntegro.
+  - Mutación real en ambos stacks (`make qa-mutation`: `mutmut` en `server/` + `Stryker` en `web/` con `MSI >= 80%`) y cobertura frontend `>= 95%` líneas/stmts/funciones y `>= 90%` ramas con exportación LCOV normalizada para `verify_diff_coverage`.
 
 ### Cambiado
-- Sincronizada la Hoja de Ruta en `README.md` (Hito 5, Hito 6 y Gobernanza QA-11X Enterprise) y diagrama de `ARCHITECTURE.md` (MCP implementado).
-- Desacoplado `init_schema` en `server/app/db/schema.py` eliminando la dependencia cíclica `base.py <-> models.py` (`0` violaciones topológicas AST).
+- **Coherencia de Versión y Licencias**: unificada la versión `0.2.0` y cabecera SPDX `GPL-3.0-only` en todo el repositorio (`server/`, `web/`, `agent/`, `relay/`, `Makefile`, `deploy/`, `scripts/build.sh` y workflows).
+- **Relay DMZ Endurecido (`hostgrid-relay`, Go `1.27`)**: arranque fail-closed exigiendo TLS 1.3 entrante (`--allow-insecure-http` restringido a loopback), caché de bundles en streaming desde disco (`http.ServeContent`) con deduplicación `singleflight`, cuota LRU configurable (`--max-cache-bytes`, 512 MiB) y `AuthCacheTTL=30s`.
+- **Plan B Agentless (`agentless/collect_posix.sh`)**: compatibilidad POSIX estricta verificada en BusyBox `ash` sin dependencias modernas, escape JSON seguro y validación directa contra `POST /api/v1/snapshots/import-agentless`.
+- **Nginx Web (`web/docker-entrypoint.sh`)**: `tmpfs /tmp:size=96M` para soportar cargas reales de bundles portables de hasta 50 MB (`client_max_body_size 55m`), verificación estricta de certificados upstream y `README.md`/`README.hostgrid-*.md` sincronizados.
+- **Publicación Multi-Arquitectura (`scripts/build.sh`) y Documentación Docker Hub**: compilación `linux/amd64,linux/arm64` con `docker buildx`, `--check-version-only`, smoke tests no-root, escaneo `Trivy image` (`0 HIGH/CRITICAL`) y guías `README.hostgrid-{server,web,relay}.md`.
+- **Gobernanza QA-11X Enterprise**: validadores de paridad ORM (`19/19` tablas), API ↔ UI (`0` huérfanos), UI (`0` huérfanos), FINOS CALM offline, Karate BDD, k6, OWASP ZAP OpenAPI, Pumba chaos + Prometheus `up==1` y eliminación de archivos huérfanos (`locustfile.py`).
 
 ### Seguridad
-- Actualizado el compilador Go en `relay/Dockerfile` y `Makefile` (`golang:1.22-alpine -> golang:1.27-alpine`, Go `1.27.4`) resolviendo 26 CVEs (`25 HIGH`, `1 CRITICAL`) de la biblioteca estándar de Go detectados por `Trivy image`.
-- Actualizada `cryptography` (`45.0.7 -> 51.0.1`) y `react-router-dom` (`6.x -> 7.18.7`) resolviendo 5 CVEs `HIGH` (`CVE-2026-26007`, `CVE-2026-69247`, `CVE-2026-69249`, `GHSA-537c-gmf6-5ccf`, `CVE-2026-139998`) y fijada `opentelemetry-api<1.46.0` en `server/uv.lock` (`Trivy: 0 HIGH/CRITICAL`).
+- **Controles DISA STIG V6R5**: contraseñas mínimas de `15` caracteres, bloqueo tras `3` intentos fallidos (`15` min, `423 Locked`), JWT de `15` minutos + `/api/v1/auth/refresh`, migración `0006` con trigger PostgreSQL `trg_audit_logs_worm_immutable` (`BEFORE UPDATE OR DELETE`), auditoría `AU-2` de eventos de fallo, y fail-fast en `HOSTGRID_ENV=production` si se configura SQLite o `HOSTGRID_VAULT_KEYRING_JSON` vacío.
+- **Criptografía `.bundle` y Supply Chain**: derivación **HKDF-SHA256** para firmas `hmac_host` (`salt=hostgrid-bundle-hmac-v1`), actualización de compilador Go a `1.27`, `cryptography` `51.0.1`, `react-router-dom` `7.18.7`, `opentelemetry-api<1.46.0` y Trivy `0 HIGH/CRITICAL`.
 
 ## [0.1.0] — 2026-11-28
 

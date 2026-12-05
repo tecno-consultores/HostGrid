@@ -9,7 +9,7 @@ Diseñado específicamente para operar en entornos de producción reales: servid
 ## Principios Arquitectónicos
 
 1. **Offline-First**: Ningún servidor monitoreado necesita acceso a Internet jamás; el Servidor Central concentra la actualización de bases de CVEs, tablas EOL y artefactos portables firmados.
-2. **Cero dependencias en el Agente**: `hostgrid-agent` se compila como binario único estático en Go (`CGO_ENABLED=0`) para `linux/amd64`, `linux/arm64` y `linux/386`, sin Python, Node ni `glibc` moderna.
+2. **Cero dependencias en el Agente**: `hostgrid-agent` se compila como binario único estático en Go `1.27` (`CGO_ENABLED=0`) para `linux/amd64`, `linux/arm64` y `linux/386` (kernels Linux `>= 3.2`), sin Python, Node ni `glibc` moderna. Para kernels `2.6.x`, BusyBox, BSD o Solaris se dispone del colector POSIX `agentless/collect_posix.sh`.
 3. **Modelo Pull Seguro**: El agente solo abre conexiones salientes TLS 1.3 (HTTPS/mTLS) hacia el Control Plane o nodo Relay; nunca expone puertos entrantes.
 4. **Herramientas Aisladas y Versionadas**: Prohibido instalar paquetes en el host (`apt`/`yum`); herramientas como Lynis portable se descargan firmadas (Ed25519 + SHA-256) y viven aisladas en `/opt/hostgrid/tools/`.
 5. **Análisis de CVEs Distro-Aware**: El agente extrae el inventario SBOM (`/var/lib/dpkg/status`, base RPM o `apk`) y el servidor lo cruza contra feeds conscientes de *backports* (OSV/OVAL/Trivy offline) y tablas EOL.
@@ -65,23 +65,31 @@ Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores 
 
 ```bash
 ./scripts/make-in-docker.sh help               # Lista todos los targets disponibles
-./scripts/make-in-docker.sh validate-compose   # Valida sintaxis de docker-compose.yml y docker-compose.integration.yml
+./scripts/make-in-docker.sh validate-compose   # Valida docker-compose.yml, overlay syslog, integration y qa
 ./scripts/make-in-docker.sh generate-pki       # Genera CA interna, certificados TLS 1.3/mTLS y par Ed25519 en deploy/certs/
-./scripts/make-in-docker.sh build-agent        # Compila hostgrid-agent estático (CGO_ENABLED=0) para amd64, arm64 y 386
-./scripts/make-in-docker.sh build-relay        # Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y arm64
-./scripts/make-in-docker.sh lint-agent         # Ejecuta gofmt check y go vet sobre agent/
-./scripts/make-in-docker.sh lint-relay         # Ejecuta gofmt check y go vet sobre relay/
-./scripts/make-in-docker.sh lint-server        # Ejecuta ruff y mypy --strict sobre server/
-./scripts/make-in-docker.sh lint-web           # Ejecuta typecheck y eslint sobre web/
-./scripts/make-in-docker.sh lint-shell         # Valida scripts POSIX con shellcheck -s sh
-./scripts/make-in-docker.sh test               # Ejecuta suites unitarias (server, agent, relay y web)
+./scripts/make-in-docker.sh build-agent        # Compila hostgrid-agent estático Go 1.27 (CGO_ENABLED=0) para amd64, arm64 y 386
+./scripts/make-in-docker.sh build-relay        # Compila hostgrid-relay estático Go 1.27 (CGO_ENABLED=0) para amd64 y arm64
+./scripts/make-in-docker.sh qa-lint            # Compuerta L01-L02: gofmt/vet/golangci-lint (CC<=5), ruff, mypy --strict, tsc/eslint, shellcheck, compose y secretos
+./scripts/make-in-docker.sh qa-unit            # Compuerta L03: pytest (>=95%), go test, vitest (>=95% líneas/stmts/funcs, >=90% ramas) y BATS
+./scripts/make-in-docker.sh qa-parity          # Compuerta L04: integración real PostgreSQL 17, migraciones 0001-0006 y trigger WORM
+./scripts/make-in-docker.sh qa-contracts       # Compuerta L05: salud topológica AST, cero vistas UI huérfanas, paridad ORM y API <-> UI
+./scripts/make-in-docker.sh qa-bdd             # Compuerta L06: contratos API caja negra con Karate Labs
+./scripts/make-in-docker.sh qa-e2e-browser     # Compuerta L07: Playwright Chromium real + @axe-core/playwright WCAG 2.2 AA
+./scripts/make-in-docker.sh qa-mutation        # Compuerta L08: mutación real Mutmut (server/) + Stryker (web/) con MSI >= 80%
+./scripts/make-in-docker.sh test-e2e-stack     # Compuerta L09: E2E full-stack mTLS + Relay + PG17 + parcheo en vivo + Syslog RFC 5424
+./scripts/make-in-docker.sh qa-perf            # Compuerta L10: prueba de carga autenticada k6
+./scripts/make-in-docker.sh qa-dast            # Compuerta L11: escaneo DAST OWASP ZAP sobre OpenAPI
+./scripts/make-in-docker.sh scan-trivy         # Compuerta L11: Trivy config + fs (0 hallazgos HIGH/CRITICAL)
+./scripts/make-in-docker.sh qa-chaos           # Compuerta L12: observabilidad Prometheus + caos de red Pumba + verificación WORM
+./scripts/make-in-docker.sh qa-calm            # Valida modelo arquitectónico FINOS CALM
+./scripts/make-in-docker.sh qa-ast             # Regenera grafo AST Graphify en Docker efímero
+./scripts/make-in-docker.sh certify            # Ejecuta certificación QA-11X local
+./scripts/make-in-docker.sh clean-cache        # Limpia cachés técnicas de Nivel 1 conservando reportes e imágenes
 ./scripts/make-in-docker.sh package-linux      # Construye paquetes .deb y .rpm en Docker para agent y relay
-./scripts/make-in-docker.sh sbom               # Genera SBOM CycloneDX 1.5 JSON (y firma Ed25519 opcional) en dist/sbom/
-./scripts/make-in-docker.sh test-pg            # Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
+./scripts/make-in-docker.sh sbom               # Genera SBOM CycloneDX 1.5 exacto (lockfiles) y firma Ed25519 en dist/sbom/
 ./scripts/make-in-docker.sh backup-pg          # Respalda PostgreSQL 17 (.dump + SHA-256) en contenedor Docker
 ./scripts/make-in-docker.sh restore-pg         # Restaura dump PostgreSQL 17 verificando SHA-256 y WORM
-./scripts/make-in-docker.sh test-e2e-stack     # Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
-./scripts/make-in-docker.sh scan-trivy         # Ejecuta Trivy config + fs (0 hallazgos HIGH/CRITICAL)
+./scripts/make-in-docker.sh publish-images     # Compila multi-arch (amd64/arm64), escanea Trivy y publica en Docker Hub
 ./scripts/make-in-docker.sh bundle-lynis LYNIS_SOURCE_DIR=/ruta/lynis LYNIS_VERSION=3.1.4  # Empaqueta y firma Lynis portable
 ./scripts/make-in-docker.sh up                 # Levanta PostgreSQL + Control Plane + Frontend Web
 ./scripts/make-in-docker.sh down               # Detiene el stack
@@ -126,17 +134,18 @@ Tras ejecutar `make build-agent`, los binarios estáticos (`amd64`, `arm64`, `38
   --env prod \
   --ca-cert /etc/hostgrid/ca.pem
 
-# Modo subred cerrada vía Proxy/Relay HTTPS y certificado cliente mTLS
-# (Si se omite --proxy, el cliente respeta HTTPS_PROXY / HTTP_PROXY / NO_PROXY)
+# Modo subred cerrada vía Nodo Relay DMZ (HTTPS/mTLS directo al Relay; SIN --proxy)
 ./hostgrid-agent enroll \
-  --server https://controlplane.internal:8443 \
+  --server https://relay.dmz:8443 \
   --token hg_enroll_xxxxxxxx \
   --mode relay \
   --env dmz \
-  --proxy https://relay.dmz:8443 \
-  --ca-cert /etc/hostgrid/ca.pem \
-  --client-cert /etc/hostgrid/client.crt \
-  --client-key /etc/hostgrid/client.key
+  --ca-cert /etc/hostgrid/certs/ca.pem \
+  --client-cert /etc/hostgrid/certs/agent-client.crt \
+  --client-key /etc/hostgrid/certs/agent-client.key
+
+# Opcional: si el tráfico saliente atraviesa un proxy HTTP CONNECT corporativo (ej. Squid),
+# añadir --proxy http://squid.corp:3128 (o definir HTTPS_PROXY / HTTP_PROXY / NO_PROXY)
 ```
 
 El enrolamiento guarda la identidad del host en `/etc/hostgrid/agent.json` con permisos estrictos `0600` (configurable con `--config`).
@@ -179,9 +188,11 @@ El enrolamiento guarda la identidad del host en `/etc/hostgrid/agent.json` con p
 
 ```bash
 # Modo por defecto (solo lectura): valida repositorios firmados (GPG) y reporta Dry-Run
+# Soporta apt, dnf, yum, zypper (SUSE/openSUSE) y apk
 ./hostgrid-agent patch --config /etc/hostgrid/agent.json
 
-# Aplicar oleadas aprobadas explícitamente con guardia Safe Mode y rollback selectivo
+# Aplicar oleadas aprobadas explícitamente con guardia Safe Mode, caché de rollback offline
+# (/var/lib/hostgrid/rollback/<plan_id>/) y rollback selectivo con contexto desacoplado
 ./hostgrid-agent patch --config /etc/hostgrid/agent.json --allow-mutation
 ```
 
@@ -217,6 +228,20 @@ Para levantarlo junto al Control Plane mediante Docker Compose:
 
 ```bash
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml --profile relay up -d --build
+```
+
+#### Logging Rotado y Reenvío Centralizado Syslog RFC 5424
+
+Por defecto, `deploy/docker-compose.yml` utiliza el driver `json-file` con rotación acotada (`10m × 5`) para evitar fallos de arranque cuando no existe un colector Syslog local. Para activar el reenvío centralizado Syslog RFC 5424 de todos los contenedores junto con el envío SIEM de eventos WORM del servidor:
+
+```bash
+# 1. Definir en deploy/.env:
+#    HOSTGRID_SYSLOG_ADDRESS=udp://rsyslog.internal:514
+#    HOSTGRID_SYSLOG_SIEM_URL=udp://rsyslog.internal:514   # o tcp://siem.internal:514
+# 2. Levantar con el overlay oficial RFC 5424:
+docker compose --env-file deploy/.env \
+  -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.syslog.yml up -d
 ```
 
 ### 3. Recolector Agentless POSIX (`agentless/collect_posix.sh`)
@@ -287,13 +312,12 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
 
 ### Consola Web: Gobernanza (`/governance`) y Operaciones / Administración RBAC (`/operations`)
 
-- **Gobernanza de Parcheo (`/governance`)**:
-  - Creación de `PatchPlan` (`operator`/`admin`) con política configurable de oleadas canario (`canary_percent`, `max_wave_percent`), política Safe Mode (`safe_mode_enabled`, `max_failed_hosts`, `rollback_on_unreachable`) y cabecera `Idempotency-Key` (detectando reutilización con payload distinto vía `409 Conflict`).
-  - Flujo completo: Precheck de repositorios firmados (visualizando `blocked_host_ids` en `FAILED_PRECHECK`), simulación `Dry-Run`, aprobación/rechazo `Maker-Checker` (`approver`/`admin` distinto al creador), ejecución progresiva por oleadas canario, rollback Safe Mode y consulta de bitácora WORM SHA-256.
-- **Operaciones y Administración RBAC (`/operations`)**:
-  - **Tokens de Enrolamiento (`operator`/`admin`)**: emite tokens de un solo uso (`POST /api/v1/enrollments/tokens`) con entorno y TTL configurables, mostrando el token secreto una única vez junto al comando `hostgrid-agent enroll ...` listo para copiar.
-  - **Bundles Portables Firmados (`operator`/`admin`)**: registra tarballs `.tar.gz` (`POST /api/v1/bundles/register`) con versión, arquitectura (`noarch|amd64|arm64|386`) y firma Ed25519 opcional.
-  - **Usuarios y Roles RBAC (`admin`)**: lista, crea cuentas (`viewer|operator|approver|admin`), modifica roles, activa/desactiva cuentas (con bloqueo anti auto-desactivación/degradación) y desbloquea intentos fallidos (`/api/v1/users`).
+- **Consola Web (`/`, `/cves`, `/import`, `/governance`, `/telemetry`, `/operations`)**:
+  - **Flota y Detalle (`/`, `/hosts/:hostId`)**: KPIs SQL globales, filtros combinados, paginación real, edición/descomisionado de hosts (`PATCH`/`DELETE /api/v1/hosts/{id}`), gráfica SVG `ScoreTrendChart` y exportación en 4 formatos (`JSON`, `SARIF`, `Markdown`, `HTML`).
+  - **Telemetría (`/telemetry`)**: acceso `viewer+` al visor de métricas Prometheus 0.0.4 (`/api/v1/ops/metrics`), con historial de entregas para `operator+`.
+  - **Gobernanza de Parcheo (`/governance`)**: creación de `PatchPlan` con buscador paginado de hosts (>100 nodos), diálogo nativo de detalle (`showModal()`), cancelación auditable (`POST /cancel`), aprobación `Maker-Checker` con Step-Up MFA (TOTP 6 dígitos o código de recuperación de 19 caracteres), oleadas canario, rollback Safe Mode y verificación WORM SHA-256.
+  - **Operaciones y Administración RBAC (`/operations`)**: ciclo completo de tokens de enrolamiento (`listar`/`emitir`/`revocar`), catálogo paginado de bundles portables (`listar`/`registrar`/`descargar`/`activar-desactivar`), administración RBAC de usuarios, rotación Vault AES-256-GCM y CRUD completo de webhooks HMAC-SHA256 (`crear`/`editar`/`probar`/`eliminar`).
+  - **Seguridad de sesión (DISA STIG V6R5)**: contraseña mínima de 15 caracteres, bloqueo tras 3 intentos fallidos (`423 Locked`), JWT de 15 minutos con renovación deslizante (`/api/v1/auth/refresh`), cierre por inactividad de 15 minutos, QR SVG offline ISO/IEC 18004 y regeneración de códigos de recuperación.
 
 ---
 
@@ -321,9 +345,11 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
   - *Rate limiting* por ventana deslizante (`429` + `Retry-After`) en FastAPI y Nginx, correlación `X-Request-ID`, logs JSON estructurados, métricas Prometheus (`/metrics` y `/api/v1/ops/metrics`), mantenimiento `/api/v1/ops/maintenance/prune`, respaldos verificados PostgreSQL 17 (`scripts/backup-postgres.sh`, `scripts/restore-postgres.sh`), webhooks salientes HMAC-SHA256 con guardia SSRF y panel operativo en consola web (`/operations`) con visor Prometheus e historial de entregas (`/api/v1/alerts/deliveries`).
 - **Gobernanza QA-11X Enterprise (Completada)**:
   - Conector Thin-Repo (`AGENTS.md`, `.qa-11x.json`), documentación viva (`TESTING.md`, `SECURITY.md`, `ROADMAP.md`, `docs/adr/`), modelo arquitectónico **FINOS CALM** (`architecture/hostgrid.calm.json`), fronteras AST (`.agents/boundaries.json`), pirámide Docker efímera (`docker-compose.qa.yml`), pruebas BATS de scripts shell, hooks locales (`lefthook.yml`) y lockfiles congelados (`server/uv.lock`, `web/package-lock.json`, `web/.npmrc`).
+- **Hito 7 — Release `v0.2.0` (Remediación Integral, DISA STIG V6R5, Syslog RFC 5424 y E2E Real — Completada)**:
+  - Coherencia `0.2.0` + `GPL-3.0-only`, dual logging (`json-file` + `deploy/docker-compose.syslog.yml` + `HOSTGRID_SYSLOG_SIEM_URL`), controles DISA STIG V6R5 completos (migración `0006` + trigger PostgreSQL WORM inmutable + fail-fast producción), parcheo gobernado ampliado (`zypper`, `gpg_verified`, caché offline de rollback, contexto desacoplado), Relay DMZ fail-closed TLS 1.3 con caché streaming LRU y `singleflight`, paridad 100% API ↔ UI con CRUD completo y paginación real, cobertura `>= 95%` + mutación `Mutmut`/`Stryker` (`MSI >= 80%`) y E2E real Chromium Playwright + `@axe-core/playwright` WCAG 2.2 AA + colector Syslog RFC 5424 y parcheo en vivo.
 
 ---
 
 ## Licencia
 
-Distribuido bajo licencia **GNU General Public License v3.0 (GPL-3.0)**. Consulta el archivo [LICENSE](./LICENSE).
+Distribuido bajo licencia **GNU General Public License v3.0 (`GPL-3.0-only`)**. Consulta el archivo [LICENSE](./LICENSE).
