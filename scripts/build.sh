@@ -24,7 +24,7 @@ TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5
 BUILDER_NAME="hostgrid-builder"
 SKIP_VALIDATION=false
 CHECK_VERSION_ONLY=false
-DRY_RUN=false
+DO_PUSH=false
 TMP_SCAN_DIR=""
 
 for arg in "$@"; do
@@ -35,13 +35,18 @@ for arg in "$@"; do
     --check-version-only)
       CHECK_VERSION_ONLY=true
       ;;
+    --push)
+      DO_PUSH=true
+      ;;
     --dry-run)
-      DRY_RUN=true
+      DO_PUSH=false
       ;;
     -h | --help)
-      echo "Uso: ./scripts/build.sh [VERSION] [--skip-validation] [--check-version-only] [--dry-run]"
+      echo "Uso: ./scripts/build.sh [VERSION] [--push] [--dry-run] [--skip-validation] [--check-version-only]"
+      echo "  Por defecto compila layouts OCI, ejecuta smoke tests y escanea con Trivy sin publicar."
+      echo "  Añade --push para publicar explícitamente en Docker Hub tras superar Trivy."
       echo "Variables: DOCKER_NAMESPACE=${DOCKER_NAMESPACE} PLATFORMS=${PLATFORMS}"
-      echo "Ejemplo: ./scripts/build.sh ${VERSION}"
+      echo "Ejemplo: ./scripts/build.sh ${VERSION} --push"
       exit 0
       ;;
     -*)
@@ -126,7 +131,7 @@ else
   echo -e "\n[AVISO] Se ha omitido la validación previa (--skip-validation)."
 fi
 
-echo -e "\n[Paso 1/6] Preparando emuladores multi-arquitectura (binfmt + buildx)..."
+echo -e "\n[Paso 1/5] Preparando emuladores multi-arquitectura (binfmt + buildx)..."
 docker run --privileged --rm "${BINFMT_IMAGE}" --install all >/dev/null
 docker buildx rm "${BUILDER_NAME}" 2>/dev/null || true
 docker buildx create --name "${BUILDER_NAME}" --driver docker-container --bootstrap --use >/dev/null
@@ -223,8 +228,8 @@ for tar_path in "${TMP_SCAN_DIR}"/*.tar; do
 done
 echo "✔ Trivy image superado con 0 vulnerabilidades HIGH/CRITICAL en todas las arquitecturas (${PLATFORMS})."
 
-if [ "${DRY_RUN}" = true ]; then
-  echo "✔ Modo --dry-run finalizado correctamente sin publicar en Docker Hub."
+if [ "${DO_PUSH}" != true ]; then
+  echo "✔ Compilación OCI, smoke tests y escaneo Trivy superados (sin publicar; pasa --push para publicar en Docker Hub)."
   exit 0
 fi
 

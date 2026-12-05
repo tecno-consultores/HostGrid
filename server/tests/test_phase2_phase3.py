@@ -102,6 +102,7 @@ async def _enroll_and_push_snapshot(
             "sysctl": {"net.ipv4.ip_forward": "0"},
             "repos": {
                 "access_ok": repo_access_ok,
+                "gpg_verified": repo_access_ok,
                 "configured_sources": ["deb https://mirror.internal/debian bookworm main"],
                 "check_detail": "ok" if repo_access_ok else "unreachable",
             },

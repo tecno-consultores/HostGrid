@@ -534,7 +534,7 @@ async def test_webhook_patch_pagination_real_socket_ssrf_and_timeout(
                 json={
                     "name": "Fast Socket Hook",
                     "target_url": f"http://127.0.0.1:{fast_port}/ok",
-                    "secret": "real-socket-hmac-secret-0123456789",
+                    "secret": "placeholder-socket-hmac-secret-0123456789",
                     "events": ["ops.test"],
                     "is_active": True,
                 },
@@ -548,7 +548,7 @@ async def test_webhook_patch_pagination_real_socket_ssrf_and_timeout(
                 json={
                     "name": "Slow Socket Hook",
                     "target_url": f"http://127.0.0.1:{slow_port}/slow",
-                    "secret": "real-socket-hmac-secret-9876543210",
+                    "secret": "placeholder-socket-hmac-secret-9876543210",
                     "events": ["ops.test"],
                     "is_active": True,
                 },
@@ -569,7 +569,7 @@ async def test_webhook_patch_pagination_real_socket_ssrf_and_timeout(
                 headers=hdr,
                 json={
                     "name": "Fast Socket Renamed",
-                    "secret": "rotated-socket-hmac-secret-99887766",
+                    "secret": "placeholder-rotated-hmac-secret-99887766",
                     "events": ["ops.test", "patch_plan.rolled_back"],
                     "is_active": True,
                 },
@@ -607,7 +607,7 @@ async def test_webhook_patch_pagination_real_socket_ssrf_and_timeout(
         # Strict SSRF without MockTransport blocks *.localhost and private DNS resolution
         strict_settings = Settings(
             HOSTGRID_ENV="testing",
-            HOSTGRID_JWT_SECRET=settings.hostgrid_jwt_secret,
+            HOSTGRID_JWT_SECRET=settings.hostgrid_jwt_secret,  # qa-secret-fixture-ok
             DATABASE_URL=settings.database_url,
             HOSTGRID_ALLOW_PRIVATE_WEBHOOKS=False,
             HOSTGRID_ALLOW_INSECURE_WEBHOOKS=False,
@@ -661,7 +661,7 @@ async def test_agent_patch_job_result_dispatches_pending_and_rollback_webhooks(
         json={
             "name": "Patch Hook",
             "target_url": "https://siem.example.com/patch",
-            "secret": "patch-agent-webhook-hmac-secret-1234",
+            "secret": "placeholder-patch-webhook-hmac-secret-1234",
             "events": ["patch_plan.pending_approval", "patch_plan.rolled_back"],
             "is_active": True,
         },
@@ -708,7 +708,12 @@ async def test_agent_patch_job_result_dispatches_pending_and_rollback_webhooks(
                 "init_system": "systemd",
                 "capabilities": {},
             },
-            "repos": {"access_ok": True, "configured_sources": [], "check_detail": "ok"},
+            "repos": {
+                "access_ok": True,
+                "gpg_verified": True,
+                "configured_sources": [],
+                "check_detail": "ok",
+            },
         },
     )
     assert snap.status_code == 201

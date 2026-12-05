@@ -74,3 +74,52 @@ func TestCollectServicesSysVinitLiveStatusAndSystemctlBullet(t *testing.T) {
 		t.Fatalf("unexpected ParseSystemctlUnits with bullet glyph: %+v", parsed)
 	}
 }
+
+func TestCollectSysctlIncludesAllHardeningKeysAndSSHDirectives(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("proc/sys/net/ipv4/conf/all/accept_redirects", "1\n")
+	mustWrite("proc/sys/net/ipv4/conf/all/send_redirects", "1\n")
+	mustWrite("proc/sys/fs/suid_dumpable", "2\n")
+	mustWrite("proc/sys/net/ipv4/conf/all/rp_filter", "0\n")
+	mustWrite("etc/ssh/sshd_config.d/01-override.conf", "# comment\nPermitRootLogin yes\n")
+	mustWrite("etc/ssh/sshd_config", "PermitRootLogin no\nPasswordAuthentication=yes\nMatch User backup\nPasswordAuthentication no\n")
+
+	got := collectors.CollectSysctl(probe.Env{RootDir: root})
+	expected := map[string]string{
+		"net.ipv4.conf.all.accept_redirects": "1",
+		"net.ipv4.conf.all.send_redirects":   "1",
+		"fs.suid_dumpable":                   "2",
+		"net.ipv4.conf.all.rp_filter":        "0",
+		"ssh.PermitRootLogin":                "yes",
+		"ssh.PasswordAuthentication":         "yes",
+	}
+	for k, want := range expected {
+		if got[k] != want {
+			t.Fatalf("expected sysctl[%q]=%q, got %q (all=%+v)", k, want, got[k], got)
+		}
+	}
+
+	// Directives placed exclusively inside a Match block must not be collected as global policy.
+	matchRoot := t.TempDir()
+	matchPath := filepath.Join(matchRoot, "etc/ssh/sshd_config")
+	if err := os.MkdirAll(filepath.Dir(matchPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(matchPath, []byte("Match User backup\nPermitRootLogin yes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	matchGot := collectors.CollectSysctl(probe.Env{RootDir: matchRoot})
+	if _, exists := matchGot["ssh.PermitRootLogin"]; exists {
+		t.Fatalf("expected Match-scoped PermitRootLogin to be ignored, got %+v", matchGot)
+	}
+}

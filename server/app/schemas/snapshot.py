@@ -50,9 +50,9 @@ class ProbePayload(StrictBaseModel):
 
 
 class PackageItem(StrictBaseModel):
-    """Single installed software package from dpkg, rpm, or apk."""
+    """Single installed software package from dpkg, rpm, apk, pkg (BSD), or pkginfo (Solaris)."""
 
-    package_manager: Literal["dpkg", "rpm", "apk"]
+    package_manager: Literal["dpkg", "rpm", "apk", "pkg", "pkginfo"]
     name: str = Field(min_length=1, max_length=255)
     source_package: str | None = Field(default=None, max_length=255)
     epoch: str = Field(default="", max_length=16)

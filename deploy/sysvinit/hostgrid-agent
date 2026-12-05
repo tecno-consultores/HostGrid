@@ -74,17 +74,23 @@ do_start() {
     set -- $HOSTGRID_AGENT_EXTRA_ARGS
     set +f
     if [ "$HOSTGRID_SYSLOG" = "1" ] && command -v logger >/dev/null 2>&1; then
-        (nohup "$DAEMON" run --config "$CONFIG" "$@" 2>&1 | logger -t "$NAME" -p daemon.info) &
+        log_pipe="${PIDFILE}.pipe"
+        rm -f "$log_pipe"
+        mkfifo -m 0600 "$log_pipe"
+        nohup logger -t "$NAME" -p daemon.info < "$log_pipe" >/dev/null 2>&1 &
+        nohup "$DAEMON" run --config "$CONFIG" "$@" >"$log_pipe" 2>&1 &
+        daemon_pid=$!
     else
         nohup "$DAEMON" run --config "$CONFIG" "$@" >>"$LOGFILE" 2>&1 &
+        daemon_pid=$!
     fi
-    printf '%s\n' "$!" > "$PIDFILE"
-    printf 'Started %s (pid %s).\n' "$NAME" "$(cat "$PIDFILE")"
+    printf '%s\n' "$daemon_pid" > "$PIDFILE"
+    printf 'Started %s (pid %s).\n' "$NAME" "$daemon_pid"
 }
 
 do_stop() {
     if ! is_running; then
-        rm -f "$PIDFILE"
+        rm -f "$PIDFILE" "${PIDFILE}.pipe"
         printf '%s is not running.\n' "$NAME"
         return 0
     fi
@@ -98,7 +104,7 @@ do_stop() {
     if kill -0 "$pid" 2>/dev/null; then
         kill -KILL "$pid" 2>/dev/null || true
     fi
-    rm -f "$PIDFILE"
+    rm -f "$PIDFILE" "${PIDFILE}.pipe"
     printf 'Stopped %s.\n' "$NAME"
 }
 

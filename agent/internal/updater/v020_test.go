@@ -2,6 +2,7 @@ package updater_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -283,5 +284,63 @@ func TestOfflineRollbackCacheBacksUpAndRestoresAndRemovesNewPackages(t *testing.
 	}
 	if !strings.Contains(allText, "remove") || !strings.Contains(allText, "extra-dep") {
 		t.Fatalf("expected rollback to remove newly added package extra-dep, got calls:\n%s", allText)
+	}
+}
+
+func TestZypperOfflineRollbackFallbackUsesInstallOldpackageWhenRpmAbsent(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := t.TempDir()
+	planDir := filepath.Join(cacheDir, "plan-zypp")
+	rpmFile := filepath.Join(planDir, "openssh-8.4p1-1.1.x86_64.rpm")
+	if err := os.MkdirAll(planDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rpmFile, []byte("fake-rpm"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes, err := json.Marshal(updater.RollbackManifest{
+		PlanID:          "plan-zypp",
+		PackageManager:  updater.PackageManagerZypper,
+		PackageVersions: map[string]string{"openssh": "8.4p1-1.1"},
+		CachedFiles:     map[string]string{"openssh": rpmFile},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(planDir, "manifest.json"), manifestBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := probe.Env{
+		RootDir: root,
+		LookPath: func(bin string) (string, error) {
+			if bin == "zypper" {
+				return "/usr/bin/zypper", nil
+			}
+			return "", errors.New("not found")
+		},
+	}
+	var calls [][]string
+	guard := &updater.NativeSafeModeGuard{
+		Env:              env,
+		RollbackCacheDir: cacheDir,
+		Run: func(_ context.Context, _ []string, binary string, args ...string) ([]byte, error) {
+			calls = append(calls, append([]string{binary}, args...))
+			return []byte("ok"), nil
+		},
+	}
+	pre := updater.PrePatchSnapshot{
+		PlanID:          "plan-zypp",
+		PackageVersions: map[string]string{"openssh": "8.4p1-1.1"},
+	}
+	if err := guard.Rollback(context.Background(), pre); err != nil {
+		t.Fatalf("zypper rollback failed: %v", err)
+	}
+	if len(calls) == 0 {
+		t.Fatal("expected zypper rollback command invocation")
+	}
+	joined := strings.Join(calls[0], " ")
+	if !strings.Contains(joined, "/usr/bin/zypper --non-interactive install --oldpackage --") || !strings.Contains(joined, rpmFile) {
+		t.Fatalf("expected zypper --non-interactive install --oldpackage -- <rpm>, got %q", joined)
 	}
 }

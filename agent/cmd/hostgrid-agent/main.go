@@ -705,6 +705,8 @@ func processPendingPatchJobs(
 	return errors.Join(jobErrs...)
 }
 
+const patchReportTimeout = 30 * time.Second
+
 func executeAndReportPatchJob(
 	ctx context.Context,
 	client *transport.Client,
@@ -718,7 +720,9 @@ func executeAndReportPatchJob(
 		return handleReadOnlyPatchBlock(job.PlanID, execErr)
 	}
 	res := buildPatchJobResult(job, execStatus, report, execErr)
-	if repErr := client.ReportPatchJobResult(ctx, hostID, job.PlanID, res); repErr != nil {
+	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), patchReportTimeout)
+	defer cancel()
+	if repErr := client.ReportPatchJobResult(reportCtx, hostID, job.PlanID, res); repErr != nil {
 		return fmt.Errorf("plan %s report failed: %w", job.PlanID, repErr)
 	}
 	fmt.Printf("Reported patch job %s (mode=%s status=%s)\n", job.PlanID, job.Mode, execStatus)

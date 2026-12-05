@@ -13,7 +13,7 @@ FROM nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef
 ARG BUILD_DATE="unknown"
 ARG VERSION="0.2.0"
 LABEL org.opencontainers.image.title="HostGrid Operations Console" \
-      org.opencontainers.image.description="WCAG 2.1 AA React/TS operations dashboard over hardened OSHP Nginx proxy." \
+      org.opencontainers.image.description="WCAG 2.2 AA React/TS operations dashboard over hardened OSHP Nginx proxy." \
       org.opencontainers.image.source="https://github.com/tecno-consultores/HostGrid" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
       org.opencontainers.image.version="${VERSION}" \

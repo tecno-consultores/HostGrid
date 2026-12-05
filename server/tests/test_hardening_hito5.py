@@ -286,6 +286,7 @@ async def test_step_up_mfa_enforced_on_governance_and_vault(
             os_name="Debian GNU/Linux",
             os_version="12",
             repo_access_ok=True,
+            gpg_verified=True,
         )
         session.add(host)
         await session.flush()

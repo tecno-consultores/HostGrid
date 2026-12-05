@@ -123,34 +123,71 @@ detect_init() {
     fi
 }
 
+emit_dpkg_awk() {
+    cat <<'EOF'
+BEGIN { pkg=""; ver=""; src=""; arch="unknown"; inst=0 }
+/^Package:/ { pkg=$2 }
+/^Status:/ { inst=($0 ~ /install ok installed/) ? 1 : 0 }
+/^Source:/ { src=$2 }
+/^Version:/ { ver=$2 }
+/^Architecture:/ { arch=$2 }
+function flush_pkg(    ep, v) {
+    if (inst && pkg != "" && ver != "") {
+        if (src == "") src=pkg
+        ep=""
+        v=ver
+        if (match(v, /^[0-9]+:/)) {
+            ep=substr(v, 1, RLENGTH-1)
+            v=substr(v, RLENGTH+1)
+        }
+        printf "%s|%s|%s|%s|%s\n", pkg, src, ep, v, arch
+    }
+    pkg=""; ver=""; src=""; arch="unknown"; inst=0
+}
+/^$/ { flush_pkg() }
+END { flush_pkg() }
+EOF
+}
+
+emit_apk_awk() {
+    cat <<'EOF'
+BEGIN { pkg=""; ver=""; src=""; arch="unknown" }
+/^P:/ { pkg=substr($0,3) }
+/^V:/ { ver=substr($0,3) }
+/^A:/ { arch=substr($0,3) }
+/^o:/ { src=substr($0,3) }
+function flush_apk() {
+    if (pkg != "" && ver != "") {
+        if (src == "") src=pkg
+        printf "%s|%s|%s|%s\n", pkg, src, ver, arch
+    }
+    pkg=""; ver=""; src=""; arch="unknown"
+}
+/^$/ { flush_apk() }
+END { flush_apk() }
+EOF
+}
+
+emit_pkginfo_awk() {
+    cat <<'EOF'
+/PKGINST:/ { pkg=$2 }
+/VERSION:/ { ver=$2 }
+/ARCH:/ { arch=$2 }
+/^$/ {
+    if (pkg != "" && ver != "") printf "%s|%s|%s\n", pkg, ver, (arch==""?"unknown":arch)
+    pkg=""; ver=""; arch=""
+}
+END { if (pkg != "" && ver != "") printf "%s|%s|%s\n", pkg, ver, (arch==""?"unknown":arch) }
+EOF
+}
+
 emit_packages() {
     printf '['
     if [ -r "$ROOT/var/lib/dpkg/status" ]; then
-        awk '
-            BEGIN { pkg=""; ver=""; src=""; arch="unknown"; inst=0 }
-            /^Package:/ { pkg=$2 }
-            /^Status:/ { inst=($0 ~ /install ok installed/) ? 1 : 0 }
-            /^Source:/ { src=$2 }
-            /^Version:/ { ver=$2 }
-            /^Architecture:/ { arch=$2 }
-            function flush_pkg(    ep, v) {
-                if (inst && pkg != "" && ver != "") {
-                    if (src == "") src=pkg
-                    ep=""
-                    v=ver
-                    if (match(v, /^[0-9]+:/)) {
-                        ep=substr(v, 1, RLENGTH-1)
-                        v=substr(v, RLENGTH+1)
-                    }
-                    printf "%s\t%s\t%s\t%s\t%s\n", pkg, src, ep, v, arch
-                }
-                pkg=""; ver=""; src=""; arch="unknown"; inst=0
-            }
-            /^$/ { flush_pkg() }
-            END { flush_pkg() }
-        ' "$ROOT/var/lib/dpkg/status" | {
+        dpkg_awk=$(emit_dpkg_awk)
+        awk "$dpkg_awk" "$ROOT/var/lib/dpkg/status" | {
             first_dpkg=1
-            while IFS='	' read -r p_name p_src p_epoch p_ver p_arch; do
+            while IFS='|' read -r p_name p_src p_epoch p_ver p_arch; do
                 [ "$first_dpkg" -eq 0 ] && printf ','
                 first_dpkg=0
                 printf '{"package_manager":"dpkg","name":"%s","source_package":"%s","epoch":"%s","version":"%s","release":"","arch":"%s"}' \
@@ -158,24 +195,10 @@ emit_packages() {
             done
         }
     elif [ -r "$ROOT/lib/apk/db/installed" ]; then
-        awk '
-            BEGIN { pkg=""; ver=""; src=""; arch="unknown" }
-            /^P:/ { pkg=substr($0,3) }
-            /^V:/ { ver=substr($0,3) }
-            /^A:/ { arch=substr($0,3) }
-            /^o:/ { src=substr($0,3) }
-            function flush_apk() {
-                if (pkg != "" && ver != "") {
-                    if (src == "") src=pkg
-                    printf "%s\t%s\t%s\t%s\n", pkg, src, ver, arch
-                }
-                pkg=""; ver=""; src=""; arch="unknown"
-            }
-            /^$/ { flush_apk() }
-            END { flush_apk() }
-        ' "$ROOT/lib/apk/db/installed" | {
+        apk_awk=$(emit_apk_awk)
+        awk "$apk_awk" "$ROOT/lib/apk/db/installed" | {
             first_apk=1
-            while IFS='	' read -r p_name p_src p_ver p_arch; do
+            while IFS='|' read -r p_name p_src p_ver p_arch; do
                 [ "$first_apk" -eq 0 ] && printf ','
                 first_apk=0
                 printf '{"package_manager":"apk","name":"%s","source_package":"%s","epoch":"","version":"%s","release":"","arch":"%s"}' \
@@ -183,9 +206,9 @@ emit_packages() {
             done
         }
     elif [ "$DISABLE_BIN" != "1" ] && command -v rpm >/dev/null 2>&1; then
-        rpm -qa --qf '%{NAME}\t%{SOURCERPM}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' 2>/dev/null | {
+        rpm -qa --qf '%{NAME}|%{SOURCERPM}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}\n' 2>/dev/null | {
             first_rpm=1
-            while IFS='	' read -r p_name p_srpm p_epoch p_ver p_rel p_arch; do
+            while IFS='|' read -r p_name p_srpm p_epoch p_ver p_rel p_arch; do
                 [ "$p_name" = "gpg-pubkey" ] && continue
                 [ -z "$p_name" ] && continue
                 [ "$p_epoch" = "(none)" ] && p_epoch=""
@@ -202,9 +225,9 @@ emit_packages() {
             done
         }
     elif [ "$DISABLE_BIN" != "1" ] && command -v pkg >/dev/null 2>&1; then
-        pkg query '%n	%v	%q' 2>/dev/null | {
+        pkg query '%n|%v|%q' 2>/dev/null | {
             first_bsd=1
-            while IFS='	' read -r p_name p_ver p_arch; do
+            while IFS='|' read -r p_name p_ver p_arch; do
                 [ -z "$p_name" ] && continue
                 [ -z "$p_arch" ] && p_arch="unknown"
                 [ "$first_bsd" -eq 0 ] && printf ','
@@ -214,18 +237,10 @@ emit_packages() {
             done
         }
     elif [ "$DISABLE_BIN" != "1" ] && command -v pkginfo >/dev/null 2>&1; then
-        pkginfo -l 2>/dev/null | awk '
-            /PKGINST:/ { pkg=$2 }
-            /VERSION:/ { ver=$2 }
-            /ARCH:/ { arch=$2 }
-            /^$/ {
-                if (pkg != "" && ver != "") printf "%s\t%s\t%s\n", pkg, ver, (arch==""?"unknown":arch)
-                pkg=""; ver=""; arch=""
-            }
-            END { if (pkg != "" && ver != "") printf "%s\t%s\t%s\n", pkg, ver, (arch==""?"unknown":arch) }
-        ' | {
+        pkginfo_awk=$(emit_pkginfo_awk)
+        pkginfo -l 2>/dev/null | awk "$pkginfo_awk" | {
             first_sol=1
-            while IFS='	' read -r p_name p_ver p_arch; do
+            while IFS='|' read -r p_name p_ver p_arch; do
                 [ "$first_sol" -eq 0 ] && printf ','
                 first_sol=0
                 printf '{"package_manager":"pkginfo","name":"%s","source_package":"%s","epoch":"","version":"%s","release":"","arch":"%s"}' \
@@ -450,8 +465,11 @@ emit_sysctl() {
         net.ipv4.ip_forward \
         kernel.kptr_restrict \
         kernel.randomize_va_space \
+        net.ipv4.conf.all.accept_redirects \
+        net.ipv4.conf.all.send_redirects \
         net.ipv4.conf.all.rp_filter \
         net.ipv4.tcp_syncookies \
+        fs.suid_dumpable \
         fs.protected_symlinks \
         fs.protected_hardlinks; do
         rel=$(printf '%s' "$key" | tr '.' '/')

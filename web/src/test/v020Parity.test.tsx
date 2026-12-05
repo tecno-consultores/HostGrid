@@ -357,7 +357,7 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
                 target_host_ids: ["h1"],
                 packages: ["openssl"],
                 canary_percent: 50,
-                status: planCancelled ? "CANCELLED" : "FAILED_DRY_RUN",
+                status: "FAILED_DRY_RUN",
                 created_by: "u-op",
                 created_by_username: "op_u",
                 created_at: "2026-12-04T20:00:00.000Z",
@@ -370,8 +370,27 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
                 wave_reports: [],
                 approvals: [],
               },
+              {
+                id: "plan-ready-cancel",
+                title: "Plan Listo Cancelable",
+                target_host_ids: ["h1"],
+                packages: ["curl"],
+                canary_percent: 50,
+                status: planCancelled ? "CANCELLED" : "DRY_RUN_READY",
+                created_by: "u-op",
+                created_by_username: "op_u",
+                created_at: "2026-12-04T20:00:00.000Z",
+                updated_at: "2026-12-04T20:00:00.000Z",
+                precheck: { passed: true, eligible_host_ids: ["h1"], blocked_host_ids: [] },
+                policy: { canary_percent: 50, max_wave_percent: 50, safe_mode_enabled: true },
+                waves: [{ wave_number: 1, is_canary: true, host_ids: ["h1"] }],
+                active_wave_number: null,
+                dry_run_report: null,
+                wave_reports: [],
+                approvals: [],
+              },
             ],
-            total: 1,
+            total: 2,
             limit: 25,
             offset: 0,
           })
@@ -401,14 +420,14 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
           })
         );
       }
-      if (url.endsWith("/api/v1/patching/plans/plan-failed-dr/cancel") && method === "POST") {
+      if (url.endsWith("/api/v1/patching/plans/plan-ready-cancel/cancel") && method === "POST") {
         planCancelled = true;
         return Promise.resolve(
           mockJson({
-            id: "plan-failed-dr",
-            title: "Plan Fallido DryRun",
+            id: "plan-ready-cancel",
+            title: "Plan Listo Cancelable",
             target_host_ids: ["h1"],
-            packages: ["openssl"],
+            packages: ["curl"],
             canary_percent: 50,
             status: "CANCELLED",
             created_by: "u-op",
@@ -419,7 +438,7 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
             policy: { canary_percent: 50, max_wave_percent: 50, safe_mode_enabled: true },
             waves: [{ wave_number: 1, is_canary: true, host_ids: ["h1"] }],
             active_wave_number: null,
-            dry_run_report: { ready_for_approval: false },
+            dry_run_report: null,
             wave_reports: [],
             approvals: [],
           })
@@ -583,16 +602,20 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
     await user.click(screen.getByRole("button", { name: /Importar Feed Offline/i }));
     await waitFor(() => expect(syncFeedCalled).toBe(true));
 
-    // GovernancePage: Ver Detalle + Cancelar Plan from FAILED_DRY_RUN
+    // GovernancePage: Ver Detalle on terminal FAILED_DRY_RUN (no Cancel button) + Cancelar Plan on DRY_RUN_READY
     await user.click(screen.getByRole("link", { name: /Gobernanza/i }));
     expect(await screen.findByText("Plan Fallido DryRun")).toBeInTheDocument();
+    expect(screen.getByText("Plan Listo Cancelable")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Ver detalle de Plan Fallido DryRun/i }));
     expect(await screen.findByText(/dependency conflict/i)).toBeInTheDocument();
     expect(planDetailFetched).toBe(true);
     const detailDlg = screen.getByText(/dependency conflict/i).closest("dialog");
     await user.click(within(detailDlg as HTMLElement).getByRole("button", { name: /Cerrar/i }));
 
-    await user.click(screen.getByRole("button", { name: /Cancelar Plan/i }));
+    // Only the DRY_RUN_READY plan renders Cancelar Plan (FAILED_DRY_RUN is terminal)
+    const cancelBtns = screen.getAllByRole("button", { name: /Cancelar Plan/i });
+    expect(cancelBtns).toHaveLength(1);
+    await user.click(cancelBtns[0]!);
     await waitFor(() => expect(planCancelled).toBe(true));
 
     // OperationsPage: 19-char Step-Up MFA + token revoke + bundle download/toggle + webhook edit

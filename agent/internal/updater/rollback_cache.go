@@ -252,7 +252,7 @@ func buildLocalArchiveRollbackCmd(
 	case PackageManagerAPT:
 		return buildLocalDebRollbackCmd(envLookPath, pmBin, localFiles)
 	case PackageManagerDNF, PackageManagerYUM, PackageManagerZypper:
-		return buildLocalRPMRollbackCmd(envLookPath, pmBin, localFiles)
+		return buildLocalRPMRollbackCmd(envLookPath, pm, pmBin, localFiles)
 	case PackageManagerAPK:
 		args := append([]string{"add", "--allow-untrusted", "--"}, localFiles...)
 		return pmBin, args, nil, nil
@@ -278,15 +278,26 @@ func buildLocalDebRollbackCmd(
 
 func buildLocalRPMRollbackCmd(
 	lookPath func(string) (string, error),
+	pm PackageManager,
 	pmBin string,
 	localFiles []string,
 ) (string, []string, []string, error) {
-	if lookPath != nil {
-		if rpmBin, err := lookPath("rpm"); err == nil && rpmBin != "" {
-			args := append([]string{"-Uvh", "--oldpackage", "--"}, localFiles...)
-			return rpmBin, args, nil, nil
-		}
+	if rpmBin, ok := lookupBinary(lookPath, "rpm"); ok {
+		args := append([]string{"-Uvh", "--oldpackage", "--"}, localFiles...)
+		return rpmBin, args, nil, nil
+	}
+	if pm == PackageManagerZypper {
+		args := append([]string{"--non-interactive", "install", "--oldpackage", "--"}, localFiles...)
+		return pmBin, args, nil, nil
 	}
 	args := append([]string{"-y", "downgrade", "--"}, localFiles...)
 	return pmBin, args, nil, nil
+}
+
+func lookupBinary(lookPath func(string) (string, error), name string) (string, bool) {
+	if lookPath == nil {
+		return "", false
+	}
+	bin, err := lookPath(name)
+	return bin, err == nil && bin != ""
 }

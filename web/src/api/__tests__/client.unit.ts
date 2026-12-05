@@ -395,4 +395,19 @@ describe("hostGridApi client resilience", () => {
     await hostGridApi.listPatchPlans("APPROVED", 25, 5);
     expect(globalThis.fetch).toHaveBeenCalled();
   });
+
+  it("does not trigger auto-logout when POST /api/v1/auth/mfa/disable returns 401 on wrong password/OTP", async () => {
+    setStoredToken("active-session-token");
+    const listener = vi.fn();
+    registerUnauthorizedHandler(listener);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      mockResponse({ detail: "Invalid MFA verification code." }, 401)
+    );
+
+    await expect(hostGridApi.disableMfa("wrong-pass-15-chars!", "000000")).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(listener).not.toHaveBeenCalled();
+    expect(getStoredToken()).toBe("active-session-token");
+  });
 });

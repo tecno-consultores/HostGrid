@@ -539,3 +539,187 @@ func TestRelaySingleflightLRUQuotaRFC9457AndPlanID(t *testing.T) {
 	}
 	_ = planResp.Body.Close()
 }
+
+func TestRelayConcurrentUncacheableLatestDownloadsHaveNoTempFileRace(t *testing.T) {
+	payload := bytes.Repeat([]byte("L"), 1024)
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer hg_agent_latest" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		hits.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("X-HostGrid-SHA256", digest)
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	handler, err := relay.NewHandler(relay.Options{
+		UpstreamURL: upstream.URL,
+		CacheDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySrv := httptest.NewServer(handler)
+	defer relaySrv.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/latest/download", nil)
+			req.Header.Set("Authorization", "Bearer hg_agent_latest")
+			resp, reqErr := http.DefaultClient.Do(req)
+			if reqErr != nil {
+				t.Errorf("concurrent latest download failed: %v", reqErr)
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+				t.Errorf("expected 200 and full payload for concurrent latest download, got status=%d len=%d", resp.StatusCode, len(body))
+			}
+		}()
+	}
+	wg.Wait()
+	if hits.Load() < 2 {
+		t.Fatalf("expected non-cacheable latest downloads not to share singleflight tempPath, got %d hits", hits.Load())
+	}
+}
+
+func TestRelayCoalescedLeaderCancelDoesNotFailFollower(t *testing.T) {
+	payload := bytes.Repeat([]byte("F"), 2048)
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var upstreamHits atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer hg_agent_coalesce" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/api/v1/bundles/lynis/3.1.4/manifest" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"3.1.4"}`))
+			return
+		}
+		upstreamHits.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("X-HostGrid-SHA256", digest)
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	handler, err := relay.NewHandler(relay.Options{
+		UpstreamURL: upstream.URL,
+		CacheDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySrv := httptest.NewServer(handler)
+	defer relaySrv.Close()
+
+	// Warm auth cache so both leader and follower share the same verified flight key.
+	warmReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+	warmReq.Header.Set("Authorization", "Bearer hg_agent_coalesce")
+	warmResp, err := http.DefaultClient.Do(warmReq)
+	if err != nil || warmResp.StatusCode != http.StatusOK {
+		t.Fatalf("warm auth failed: resp=%+v err=%v", warmResp, err)
+	}
+	_ = warmResp.Body.Close()
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		req, _ := http.NewRequestWithContext(leaderCtx, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+		req.Header.Set("Authorization", "Bearer hg_agent_coalesce")
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	<-started
+
+	type followerRes struct {
+		status int
+		body   []byte
+		err    error
+	}
+	followerCh := make(chan followerRes, 1)
+	go func() {
+		req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+		req.Header.Set("Authorization", "Bearer hg_agent_coalesce")
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			followerCh <- followerRes{err: reqErr}
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		followerCh <- followerRes{status: resp.StatusCode, body: body}
+	}()
+
+	// Allow follower to join the in-flight call, then cancel leader before upstream finishes.
+	time.Sleep(40 * time.Millisecond)
+	cancelLeader()
+	<-leaderDone
+	close(release)
+
+	res := <-followerCh
+	if res.err != nil || res.status != http.StatusOK || !bytes.Equal(res.body, payload) {
+		t.Fatalf("follower must succeed when leader disconnects mid-flight, got status=%d err=%v len=%d", res.status, res.err, len(res.body))
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected exactly 1 coalesced upstream fetch, got %d", upstreamHits.Load())
+	}
+
+	// If committing to cacheDir fails (e.g. target path occupied by a non-empty directory),
+	// relay must fail closed with 502 instead of sharing a tempPath across callers.
+	badCacheDir := t.TempDir()
+	blockerDir := filepath.Join(badCacheDir, "lynis__3.1.4.download")
+	if err := os.MkdirAll(blockerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blockerDir, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badHandler, err := relay.NewHandler(relay.Options{
+		UpstreamURL: upstream.URL,
+		CacheDir:    badCacheDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSrv := httptest.NewServer(badHandler)
+	defer badSrv.Close()
+
+	badReq := mustReq(t, http.MethodGet, badSrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+	badReq.Header.Set("Authorization", "Bearer hg_agent_coalesce")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 when cache commit fails, got %d", badResp.StatusCode)
+	}
+}

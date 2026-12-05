@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
@@ -108,7 +109,7 @@ def test_apk_prerelease_oval_lte_and_osv_introduced_multibranch() -> None:
 
 
 def test_native_analyzers_full_sysctl_ssh_and_insecure_services() -> None:
-    """Verify all 7 sysctl params, ssh.* directives, and active legacy insecure services."""
+    """Verify all 10 sysctl params, ssh.* directives, and active legacy insecure services."""
     from app.services.normalizer.native_analyzers import analyze_services
 
     findings = analyze_sysctl(
@@ -118,8 +119,11 @@ def test_native_analyzers_full_sysctl_ssh_and_insecure_services() -> None:
             "kernel.randomize_va_space": "0",
             "net.ipv4.conf.all.accept_redirects": "1",
             "net.ipv4.conf.all.send_redirects": "1",
+            "net.ipv4.conf.all.rp_filter": "0",
             "net.ipv4.tcp_syncookies": "0",
             "fs.suid_dumpable": "2",
+            "fs.protected_symlinks": "0",
+            "fs.protected_hardlinks": "0",
             "ssh.PermitRootLogin": "yes",
             "ssh.PasswordAuthentication": "yes",
         }
@@ -131,8 +135,11 @@ def test_native_analyzers_full_sysctl_ssh_and_insecure_services() -> None:
         "SYSCTL_KERNEL_RANDOMIZE_VA_SPACE",
         "SYSCTL_NET_IPV4_CONF_ALL_ACCEPT_REDIRECTS",
         "SYSCTL_NET_IPV4_CONF_ALL_SEND_REDIRECTS",
+        "SYSCTL_NET_IPV4_CONF_ALL_RP_FILTER",
         "SYSCTL_NET_IPV4_TCP_SYNCOOKIES",
         "SYSCTL_FS_SUID_DUMPABLE",
+        "SYSCTL_FS_PROTECTED_SYMLINKS",
+        "SYSCTL_FS_PROTECTED_HARDLINKS",
         "SSH_PERMIT_ROOT_LOGIN",
         "SSH_PASSWORD_AUTHENTICATION",
     }.issubset(rule_ids)
@@ -425,3 +432,84 @@ async def test_bundle_anti_downgrade_hkdf_hmac_and_tool_tarball_validation(
         },
     )
     assert hkdf_resp.status_code == 201, hkdf_resp.text
+
+
+async def test_agentless_bsd_pkg_solaris_pkginfo_and_webhook_dns_classification(
+    api_client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify FreeBSD pkg & Solaris pkginfo packages ingest cleanly and DNS errors log as failed."""
+    from unittest.mock import AsyncMock
+
+    import app.services.alerts_service as alerts_mod
+    from app.core.errors import DomainError
+    from app.db.models import AlertWebhook
+
+    admin_tok = await login_as(api_client, "admin_u", "AdminPass!123")
+    headers = {"Authorization": f"Bearer {admin_tok}"}
+
+    for pm_name, host_name, pkg_name in (
+        ("pkg", "freebsd-legacy-01", "openssl"),
+        ("pkginfo", "solaris-legacy-01", "SUNWopenssl"),
+    ):
+        resp = await api_client.post(
+            "/api/v1/snapshots/import-agentless",
+            headers=headers,
+            json={
+                "hostname": host_name,
+                "machine_id_hash": sha256_hex(host_name),
+                "environment": "prod",
+                "collected_at": datetime.now(UTC).isoformat(),
+                "connectivity_mode": "agentless",
+                "probe": {
+                    "os_family": "other",
+                    "os_name": host_name,
+                    "os_version": "11",
+                    "kernel_version": "11.4",
+                    "arch": "amd64",
+                    "init_system": "unknown",
+                    "capabilities": {},
+                },
+                "packages": [
+                    {
+                        "package_manager": pm_name,
+                        "name": pkg_name,
+                        "version": "1.1.1w",
+                        "arch": "amd64",
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 201, resp.text
+
+    # DNS resolution failure during webhook delivery must be classified as 'failed'
+    dns_err = DomainError(
+        status_code=502,
+        title="Bad Gateway",
+        detail="Unable to resolve webhook hostname via DNS.",
+        error_type="urn:hostgrid:error:webhook_dns_failed",
+    )
+    fake_wh = AlertWebhook(
+        id=uuid4(),
+        name="dns-fail-hook",
+        target_url="https://hooks.example.org/events",
+        secret_encrypted=str(uuid4()),
+        events_json=["ops.test"],
+        is_active=True,
+        created_by=uuid4(),
+    )
+    monkeypatch.setattr(
+        alerts_mod,
+        "_resolve_safe_pinned_target",
+        AsyncMock(side_effect=dns_err),
+    )
+    _, _, _, prep_status, prep_detail = await alerts_mod._prepare_delivery_target(
+        fake_wh,
+        settings=test_settings,
+        has_mock_transport=False,
+    )
+    assert prep_status == "failed"
+    assert prep_detail and "DNS" in prep_detail
+    _ = app_instance

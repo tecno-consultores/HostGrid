@@ -316,3 +316,160 @@ EOF
   # BusyBox mktemp (used inside make-in-docker.sh Alpine) requires XXXXXX at the end of template
   ! grep -Eq 'mktemp .*XXXXXX\.[^"'"'"' ]+' scripts/actualizar-grafos-graphify.sh
 }
+
+@test "agentless/collect_posix.sh preserves non-epoch dpkg version/arch without IFS tab collapse and collects all sysctl keys" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-nonepoch.XXXXXX)"
+  mkdir -p "$tmpdir/etc" "$tmpdir/var/lib/dpkg" "$tmpdir/proc/sys/net/ipv4/conf/all" "$tmpdir/proc/sys/fs"
+  printf 'ID=debian\nNAME="Debian GNU/Linux"\nVERSION_ID="12"\n' > "$tmpdir/etc/os-release"
+  cat > "$tmpdir/var/lib/dpkg/status" <<'EOF'
+Package: openssl
+Status: install ok installed
+Architecture: amd64
+Version: 3.0.11-1~deb12u2
+
+Package: openssh-server
+Status: install ok installed
+Source: openssh
+Architecture: amd64
+Version: 1:9.2p1-2+deb12u3
+EOF
+  printf '1\n' > "$tmpdir/proc/sys/net/ipv4/conf/all/accept_redirects"
+  printf '1\n' > "$tmpdir/proc/sys/net/ipv4/conf/all/send_redirects"
+  printf '2\n' > "$tmpdir/proc/sys/fs/suid_dumpable"
+
+  run env HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=1 sh agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"name":"openssl","source_package":"openssl","epoch":"","version":"3.0.11-1~deb12u2","release":"","arch":"amd64"'* ]]
+  [[ "$output" == *'"name":"openssh-server","source_package":"openssh","epoch":"1","version":"9.2p1-2+deb12u3","release":"","arch":"amd64"'* ]]
+  [[ "$output" == *'"net.ipv4.conf.all.accept_redirects":"1"'* ]]
+  [[ "$output" == *'"net.ipv4.conf.all.send_redirects":"1"'* ]]
+  [[ "$output" == *'"fs.suid_dumpable":"2"'* ]]
+
+  # Verify pipe-delimited parsing across dpkg, apk, rpm, FreeBSD pkg, and Solaris pkginfo under bash (kcov-traced)
+  run env HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=1 bash agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"name":"openssl","source_package":"openssl","epoch":"","version":"3.0.11-1~deb12u2","release":"","arch":"amd64"'* ]]
+
+  rm -rf "$tmpdir/var/lib/dpkg"
+  mkdir -p "$tmpdir/lib/apk/db"
+  printf 'P:busybox\nV:1.37.0-r1\nA:x86_64\no:busybox\n\n' > "$tmpdir/lib/apk/db/installed"
+  run env HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=1 bash agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"package_manager":"apk","name":"busybox","source_package":"busybox","epoch":"","version":"1.37.0-r1","release":"","arch":"x86_64"'* ]]
+
+  rm -rf "$tmpdir/lib/apk"
+  mkdir -p "$tmpdir/stub-rpm" "$tmpdir/stub-pkg" "$tmpdir/stub-pkginfo"
+  printf '#!/bin/sh\nprintf "openssl|openssl-3.0.7-1.el9.src.rpm|(none)|3.0.7|1.el9|x86_64\\n"\n' > "$tmpdir/stub-rpm/rpm"
+  chmod 0755 "$tmpdir/stub-rpm/rpm"
+  run env PATH="$tmpdir/stub-rpm:$PATH" HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=0 bash agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"package_manager":"rpm","name":"openssl","source_package":"openssl","epoch":"","version":"3.0.7","release":"1.el9","arch":"x86_64"'* ]]
+
+  printf '#!/bin/sh\nprintf "openssl|1.1.1w|amd64\\n"\n' > "$tmpdir/stub-pkg/pkg"
+  chmod 0755 "$tmpdir/stub-pkg/pkg"
+  run env PATH="$tmpdir/stub-pkg:/usr/bin:/bin" HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=0 bash agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"package_manager":"pkg","name":"openssl","source_package":"openssl","epoch":"","version":"1.1.1w","release":"","arch":"amd64"'* ]]
+
+  printf '#!/bin/sh\nprintf "   PKGINST:  SUNWopenssl\\n   VERSION:  1.1.1w\\n   ARCH:     amd64\\n\\n"\n' > "$tmpdir/stub-pkginfo/pkginfo"
+  chmod 0755 "$tmpdir/stub-pkginfo/pkginfo"
+  run env PATH="$tmpdir/stub-pkginfo:/usr/bin:/bin" HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=0 bash agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"package_manager":"pkginfo","name":"SUNWopenssl","source_package":"SUNWopenssl","epoch":"","version":"1.1.1w","release":"","arch":"amd64"'* ]]
+  rm -rf "$tmpdir"
+}
+
+@test "deploy/sysvinit/hostgrid-agent records real daemon PID under HOSTGRID_SYSLOG=1 and stops cleanly" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-sysv-syslog.XXXXXX)"
+  mkdir -p "$tmpdir/bin"
+  cat > "$tmpdir/bin/fake-agent" <<'EOF'
+#!/bin/sh
+trap 'kill "$child" 2>/dev/null || true; exit 0' TERM INT
+echo "agent started"
+sleep 30 &
+child=$!
+wait "$child"
+EOF
+  chmod 0755 "$tmpdir/bin/fake-agent"
+  cat > "$tmpdir/bin/logger" <<EOF
+#!/bin/sh
+cat > "$tmpdir/syslog.out"
+EOF
+  chmod 0755 "$tmpdir/bin/logger"
+  printf '{"host_id":"test"}\n' > "$tmpdir/agent.json"
+
+  run env PATH="$tmpdir/bin:$PATH" \
+    NAME="fake-agent" \
+    DAEMON="$tmpdir/bin/fake-agent" \
+    CONFIG="$tmpdir/agent.json" \
+    PIDFILE="$tmpdir/agent.pid" \
+    LOGFILE="$tmpdir/agent.log" \
+    HOSTGRID_SYSLOG=1 \
+    sh deploy/sysvinit/hostgrid-agent start
+  [ "$status" -eq 0 ]
+  [ -f "$tmpdir/agent.pid" ]
+
+  run env PATH="$tmpdir/bin:$PATH" \
+    NAME="fake-agent" \
+    DAEMON="$tmpdir/bin/fake-agent" \
+    CONFIG="$tmpdir/agent.json" \
+    PIDFILE="$tmpdir/agent.pid" \
+    HOSTGRID_SYSLOG=1 \
+    sh deploy/sysvinit/hostgrid-agent status
+  [ "$status" -eq 0 ]
+
+  run env PATH="$tmpdir/bin:$PATH" \
+    NAME="fake-agent" \
+    DAEMON="$tmpdir/bin/fake-agent" \
+    CONFIG="$tmpdir/agent.json" \
+    PIDFILE="$tmpdir/agent.pid" \
+    HOSTGRID_SYSLOG=1 \
+    sh deploy/sysvinit/hostgrid-agent stop
+  [ "$status" -eq 0 ]
+  [ ! -e "$tmpdir/agent.pid.pipe" ]
+  grep -Fq "agent started" "$tmpdir/syslog.out"
+
+  run env PATH="$tmpdir/bin:$PATH" \
+    NAME="fake-agent" \
+    DAEMON="$tmpdir/bin/fake-agent" \
+    CONFIG="$tmpdir/agent.json" \
+    PIDFILE="$tmpdir/agent.pid" \
+    HOSTGRID_SYSLOG=1 \
+    sh deploy/sysvinit/hostgrid-agent status
+  [ "$status" -eq 3 ]
+  rm -rf "$tmpdir"
+}
+
+@test "scripts/build.sh defaults to opt-in --push and scripts/limpieza.sh protects deploy compose containers" {
+  grep -Fq 'DO_PUSH=false' scripts/build.sh
+  grep -Fq -- '--push)' scripts/build.sh
+  grep -Fq '"${REPO_ROOT}/deploy"' scripts/limpieza.sh
+
+  # Exercise build.sh CLI flags (--push, --dry-run, default non-push) with stubbed docker
+  tmpdir="$(mktemp -d /tmp/hostgrid-build-stub.XXXXXX)"
+  cat > "$tmpdir/docker" <<'EOF'
+#!/bin/sh
+case "$*" in
+  *--output*dest=*)
+    for a in "$@"; do
+      case "$a" in
+        *dest=*)
+          dest="${a#*dest=}"
+          dest="${dest%%,*}"
+          printf 'stub-tar' > "$dest"
+          ;;
+      esac
+    done
+    ;;
+  *"buildx inspect"*) exit 0 ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$tmpdir/docker"
+
+  run env PATH="$tmpdir:$PATH" PLATFORMS="linux/amd64" bash scripts/build.sh --skip-validation --push --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[Paso 1/5]"* ]]
+  [[ "$output" == *"sin publicar; pasa --push"* ]]
+  rm -rf "$tmpdir"
+}

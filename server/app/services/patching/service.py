@@ -196,7 +196,7 @@ def _build_initial_plan_meta(
         RepoPrecheckTarget(
             host_id=host.id,
             repo_access_ok=host.repo_access_ok,
-            gpg_verified=(host.gpg_verified is not False),
+            gpg_verified=(host.gpg_verified is True),
         )
         for host in hosts
     ]

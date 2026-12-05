@@ -105,7 +105,12 @@ async def _seed_host_snapshot_for_mcp(
             },
             "services": [],
             "sysctl": {},
-            "repos": {"access_ok": True, "configured_sources": [], "check_detail": "ok"},
+            "repos": {
+                "access_ok": True,
+                "gpg_verified": True,
+                "configured_sources": [],
+                "check_detail": "ok",
+            },
             "lynis": {"executed": True, "lynis_version": "3.1.4", "report_dat": lynis_dat},
         },
     )

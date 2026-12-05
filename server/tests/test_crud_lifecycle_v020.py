@@ -257,7 +257,7 @@ async def test_patch_plan_gpg_precheck_failed_dry_run_cancel_wave_count_and_mcp(
     admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
     op_hdr = {"Authorization": f"Bearer {op_tok}"}
 
-    async def enroll_with_gpg(name: str, gpg_ok: bool) -> tuple[str, dict[str, str]]:
+    async def enroll_with_gpg(name: str, gpg_ok: bool | None) -> tuple[str, dict[str, str]]:
         t = await api_client.post(
             "/api/v1/enrollments/tokens",
             headers=op_hdr,
@@ -304,20 +304,25 @@ async def test_patch_plan_gpg_precheck_failed_dry_run_cancel_wave_count_and_mcp(
         return hid, ahdr
 
     bad_gpg_id, _ = await enroll_with_gpg("srv-gpg-bad", False)
+    null_gpg_id, _ = await enroll_with_gpg("srv-gpg-null", None)
     good_id, good_hdr = await enroll_with_gpg("srv-gpg-ok", True)
 
-    # 1. gpg_verified=False blocks plan to FAILED_PRECHECK
-    blocked_plan = await api_client.post(
-        "/api/v1/patching/plans",
-        headers={**op_hdr, "Idempotency-Key": str(uuid4())},
-        json={
-            "title": "Blocked GPG Plan",
-            "target_host_ids": [bad_gpg_id],
-            "packages": ["openssl"],
-        },
-    )
-    assert blocked_plan.status_code == 201
-    assert blocked_plan.json()["status"] == "FAILED_PRECHECK"
+    # 1. gpg_verified=False and gpg_verified=None both fail-closed to FAILED_PRECHECK
+    for target_id, plan_title in (
+        (bad_gpg_id, "Blocked GPG Plan"),
+        (null_gpg_id, "Blocked Null GPG Plan"),
+    ):
+        blocked_plan = await api_client.post(
+            "/api/v1/patching/plans",
+            headers={**op_hdr, "Idempotency-Key": str(uuid4())},
+            json={
+                "title": plan_title,
+                "target_host_ids": [target_id],
+                "packages": ["openssl"],
+            },
+        )
+        assert blocked_plan.status_code == 201
+        assert blocked_plan.json()["status"] == "FAILED_PRECHECK"
 
     # 2. Failed agent dry-run transitions plan to FAILED_DRY_RUN
     fail_dr_plan = await api_client.post(

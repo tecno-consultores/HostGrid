@@ -455,3 +455,69 @@ func TestRunDaemonLoopHeartbeatNotStarvedBySlowScan(t *testing.T) {
 		t.Fatalf("expected >= 2 heartbeats while initial scan slept 150ms, got %d", heartbeats.Load())
 	}
 }
+
+type cancellingPatchApplier struct {
+	cancel context.CancelFunc
+}
+
+func (a *cancellingPatchApplier) ApplyPackages(_ context.Context, _ updater.PatchRequest) error {
+	a.cancel()
+	return errors.New("apply aborted by daemon shutdown")
+}
+
+func TestExecuteAndReportPatchJobReportsRolledBackWhenContextCancelled(t *testing.T) {
+	var captured transport.PatchJobResult
+	var reportCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/h-cancel/patch-jobs/plan-rb/result" {
+			if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			reportCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    srv.URL,
+		Credential:   "hg_agent_cancel",
+		AgentVersion: "0.2.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	exec := &updater.Executor{
+		Verifier:      stubPatchVerifier{},
+		Runner:        stubPatchDryRunner{},
+		Applier:       &cancellingPatchApplier{cancel: cancel},
+		Guard:         stubSafeModeGuard{},
+		AllowMutation: true,
+	}
+	job := transport.PatchJob{
+		PlanID:            "plan-rb",
+		Title:             "Apply with SIGTERM",
+		Mode:              "apply",
+		Packages:          []string{"curl"},
+		SafeModeEnabled:   true,
+		RollbackOnFailure: true,
+	}
+	if err := executeAndReportPatchJob(ctx, client, "h-cancel", exec, job); err != nil {
+		t.Fatalf("expected detached report context to succeed after ctx cancel, got %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("expected original context to be cancelled")
+	}
+	if reportCount.Load() != 1 || captured.Status != string(updater.StatusRolledBack) || !captured.RolledBack {
+		t.Fatalf("expected rolled_back report delivered once, got count=%d body=%+v", reportCount.Load(), captured)
+	}
+}

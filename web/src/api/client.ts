@@ -105,6 +105,7 @@ export function setStoredToken(token: string | null): void {
 const AUTH_NO_AUTO_LOGOUT_PATHS = new Set([
   "/api/v1/auth/login",
   "/api/v1/auth/mfa/verify",
+  "/api/v1/auth/mfa/disable",
   "/api/v1/auth/logout",
   "/api/v1/auth/change-password",
 ]);

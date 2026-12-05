@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import base64
 import json
+import queue
 import secrets
 import socket
 import time
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -198,13 +200,19 @@ async def test_mfa_reenroll_stepup_guard_and_recovery_regeneration(
 
 
 async def test_syslog_siem_sink_forwards_rfc5424_udp_and_tcp() -> None:
-    """Verify SyslogSiemSink delivers real RFC 5424 UDP/TCP datagrams and fails safely."""
-    from app.core.syslog_sink import SyslogSiemSink, configure_syslog_sink, emit_syslog_event
+    """Verify non-blocking SyslogSiemSink delivers RFC 5424 UDP/TCP and fails safely."""
+    from app.core.syslog_sink import (
+        SyslogSiemSink,
+        configure_syslog_sink,
+        emit_syslog_event,
+        flush_syslog_sink,
+    )
 
     with pytest.raises(ValueError, match="HOSTGRID_SYSLOG_SIEM_URL"):
         SyslogSiemSink("http://bad-scheme:514")
 
     disabled = SyslogSiemSink("")
+    assert disabled.enabled is False
     assert disabled.emit(severity=5, msgid="noop", message="ignored") is False
 
     udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -233,6 +241,7 @@ async def test_syslog_siem_sink_forwards_rfc5424_udp_and_tcp() -> None:
             )
             is True
         )
+        assert flush_syslog_sink(timeout=2.0) is True
         data, _ = udp_sock.recvfrom(4096)
         decoded = data.decode("utf-8")
         assert decoded.startswith("<")
@@ -245,11 +254,26 @@ async def test_syslog_siem_sink_forwards_rfc5424_udp_and_tcp() -> None:
         with conn:
             conn.settimeout(2.0)
             tcp_data = conn.recv(4096).decode("utf-8")
+        assert flush_syslog_sink(timeout=2.0) is True
         assert "server.500" in tcp_data
         assert "tcp line" in tcp_data
 
         unreachable = SyslogSiemSink(f"tcp://127.0.0.1:{closed_port}")
-        assert unreachable.emit(severity=4, msgid="err", message="down") is False
+        assert unreachable.enabled is True
+        # emit() is non-blocking (enqueues immediately); background transmit handles OSError safely
+        assert unreachable.emit(severity=4, msgid="err", message="down") is True
+        assert unreachable.flush(timeout=2.0) is True
+        assert unreachable._transmit("tcp", "127.0.0.1", closed_port, b"test") is False
+
+        # Bounded queue full drops safely without raising, and flush(timeout=0) returns False
+        full_sink = SyslogSiemSink(f"udp://127.0.0.1:{udp_port}")
+        full_sink._queue = queue.Queue(maxsize=1)
+        full_sink._queue.put_nowait(("udp", "127.0.0.1", udp_port, b"busy"))
+        with patch.object(full_sink, "_ensure_worker", return_value=None):
+            assert full_sink.emit(severity=4, msgid="overflow", message="drop") is False
+            assert full_sink.flush(timeout=0.0) is False
+        full_sink._queue.get_nowait()
+        full_sink._queue.task_done()
     finally:
         configure_syslog_sink("")
         udp_sock.close()

@@ -4,34 +4,44 @@
 from __future__ import annotations
 
 import logging
+import queue
 import socket
+import threading
+import time
 from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 _APP_NAME = "hostgrid-server"
 _DEFAULT_FACILITY = 10  # authpriv
 _MAX_MSG_BYTES = 4096
+_MAX_QUEUE_SIZE = 1024
 _SOCKET_TIMEOUT_SEC = 0.5
 _FALLBACK_LOGGER = logging.getLogger("hostgrid.syslog_sink")
 
 
 class SyslogSiemSink:
-    """Best-effort RFC 5424 Syslog emitter over UDP or TCP (never blocks API flows)."""
+    """Non-blocking best-effort RFC 5424 Syslog emitter over dual-stack UDP or TCP."""
 
     def __init__(self, target_url: str = "") -> None:
         self._scheme: str = ""
         self._host: str = ""
         self._port: int = 0
         self._hostname: str = socket.gethostname()[:64] or "hostgrid"
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[tuple[str, str, int, bytes]] = queue.Queue(
+            maxsize=_MAX_QUEUE_SIZE
+        )
+        self._worker: threading.Thread | None = None
         self.configure(target_url)
 
     def configure(self, target_url: str) -> None:
         """Configure or disable the SIEM destination (`udp://host:port` or `tcp://host:port`)."""
         cleaned = target_url.strip()
         if not cleaned:
-            self._scheme = ""
-            self._host = ""
-            self._port = 0
+            with self._lock:
+                self._scheme = ""
+                self._host = ""
+                self._port = 0
             return
         parsed = urlparse(cleaned)
         scheme = parsed.scheme.lower()
@@ -39,14 +49,16 @@ class SyslogSiemSink:
             raise ValueError(
                 "HOSTGRID_SYSLOG_SIEM_URL must use udp://host:port or tcp://host:port."
             )
-        self._scheme = scheme
-        self._host = parsed.hostname
-        self._port = parsed.port or 514
+        with self._lock:
+            self._scheme = scheme
+            self._host = parsed.hostname
+            self._port = parsed.port or 514
 
     @property
     def enabled(self) -> bool:
         """Return True when a valid Syslog SIEM target is configured."""
-        return bool(self._scheme and self._host and self._port > 0)
+        with self._lock:
+            return bool(self._scheme and self._host and self._port > 0)
 
     def format_rfc5424(
         self,
@@ -65,16 +77,55 @@ class SyslogSiemSink:
         line = f"<{pri}>1 {ts} {self._hostname} {_APP_NAME} - {safe_msgid} - {clean_msg}"
         return line.encode("utf-8", errors="replace")[:_MAX_MSG_BYTES]
 
-    def _send_udp(self, payload: bytes) -> None:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    def _send_udp(self, host: str, port: int, payload: bytes) -> None:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+        af, socktype, proto, _, sockaddr = infos[0]
+        with socket.socket(af, socktype, proto) as sock:
             sock.settimeout(_SOCKET_TIMEOUT_SEC)
-            sock.sendto(payload, (self._host, self._port))
+            sock.sendto(payload, sockaddr)
 
-    def _send_tcp(self, payload: bytes) -> None:
-        addr = (self._host, self._port)
-        with socket.create_connection(addr, timeout=_SOCKET_TIMEOUT_SEC) as sock:
+    def _send_tcp(self, host: str, port: int, payload: bytes) -> None:
+        with socket.create_connection((host, port), timeout=_SOCKET_TIMEOUT_SEC) as sock:
             sock.settimeout(_SOCKET_TIMEOUT_SEC)
             sock.sendall(payload + b"\n")
+
+    def _transmit(self, scheme: str, host: str, port: int, payload: bytes) -> bool:
+        try:
+            if scheme == "udp":
+                self._send_udp(host, port, payload)
+            else:
+                self._send_tcp(host, port, payload)
+            return True
+        except OSError as exc:
+            _FALLBACK_LOGGER.warning("syslog_siem_forward_failed: %s", exc)
+            return False
+
+    def _worker_loop(self) -> None:
+        while True:
+            scheme, host, port, payload = self._queue.get()
+            try:
+                self._transmit(scheme, host, port, payload)
+            finally:
+                self._queue.task_done()
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._worker_loop,
+                    daemon=True,
+                    name="hostgrid-syslog-siem",
+                )
+                self._worker.start()
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Wait up to `timeout` seconds for queued RFC 5424 messages to drain."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self._queue.unfinished_tasks > 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
 
     def emit(
         self,
@@ -84,8 +135,10 @@ class SyslogSiemSink:
         message: str,
         facility: int = _DEFAULT_FACILITY,
     ) -> bool:
-        """Transmit an RFC 5424 event if enabled; swallow transport failures safely."""
-        if not self.enabled:
+        """Enqueue an RFC 5424 event without blocking the caller's event loop."""
+        with self._lock:
+            scheme, host, port = self._scheme, self._host, self._port
+        if not (scheme and host and port > 0):
             return False
         payload = self.format_rfc5424(
             severity=severity,
@@ -93,14 +146,12 @@ class SyslogSiemSink:
             message=message,
             facility=facility,
         )
+        self._ensure_worker()
         try:
-            if self._scheme == "udp":
-                self._send_udp(payload)
-            else:
-                self._send_tcp(payload)
+            self._queue.put_nowait((scheme, host, port, payload))
             return True
-        except OSError as exc:
-            _FALLBACK_LOGGER.warning("syslog_siem_forward_failed: %s", exc)
+        except queue.Full:
+            _FALLBACK_LOGGER.warning("syslog_siem_queue_full: dropping event %s", msgid)
             return False
 
 
@@ -112,6 +163,11 @@ def configure_syslog_sink(target_url: str) -> None:
     _GLOBAL_SYSLOG_SINK.configure(target_url)
 
 
+def flush_syslog_sink(timeout: float = 2.0) -> bool:
+    """Drain queued events on the active global Syslog SIEM sink."""
+    return _GLOBAL_SYSLOG_SINK.flush(timeout=timeout)
+
+
 def emit_syslog_event(
     *,
     severity: int,
@@ -119,7 +175,7 @@ def emit_syslog_event(
     message: str,
     facility: int = _DEFAULT_FACILITY,
 ) -> bool:
-    """Forward an RFC 5424 event through the active global Syslog SIEM sink."""
+    """Forward an RFC 5424 event asynchronously through the active global Syslog SIEM sink."""
     return _GLOBAL_SYSLOG_SINK.emit(
         severity=severity,
         msgid=msgid,

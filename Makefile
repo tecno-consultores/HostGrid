@@ -88,6 +88,7 @@ lint-agent: ## Ejecuta gofmt, go vet y golangci-lint (CC <= 5) sobre el agente G
 
 test-agent: ## Ejecuta pruebas unitarias y cobertura del agente Go en contenedor efímero
 	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
+	@rm -f "$(CURDIR)/.agents/.cache/coverage/agent.cover"
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
@@ -96,7 +97,7 @@ test-agent: ## Ejecuta pruebas unitarias y cobertura del agente Go en contenedor
 		-v "$(AGENT_DIR):/src:ro" \
 		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /src \
-		"$(GO_IMAGE)" go test -v -coverprofile=/coverage/agent.cover ./...
+		"$(GO_IMAGE)" go test -v -coverprofile=/coverage/agent.out ./...
 
 build-relay: ## Compila hostgrid-relay estático (CGO_ENABLED=0) para amd64 y arm64
 	@mkdir -p "$(DIST_RELAY_DIR)"
@@ -140,6 +141,7 @@ lint-relay: ## Ejecuta gofmt, go vet y golangci-lint (CC <= 5) sobre el nodo Rel
 
 test-relay: ## Ejecuta pruebas unitarias y cobertura del nodo Relay DMZ en contenedor efímero
 	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
+	@rm -f "$(CURDIR)/.agents/.cache/coverage/relay.cover"
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
@@ -148,7 +150,7 @@ test-relay: ## Ejecuta pruebas unitarias y cobertura del nodo Relay DMZ en conte
 		-v "$(RELAY_DIR):/src:ro" \
 		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /src \
-		"$(GO_IMAGE)" go test -v -coverprofile=/coverage/relay.cover ./...
+		"$(GO_IMAGE)" go test -v -coverprofile=/coverage/relay.out ./...
 
 lint-server: ## Ejecuta ruff y mypy --strict sobre el backend Python
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
@@ -174,15 +176,15 @@ test-server: ## Ejecuta pytest con cobertura >=95% en contenedor Python efímero
 		-e UV_PROJECT_ENVIRONMENT=/tmp/qa-venv \
 		-e COVERAGE_FILE=/tmp/.coverage \
 		-e PYTHONDONTWRITEBYTECODE=1 \
-		-v "$(SERVER_DIR):/src:ro" \
+		-v "$(SERVER_DIR):/app/server:ro" \
 		-v "$(CURDIR)/agentless:/agentless:ro" \
 		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
-		-w /src \
+		-w /app/server \
 		"$(PY_UV_IMAGE)" bash -c '\
 			set -eu; \
-			mkdir -p /tmp/srv_work && cp /src/pyproject.toml /src/uv.lock /tmp/srv_work/ && cp -r /src/app /tmp/srv_work/; \
+			mkdir -p /tmp/srv_work && cp /app/server/pyproject.toml /app/server/uv.lock /tmp/srv_work/ && cp -r /app/server/app /tmp/srv_work/; \
 			cd /tmp/srv_work && uv sync --frozen --all-extras --no-install-project -q; \
-			cd /src && PYTHONPATH=/src /tmp/qa-venv/bin/pytest -o cache_dir=/tmp/pytest-cache --cov-report=xml:/coverage/server-coverage.xml'
+			cd /app/server && PYTHONPATH=/app/server /tmp/qa-venv/bin/pytest -o cache_dir=/tmp/pytest-cache --cov-report=xml:/coverage/server-coverage.xml'
 
 lint-shell: ## Valida scripts POSIX (-s sh) y Bash (-s bash) con shellcheck
 	@posix_scripts=""; \
@@ -241,13 +243,15 @@ test-web: ## Ejecuta pruebas unitarias y cobertura del frontend con Vitest en co
 		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run test:coverage && if [ -f /tmp/web/coverage/lcov.info ]; then sed "s|^SF:src/|SF:web/src/|" /tmp/web/coverage/lcov.info > /coverage/web-lcov.info; fi'
 
-test-bats: ## Ejecuta pruebas BATS para scripts shell en contenedor rootless sin red
+test-bats: ## Ejecuta pruebas BATS para scripts shell con cobertura kcov en contenedor rootless sin red
+	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
 	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e _USER=qa \
 		-v "$(CURDIR):/app:ro" \
+		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /app \
-		"$(BASH_QA_IMAGE)" bats test/shell_scripts.bats
+		"$(BASH_QA_IMAGE)" bash -c 'set -euo pipefail; kcov --bash-method=PS4 --include-path=/app/scripts,/app/agentless,/app/deploy,/app/tools-packaging /tmp/kcov-out bats test/shell_scripts.bats; xml_file=$$(find /tmp/kcov-out -name cobertura.xml | head -n 1); if [ -n "$$xml_file" ]; then grep -v "^<!DOCTYPE " "$$xml_file" > /coverage/bash-cobertura.xml; fi'
 
 build-web: ## Compila bundle de producción del frontend en contenedor Node efímero
 	@mkdir -p "$(WEB_DIR)/dist"
@@ -380,7 +384,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	@echo "docker-compose.yml, docker-compose.syslog.yml, docker-compose.integration.yml y docker-compose.qa.yml válidos."
 
 publish-images: ## Compila multi-arch (amd64, arm64), escanea con Trivy y publica en Docker Hub
-	@"$(CURDIR)/scripts/build.sh" "$(VERSION)"
+	@"$(CURDIR)/scripts/build.sh" "$(VERSION)" --push
 
 qa-lint: lint-agent lint-relay lint-server lint-web lint-shell validate-compose ## Compuerta QA-11X L01-L02 (linters, tipado estricto, secretos e IaC)
 	@"$(CURDIR)/scripts/verificar-secretos.sh"

@@ -6,6 +6,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -33,8 +34,9 @@ const (
 	// DefaultMaxCacheBytes caps total disk usage of the relay bundle cache (512 MiB).
 	DefaultMaxCacheBytes int64 = 512 * 1024 * 1024
 	// DefaultAuthCacheTTL caps how long an upstream-verified Bearer token hash remains cached.
-	DefaultAuthCacheTTL = 30 * time.Second
-	maxAuthCacheEntries = 4096
+	DefaultAuthCacheTTL      = 30 * time.Second
+	coalescedUpstreamTimeout = 2 * time.Minute
+	maxAuthCacheEntries      = 4096
 )
 
 var (
@@ -441,11 +443,25 @@ func (h *Handler) fetchAndServeUpstreamBundle(
 	token, arch, action, cacheKey, cachePath, shaPath string,
 	cacheable bool,
 ) {
-	flightKey := h.buildFlightKey(token, cacheKey)
-	res := h.flights.Do(flightKey, func() bundleFetchResult {
-		return h.executeUpstreamBundleFetch(r, token, arch, action, cachePath, shaPath, cacheable)
-	})
+	var res bundleFetchResult
+	if cacheable {
+		flightKey := h.buildFlightKey(token, cacheKey)
+		res = h.flights.Do(flightKey, func() bundleFetchResult {
+			return h.executeCoalescedBundleFetch(r, token, arch, action, cachePath, shaPath)
+		})
+	} else {
+		res = h.executeUpstreamBundleFetch(r.Context(), r, token, arch, action, cachePath, shaPath, false)
+	}
 	h.writeBundleFetchResult(w, r, action, cacheKey, res)
+}
+
+func (h *Handler) executeCoalescedBundleFetch(
+	r *http.Request,
+	token, arch, action, cachePath, shaPath string,
+) bundleFetchResult {
+	upCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), coalescedUpstreamTimeout)
+	defer cancel()
+	return h.executeUpstreamBundleFetch(upCtx, r, token, arch, action, cachePath, shaPath, true)
 }
 
 func (h *Handler) buildFlightKey(token, cacheKey string) string {
@@ -456,11 +472,12 @@ func (h *Handler) buildFlightKey(token, cacheKey string) string {
 }
 
 func (h *Handler) executeUpstreamBundleFetch(
+	upCtx context.Context,
 	r *http.Request,
 	token, arch, action, cachePath, shaPath string,
 	cacheable bool,
 ) bundleFetchResult {
-	resp, err := h.doUpstreamBundleRequest(r, arch)
+	resp, err := h.doUpstreamBundleRequest(upCtx, r, arch)
 	if err != nil {
 		return bundleFetchResult{statusCode: http.StatusBadGateway, problemText: err.Error()}
 	}
@@ -473,12 +490,12 @@ func (h *Handler) executeUpstreamBundleFetch(
 	return h.streamAndValidateBundle(resp, action, cachePath, shaPath, cacheable)
 }
 
-func (h *Handler) doUpstreamBundleRequest(r *http.Request, arch string) (*http.Response, error) {
+func (h *Handler) doUpstreamBundleRequest(upCtx context.Context, r *http.Request, arch string) (*http.Response, error) {
 	upstreamTarget := h.upstream.String() + r.URL.Path
 	if arch != "" {
 		upstreamTarget += "?arch=" + url.QueryEscape(arch)
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstreamTarget, nil) // #nosec G704 -- pinned operator upstream + strictly allowlisted bundle route
+	upReq, err := http.NewRequestWithContext(upCtx, http.MethodGet, upstreamTarget, nil) // #nosec G704 -- pinned operator upstream + strictly allowlisted bundle route
 	if err != nil {
 		return nil, errors.New("failed to build upstream bundle request")
 	}
@@ -536,10 +553,14 @@ func (h *Handler) finalizeFetchedBundle(
 	tmpPath, cachePath, shaPath, actualSHA string,
 	cacheable bool,
 ) bundleFetchResult {
-	if cacheable && h.commitStreamedBundle(tmpPath, cachePath, shaPath, actualSHA) == nil {
-		return bundleFetchResult{statusCode: http.StatusOK, digest: actualSHA, cachePath: cachePath}
+	if !cacheable {
+		return bundleFetchResult{statusCode: http.StatusOK, digest: actualSHA, tempPath: tmpPath}
 	}
-	return bundleFetchResult{statusCode: http.StatusOK, digest: actualSHA, tempPath: tmpPath}
+	if err := h.commitStreamedBundle(tmpPath, cachePath, shaPath, actualSHA); err != nil {
+		_ = os.Remove(tmpPath)
+		return bundleFetchResult{statusCode: http.StatusBadGateway, problemText: "Failed committing bundle to relay cache."}
+	}
+	return bundleFetchResult{statusCode: http.StatusOK, digest: actualSHA, cachePath: cachePath}
 }
 
 func (h *Handler) writeBundleFetchResult(

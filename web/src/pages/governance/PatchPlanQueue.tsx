@@ -27,10 +27,7 @@ const STATUS_STYLE: Readonly<Record<PatchPlanStatus, { cls: string; marker: stri
 };
 
 const CANCELLABLE_STATUSES = new Set<PatchPlanStatus>([
-  "DRAFT",
-  "FAILED_PRECHECK",
   "DRY_RUN_READY",
-  "FAILED_DRY_RUN",
   "PENDING_APPROVAL",
   "APPROVED",
 ]);

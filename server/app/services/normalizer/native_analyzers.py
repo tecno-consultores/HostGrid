@@ -61,6 +61,13 @@ INSECURE_SYSCTL_CHECKS: tuple[tuple[str, frozenset[str], str, str, str], ...] = 
         "Configurar net.ipv4.conf.all.send_redirects=0 en hosts que no enrutan tráfico.",
     ),
     (
+        "net.ipv4.conf.all.rp_filter",
+        frozenset({"0"}),
+        "medium",
+        "Reverse Path Filtering deshabilitado (net.ipv4.conf.all.rp_filter=0)",
+        "Configurar net.ipv4.conf.all.rp_filter=1 para mitigar spoofing IP.",
+    ),
+    (
         "net.ipv4.tcp_syncookies",
         frozenset({"0"}),
         "high",
@@ -73,6 +80,20 @@ INSECURE_SYSCTL_CHECKS: tuple[tuple[str, frozenset[str], str, str, str], ...] = 
         "medium",
         "Core dumps habilitados para binarios SUID (fs.suid_dumpable!=0)",
         "Configurar fs.suid_dumpable=0 para evitar fuga de secretos en volcados de memoria.",
+    ),
+    (
+        "fs.protected_symlinks",
+        frozenset({"0"}),
+        "medium",
+        "Protección de symlinks deshabilitada (fs.protected_symlinks=0)",
+        "Configurar fs.protected_symlinks=1 para mitigar ataques TOCTOU en /tmp.",
+    ),
+    (
+        "fs.protected_hardlinks",
+        frozenset({"0"}),
+        "medium",
+        "Protección de hardlinks deshabilitada (fs.protected_hardlinks=0)",
+        "Configurar fs.protected_hardlinks=1 para impedir enlaces duros a archivos ajenos.",
     ),
 )
 

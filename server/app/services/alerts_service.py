@@ -459,18 +459,23 @@ async def _prepare_delivery_target(
     *,
     settings: Settings,
     has_mock_transport: bool,
-) -> tuple[str, str | None, str | None, str | None]:
+) -> tuple[str, str | None, str | None, str | None, str | None]:
     try:
         safe_url = validate_webhook_target_url(webhook.target_url, settings=settings)
         if has_mock_transport:
-            return safe_url, None, None, None
+            return safe_url, None, None, None, None
         pinned_url, host_hdr, orig_host = await _resolve_safe_pinned_target(
             safe_url,
             allow_private=settings.hostgrid_allow_private_webhooks,
         )
-        return pinned_url, host_hdr, orig_host, None
+        return pinned_url, host_hdr, orig_host, None, None
     except DomainError as exc:
-        return webhook.target_url, None, None, exc.detail[:500]
+        err_status = (
+            "failed"
+            if exc.error_type == "urn:hostgrid:error:webhook_dns_failed"
+            else "skipped_ssrf"
+        )
+        return webhook.target_url, None, None, err_status, exc.detail[:500]
 
 
 async def _deliver_one(
@@ -489,7 +494,7 @@ async def _deliver_one(
     body_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode()
     payload_hash = sha256_hex(body_bytes)
 
-    req_url, host_hdr, sni_host, ssrf_err = await _prepare_delivery_target(
+    req_url, host_hdr, sni_host, prep_status, prep_err = await _prepare_delivery_target(
         webhook,
         settings=settings,
         has_mock_transport=(transport is not None),
@@ -497,8 +502,8 @@ async def _deliver_one(
     status: str
     http_status: int | None
     err_detail: str | None
-    if ssrf_err is not None:
-        status, http_status, err_detail = "skipped_ssrf", None, ssrf_err
+    if prep_status is not None:
+        status, http_status, err_detail = prep_status, None, prep_err
     else:
         sig = _sign_webhook_body(vault, webhook, ts, body_bytes)
         status, http_status, err_detail = await _post_signed_payload(

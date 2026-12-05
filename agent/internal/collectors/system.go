@@ -40,10 +40,20 @@ var (
 		"net.ipv4.ip_forward",
 		"kernel.kptr_restrict",
 		"kernel.randomize_va_space",
+		"net.ipv4.conf.all.accept_redirects",
+		"net.ipv4.conf.all.send_redirects",
 		"net.ipv4.conf.all.rp_filter",
 		"net.ipv4.tcp_syncookies",
+		"fs.suid_dumpable",
 		"fs.protected_symlinks",
 		"fs.protected_hardlinks",
+	}
+	sshHardeningDirectives = []struct {
+		key       string
+		directive string
+	}{
+		{key: "ssh.PermitRootLogin", directive: "permitrootlogin"},
+		{key: "ssh.PasswordAuthentication", directive: "passwordauthentication"},
 	}
 	aptTrustedYesRe  = regexp.MustCompile(`(?i)\btrusted\s*[:=]\s*(yes|true|1)\b`)
 	rpmGPGCheckOffRe = regexp.MustCompile(`(?i)^\s*(repo_)?gpgcheck\s*=\s*(0|false|no)\s*$`)
@@ -242,7 +252,7 @@ func parseSystemctlLine(line string) (ServiceItem, bool) {
 	}, true
 }
 
-// CollectSysctl reads selected hardening parameters directly from /proc/sys.
+// CollectSysctl reads selected hardening parameters from /proc/sys and non-secret SSH directives.
 func CollectSysctl(env probe.Env) map[string]string {
 	root := normalizeRoot(env.RootDir)
 	values := make(map[string]string)
@@ -254,7 +264,82 @@ func CollectSysctl(env probe.Env) map[string]string {
 		}
 		values[key] = strings.TrimSpace(string(raw))
 	}
+	collectSSHHardeningDirectives(root, values)
 	return values
+}
+
+func collectSSHHardeningDirectives(root string, values map[string]string) {
+	paths := sshdConfigPaths(root)
+	for _, item := range sshHardeningDirectives {
+		if val, ok := findFirstSSHDirective(paths, item.directive); ok {
+			values[item.key] = val
+		}
+	}
+}
+
+func sshdConfigPaths(root string) []string {
+	paths := []string{}
+	dropInDir := filepath.Join(root, "etc/ssh/sshd_config.d")
+	if entries, err := os.ReadDir(dropInDir); err == nil {
+		for _, entry := range entries {
+			if isConfFile(entry) {
+				paths = append(paths, filepath.Join(dropInDir, entry.Name()))
+			}
+		}
+	}
+	return append(paths, filepath.Join(root, "etc/ssh/sshd_config"))
+}
+
+func isConfFile(entry os.DirEntry) bool {
+	return !entry.IsDir() && strings.HasSuffix(entry.Name(), ".conf")
+}
+
+func findFirstSSHDirective(paths []string, lowerDirective string) (string, bool) {
+	for _, path := range paths {
+		if val, ok := readSSHDirectiveFromFile(path, lowerDirective); ok {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+func readSSHDirectiveFromFile(path, lowerDirective string) (string, bool) {
+	f, err := os.Open(path) // #nosec G304 -- reading local host sshd_config under validated rootDir
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(io.LimitReader(f, maxRepoFileBytes))
+	for scanner.Scan() {
+		if val, done, ok := parseSSHDirectiveLine(scanner.Text(), lowerDirective); done {
+			return val, ok
+		}
+	}
+	return "", false
+}
+
+func parseSSHDirectiveLine(line, lowerDirective string) (string, bool, bool) {
+	normalized := strings.ReplaceAll(strings.TrimSpace(line), "=", " ")
+	fields := strings.Fields(normalized)
+	if isIgnorableConfigLine(fields) {
+		return "", false, false
+	}
+	return matchSSHDirectiveFields(fields, lowerDirective)
+}
+
+func isIgnorableConfigLine(fields []string) bool {
+	return len(fields) == 0 || strings.HasPrefix(fields[0], "#")
+}
+
+func matchSSHDirectiveFields(fields []string, lowerDirective string) (string, bool, bool) {
+	keyword := strings.ToLower(fields[0])
+	if keyword == "match" {
+		return "", true, false
+	}
+	if keyword == lowerDirective && len(fields) >= 2 {
+		return fields[1], true, true
+	}
+	return "", false, false
 }
 
 // CollectRepos inspects configured APT/YUM/DNF/Zypper/APK repository files and GPG policy read-only.

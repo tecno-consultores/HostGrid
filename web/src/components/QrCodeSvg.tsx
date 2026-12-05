@@ -209,23 +209,27 @@ export function encodeQrMatrix(text: string): readonly (readonly boolean[])[] {
 
   setFixed(size - 8, 8, true); // Dark module
 
-  // Format info reservation + write (Level L, Mask 0)
+  // Format info reservation + write (ISO/IEC 18004 §7.9.1, Level L, Mask 0: 0x77c4 MSB-first)
+  // Copy 1 (around top-left finder): bits 14..9 at (8,0..5), bit 8 at (8,7), bit 7 at (8,8),
+  // bit 6 at (7,8), bits 5..0 at (5..0,8).
+  // Copy 2 (bottom-left & top-right): bits 14..8 at (size-1..size-7,8), bits 7..0 at (8,size-8..size-1).
   for (let i = 0; i <= 5; i += 1) {
-    const bit = ((FORMAT_L_MASK0 >> i) & 1) === 1;
-    setFixed(8, i, bit);
-    setFixed(size - 1 - i, 8, bit);
+    const msbBit = ((FORMAT_L_MASK0 >> (14 - i)) & 1) === 1;
+    setFixed(8, i, msbBit);
+    setFixed(size - 1 - i, 8, msbBit);
+    const lsbBit = ((FORMAT_L_MASK0 >> i) & 1) === 1;
+    setFixed(i, 8, lsbBit);
+    setFixed(8, size - 1 - i, lsbBit);
   }
-  setFixed(8, 7, ((FORMAT_L_MASK0 >> 6) & 1) === 1);
-  setFixed(8, 8, ((FORMAT_L_MASK0 >> 7) & 1) === 1);
-  setFixed(7, 8, ((FORMAT_L_MASK0 >> 8) & 1) === 1);
-  for (let i = 9; i < 15; i += 1) {
-    const bit = ((FORMAT_L_MASK0 >> i) & 1) === 1;
-    setFixed(14 - i, 8, bit);
-    setFixed(8, size - 15 + i, bit);
-  }
-  setFixed(size - 7, 8, ((FORMAT_L_MASK0 >> 6) & 1) === 1);
-  setFixed(8, size - 8, ((FORMAT_L_MASK0 >> 7) & 1) === 1);
-  setFixed(8, size - 7, ((FORMAT_L_MASK0 >> 8) & 1) === 1);
+  const bit8 = ((FORMAT_L_MASK0 >> 8) & 1) === 1;
+  const bit7 = ((FORMAT_L_MASK0 >> 7) & 1) === 1;
+  const bit6 = ((FORMAT_L_MASK0 >> 6) & 1) === 1;
+  setFixed(8, 7, bit8);
+  setFixed(8, 8, bit7);
+  setFixed(7, 8, bit6);
+  setFixed(size - 7, 8, bit8);
+  setFixed(8, size - 8, bit7);
+  setFixed(8, size - 7, bit6);
 
   const verBits = VERSION_INFO_BITS[spec.version];
   if (verBits !== undefined) {

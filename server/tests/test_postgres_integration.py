@@ -345,6 +345,7 @@ def _build_pg_snapshot_payload(host_id: str) -> dict[str, object]:
         "sysctl": {"net.ipv4.ip_forward": "0"},
         "repos": {
             "access_ok": True,
+            "gpg_verified": True,
             "configured_sources": ["deb https://mirror.internal/debian bookworm main"],
             "check_detail": "ok",
         },
