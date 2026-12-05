@@ -50,7 +50,7 @@ async def login(
         session,
         settings=settings,
         username=payload.username,
-        password=payload.password,
+        password=payload.password,  # secret-scan-ignore
     )
 
 

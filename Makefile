@@ -387,7 +387,7 @@ publish-images: ## Compila multi-arch (amd64, arm64), escanea con Trivy y public
 	@"$(CURDIR)/scripts/build.sh" "$(VERSION)" --push
 
 qa-lint: lint-agent lint-relay lint-server lint-web lint-shell validate-compose ## Compuerta QA-11X L01-L02 (linters, tipado estricto, secretos e IaC)
-	@"$(CURDIR)/scripts/verificar-secretos.sh"
+	@"$(CURDIR)/scripts/verificar-secretos.sh" .
 
 qa-unit: test-server test-agent test-relay test-web test-bats ## Compuerta QA-11X L03 (pruebas unitarias, cobertura y BATS)
 

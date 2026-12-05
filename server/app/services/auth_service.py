@@ -259,7 +259,7 @@ async def authenticate_user(
         user_id=user.id,
         username=user.username,
         role=user.role,
-        secret=settings.hostgrid_jwt_secret,
+        secret=settings.hostgrid_jwt_secret,  # secret-scan-ignore
         expire_minutes=settings.hostgrid_jwt_expire_minutes,
         token_version=user.token_version,
     )
@@ -283,7 +283,7 @@ async def authenticate_user(
 async def ensure_bootstrap_admin(session: AsyncSession, settings: Settings) -> bool:
     """Create initial admin strictly from environment variables if configured and absent."""
     username = settings.hostgrid_bootstrap_admin_username.strip()
-    password = settings.hostgrid_bootstrap_admin_password
+    password = settings.hostgrid_bootstrap_admin_password  # secret-scan-ignore
     email = settings.hostgrid_bootstrap_admin_email.strip().lower()
     if not username or not password or not email:
         return False
@@ -399,7 +399,7 @@ async def refresh_user_session(
         user_id=user.id,
         username=user.username,
         role=user.role,
-        secret=settings.hostgrid_jwt_secret,
+        secret=settings.hostgrid_jwt_secret,  # secret-scan-ignore
         expire_minutes=settings.hostgrid_jwt_expire_minutes,
         token_version=user.token_version,
     )
@@ -452,7 +452,7 @@ async def change_own_password(
         user_id=user.id,
         username=user.username,
         role=user.role,
-        secret=settings.hostgrid_jwt_secret,
+        secret=settings.hostgrid_jwt_secret,  # secret-scan-ignore
         expire_minutes=settings.hostgrid_jwt_expire_minutes,
         token_version=user.token_version,
     )

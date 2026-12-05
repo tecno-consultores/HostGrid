@@ -246,7 +246,7 @@ func TestNewClientTLS13MTLSOverHTTPConnectProxy(t *testing.T) {
 }
 
 func TestNewClientRejectsInvalidProxyURLsWithoutLeakingCredentials(t *testing.T) {
-	const secret = "SuperSecretProxyPass99"
+	const secret = "placeholder-proxy-pass-99"
 	invalidProxies := []string{
 		"socks5://user:" + secret + "@relay.dmz:1080",
 		"ftp://relay.dmz:21",

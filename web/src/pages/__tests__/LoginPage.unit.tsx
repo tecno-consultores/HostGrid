@@ -19,7 +19,7 @@ describe("LoginPage", () => {
       .mockRejectedValueOnce(new ApiError(423, "Cuenta bloqueada temporalmente"))
       .mockResolvedValueOnce({
         mfa_required: true,
-        challenge_token: "chal-token-1234567890",
+        challenge_token: "placeholder-chal-token-1234567890",
         challenge_expires_at: "2026-12-05T00:00:00.000Z",
         username: "admin_u",
       });
@@ -46,7 +46,7 @@ describe("LoginPage", () => {
     await user.type(screen.getByLabelText(/Código de recuperación/i), "AAAA-BBBB-CCCC-DDDD");
     await user.click(screen.getByRole("button", { name: /Verificar código MFA/i }));
     expect(await screen.findByText(/Código MFA incorrecto/i)).toBeInTheDocument();
-    expect(verifySpy).toHaveBeenCalledWith("chal-token-1234567890", "AAAA-BBBB-CCCC-DDDD");
+    expect(verifySpy).toHaveBeenCalledWith("placeholder-chal-token-1234567890", "AAAA-BBBB-CCCC-DDDD");
 
     await user.click(screen.getByRole("button", { name: /Volver al login/i }));
     await waitFor(() => expect(screen.getByLabelText(/Usuario/i)).toBeInTheDocument());

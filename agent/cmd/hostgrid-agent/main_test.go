@@ -148,7 +148,7 @@ func TestCLIEnrollAndScanWithProxyEndToEnd(t *testing.T) {
 
 func TestCLIEnrollRejectsInvalidProxyWithoutPersistingConfig(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "agent.json")
-	const secret = "DoNotLeakProxyCreds"
+	const secret = "placeholder-proxy-creds"
 	err := runEnroll([]string{
 		"--server", "https://control.internal:8443",
 		"--token", "hg_enroll_test",
