@@ -4,6 +4,9 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Corregido
+- **Permisos ejecutables en Git (`100755`) y CI de GitHub Actions**: restaurado el bit ejecutable (`100755`) en el índice de Git de los 48 scripts afectados por el commit `51ad6a8` (corrigiendo `Permission denied` / código `126` en `./scripts/verificar-secretos.sh` y workflows), actualizado el digest SHA-256 obsoleto de `sinfallas/base-bash-qa` en `Makefile` y `scripts/verificar-secretos.sh`, y añadida prueba de regresión en `test/shell_scripts.bats`.
+
 ## [0.2.0] — 2026-12-04
 
 ### Añadido

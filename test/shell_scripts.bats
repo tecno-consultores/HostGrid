@@ -473,3 +473,49 @@ EOF
   [[ "$output" == *"sin publicar; pasa --push"* ]]
   rm -rf "$tmpdir"
 }
+
+@test "all executable shell scripts keep +x permissions on disk and 100755 in git index" {
+  exec_scripts=(
+    agentless/collect_posix.sh
+    tools-packaging/build_lynis_bundle.sh
+    tools-packaging/build_linux_packages.sh
+    tools-packaging/build_sbom.sh
+    server/docker-entrypoint.sh
+    web/docker-entrypoint.sh
+    deploy/generate-pki.sh
+    deploy/install-host.sh
+    deploy/sysvinit/hostgrid-agent
+    scripts/make-in-docker.sh
+    scripts/test-postgres.sh
+    scripts/backup-postgres.sh
+    scripts/restore-postgres.sh
+    scripts/integration-e2e.sh
+    scripts/build.sh
+    scripts/limpieza.sh
+    scripts/auditar-infra.sh
+    scripts/verificar-secretos.sh
+    scripts/actualizar-grafos-graphify.sh
+    .agents/scripts/certify_task_completion.sh
+    .agents/scripts/validate_calm_architecture.sh
+  )
+
+  has_git=0
+  if [ -d .git ] && command -v git >/dev/null 2>&1; then
+    has_git=1
+  fi
+
+  for s in "${exec_scripts[@]}"; do
+    [ -x "$s" ]
+    if [ "$has_git" -eq 1 ]; then
+      mode="$(git -c safe.directory='*' ls-files --stage -- "$s" | awk '{print $1}')"
+      if [ -n "$mode" ]; then
+        [ "$mode" = "100755" ]
+      fi
+    fi
+  done
+
+  mk_img="$(awk -F'\\?= ' '/^BASH_QA_IMAGE/{print $2; exit}' Makefile)"
+  sec_img="$(sed -n 's/^BASH_QA_IMAGE="${QA_BASH_IMAGE:-\([^}]*\)}"$/\1/p' scripts/verificar-secretos.sh)"
+  [ -n "$mk_img" ]
+  [ "$mk_img" = "$sec_img" ]
+}

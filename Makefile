@@ -22,7 +22,7 @@ DIST_RELAY_DIR := $(CURDIR)/dist/relay
 LYNIS_OUT_DIR ?= $(CURDIR)/tools-packaging/out
 
 QA_COMPOSE_FILE := $(CURDIR)/docker-compose.qa.yml
-BASH_QA_IMAGE ?= sinfallas/base-bash-qa@sha256:a8f15e0f0dd31ed0184f6ba9e7d7a096c27b6e1c5a19cac35c277a50145dab8e
+BASH_QA_IMAGE ?= sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706cfec079a02aaabc6bf29c8df2cd5059d
 PY_UV_IMAGE ?= sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d
 
 DOCKER_USER := -u $$(id -u):$$(id -g)
