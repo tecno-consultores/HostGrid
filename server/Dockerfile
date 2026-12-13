@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
-FROM sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d AS uvbin
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uvbin
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
+FROM python:3.12-alpine@sha256:bc21b0346f531d55bcf3759f1f03df668fa0f0ba6bb1f5fa50f395f9dd680ea7 AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -10,14 +10,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_PYTHON=/usr/local/bin/python3 \
     UV_PYTHON_DOWNLOADS=false
 
-COPY --from=uvbin /usr/local/bin/uv /usr/local/bin/uv
+COPY --from=uvbin /uv /usr/local/bin/uv
 
 WORKDIR /build
 COPY pyproject.toml uv.lock ./
 COPY app ./app
 RUN uv sync --frozen --no-dev --no-editable --no-cache
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
+FROM python:3.12-alpine@sha256:bc21b0346f531d55bcf3759f1f03df668fa0f0ba6bb1f5fa50f395f9dd680ea7 AS runtime
 
 ARG BUILD_DATE="unknown"
 ARG VERSION="0.2.0"
@@ -33,8 +33,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH" \
     HOME="/tmp"
 
-RUN addgroup --system --gid 10001 hostgrid \
-    && adduser --system --uid 10001 --ingroup hostgrid --home /tmp --no-create-home hostgrid \
+RUN addgroup -S -g 10001 hostgrid \
+    && adduser -S -u 10001 -G hostgrid -h /tmp -H -s /sbin/nologin hostgrid \
     && mkdir -p /var/lib/hostgrid/bundles /var/lib/hostgrid/cve-cache \
     && chown -R hostgrid:hostgrid /var/lib/hostgrid
 

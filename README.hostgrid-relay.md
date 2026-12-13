@@ -12,7 +12,7 @@ Zero-dependency static Go (`CGO_ENABLED=0`) DMZ Relay node for **HostGrid**. Ope
 
 ## Container Security Features
 
-- Static Go `1.27` binary (`CGO_ENABLED=0`, `-mod=readonly -trimpath`) copied onto minimal `alpine:3.21` with CA certificates and non-root user `10001:10001`.
+- Static Go `1.27` binary (`CGO_ENABLED=0`, `-mod=readonly -trimpath`) copied onto minimal `alpine:3.25` with CA certificates and non-root user `10001:10001`.
 - Compatible with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`.
 - Forwards strictly allow-listed agent protocol routes (`enroll`, `heartbeat`, `rotate-credential`, `snapshots`, `patch-jobs`, `bundles`).
 - **Fail-closed inbound TLS 1.3** (`--tls-cert` + `--tls-key` mandatory unless `--allow-insecure-http` is explicitly set on a loopback address) and outbound TLS 1.3 / mTLS to the Control Plane.

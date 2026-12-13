@@ -5,6 +5,7 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 ## [Unreleased]
 
 ### Corregido
+- **Escaneo Trivy OCI e imágenes Docker base (`0 HIGH/CRITICAL`)**: corregido `scripts/build.sh` para exportar directorios OCI descomprimidos (`type=oci,tar=false,dest=...`, compatibles con `trivy image --input`), actualizada la prueba de regresión en `test/shell_scripts.bats`, y actualizadas las bases fijadas por SHA-256 en `relay/Dockerfile` (`alpine:3.25`), `web/Dockerfile` (`nginx:1.30-alpine` + `apk upgrade --no-cache`) y `server/Dockerfile` (`python:3.12-alpine` + `ghcr.io/astral-sh/uv:0.13.15`) eliminando vulnerabilidades OS EOL (`CVE-2026-140044`, etc.).
 - **Permisos ejecutables en Git (`100755`) y CI de GitHub Actions**: restaurado el bit ejecutable (`100755`) en el índice de Git de los 48 scripts afectados por el commit `51ad6a8` (corrigiendo `Permission denied` / código `126` en `./scripts/verificar-secretos.sh` y workflows), actualizado el digest SHA-256 obsoleto de `sinfallas/base-bash-qa` en `Makefile` y `scripts/verificar-secretos.sh`, y añadida prueba de regresión en `test/shell_scripts.bats`.
 
 ## [0.2.0] — 2026-12-04

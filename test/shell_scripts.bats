@@ -440,26 +440,57 @@ EOF
   rm -rf "$tmpdir"
 }
 
-@test "scripts/build.sh defaults to opt-in --push and scripts/limpieza.sh protects deploy compose containers" {
+@test "scripts/build.sh defaults to opt-in --push, exports unpacked OCI dirs for Trivy, and scripts/limpieza.sh protects deploy compose containers" {
   grep -Fq 'DO_PUSH=false' scripts/build.sh
   grep -Fq -- '--push)' scripts/build.sh
+  grep -Fq 'type=oci,tar=false,dest=' scripts/build.sh
   grep -Fq '"${REPO_ROOT}/deploy"' scripts/limpieza.sh
 
-  # Exercise build.sh CLI flags (--push, --dry-run, default non-push) with stubbed docker
+  # Exercise build.sh CLI flags (--push, --dry-run, default non-push) and verify Trivy receives OCI layout dirs (index.json)
   tmpdir="$(mktemp -d /tmp/hostgrid-build-stub.XXXXXX)"
   cat > "$tmpdir/docker" <<'EOF'
 #!/bin/sh
+set -eu
 case "$*" in
   *--output*dest=*)
     for a in "$@"; do
       case "$a" in
-        *dest=*)
+        type=oci,tar=false,dest=*)
           dest="${a#*dest=}"
           dest="${dest%%,*}"
-          printf 'stub-tar' > "$dest"
+          mkdir -p "$dest"
+          printf '{"schemaVersion":2,"manifests":[]}\n' > "$dest/index.json"
+          printf '{"imageLayoutVersion":"1.0.0"}\n' > "$dest/oci-layout"
+          ;;
+        *type=oci*dest=*)
+          echo "ERROR: Trivy --input requires unpacked OCI directory (type=oci,tar=false), got: $a" >&2
+          exit 1
           ;;
       esac
     done
+    ;;
+  *"image --input /img-scan/"*)
+    scan_host=""
+    input_arg=""
+    prev=""
+    for a in "$@"; do
+      case "$prev" in
+        -v)
+          case "$a" in
+            *:/img-scan:ro) scan_host="${a%:/img-scan:ro}" ;;
+          esac
+          ;;
+        --input)
+          input_arg="$a"
+          ;;
+      esac
+      prev="$a"
+    done
+    rel="${input_arg#/img-scan/}"
+    if [ -z "$scan_host" ] || [ ! -f "$scan_host/$rel/index.json" ]; then
+      echo "ERROR: Trivy --input target is not an OCI layout directory with index.json: $input_arg" >&2
+      exit 1
+    fi
     ;;
   *"buildx inspect"*) exit 0 ;;
 esac
@@ -470,6 +501,7 @@ EOF
   run env PATH="$tmpdir:$PATH" PLATFORMS="linux/amd64" bash scripts/build.sh --skip-validation --push --dry-run
   [ "$status" -eq 0 ]
   [[ "$output" == *"[Paso 1/5]"* ]]
+  [[ "$output" == *"-> Trivy image (OCI): relay-linux-amd64"* ]]
   [[ "$output" == *"sin publicar; pasa --push"* ]]
   rm -rf "$tmpdir"
 }

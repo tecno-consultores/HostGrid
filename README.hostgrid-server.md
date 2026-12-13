@@ -12,7 +12,7 @@ Centralized control plane for **HostGrid** built with Python 3.12 (FastAPI + asy
 
 ## Container Security Features
 
-- Multi-stage build on `python:3.12-slim` with frozen dependencies installed from `server/uv.lock` (`uv sync --frozen --no-dev`).
+- Multi-stage build on `python:3.12-alpine` with frozen dependencies installed from `server/uv.lock` (`uv sync --frozen --no-dev`).
 - Non-root execution (`10001:10001`), compatible with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`.
 - Automatic Alembic migrations (`0001`–`0006`) executed on startup (`alembic upgrade head`), including PostgreSQL WORM immutability trigger `trg_audit_logs_worm_immutable` (`BEFORE UPDATE OR DELETE`).
 - DISA STIG V6R5 compliance: fail-fast startup in `HOSTGRID_ENV=production` when using SQLite or an empty `HOSTGRID_VAULT_KEYRING_JSON`, minimum 15-character Argon2id passwords, 3-attempt lockout (15m, HTTP `423 Locked`), 15-minute JWT lifetime with sliding `/api/v1/auth/refresh`, AU-2 WORM failure auditing, and optional RFC 5424 Syslog SIEM forwarding (`HOSTGRID_SYSLOG_SIEM_URL`).

@@ -146,7 +146,7 @@ for plat in "${TARGET_PLATFORMS[@]}"; do
     --platform "${plat}" \
     --build-arg BUILD_DATE="${CURRENT_DATE}" \
     --build-arg VERSION="${VERSION}" \
-    --output "type=oci,dest=${TMP_SCAN_DIR}/server-${plat_slug}.tar" \
+    --output "type=oci,tar=false,dest=${TMP_SCAN_DIR}/server-${plat_slug}" \
     --builder="${BUILDER_NAME}" \
     -f server/Dockerfile server
 
@@ -154,7 +154,7 @@ for plat in "${TARGET_PLATFORMS[@]}"; do
     --platform "${plat}" \
     --build-arg BUILD_DATE="${CURRENT_DATE}" \
     --build-arg VERSION="${VERSION}" \
-    --output "type=oci,dest=${TMP_SCAN_DIR}/web-${plat_slug}.tar" \
+    --output "type=oci,tar=false,dest=${TMP_SCAN_DIR}/web-${plat_slug}" \
     --builder="${BUILDER_NAME}" \
     -f web/Dockerfile web
 
@@ -162,7 +162,7 @@ for plat in "${TARGET_PLATFORMS[@]}"; do
     --platform "${plat}" \
     --build-arg BUILD_DATE="${CURRENT_DATE}" \
     --build-arg VERSION="${VERSION}" \
-    --output "type=oci,dest=${TMP_SCAN_DIR}/relay-${plat_slug}.tar" \
+    --output "type=oci,tar=false,dest=${TMP_SCAN_DIR}/relay-${plat_slug}" \
     --builder="${BUILDER_NAME}" \
     -f relay/Dockerfile relay
 done
@@ -215,16 +215,17 @@ TRIVY_CACHE_HOST_DIR="${QA11X_TRIVY_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.
 mkdir -p "${TRIVY_CACHE_HOST_DIR}"
 TRIVY_DB_REPOS="public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2"
 
-for tar_path in "${TMP_SCAN_DIR}"/*.tar; do
-  tar_name="$(basename "${tar_path}")"
-  echo "  -> Trivy image (OCI): ${tar_name}"
+for oci_dir in "${TMP_SCAN_DIR}"/*/; do
+  [ -d "${oci_dir}" ] || continue
+  oci_name="$(basename "${oci_dir%/}")"
+  echo "  -> Trivy image (OCI): ${oci_name}"
   docker run --rm --restart=no --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache \
     -v "${REPO_ROOT}:/app:ro" \
     -v "${TMP_SCAN_DIR}:/img-scan:ro" \
     -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" \
     -w /app \
-    "${TRIVY_IMAGE}" image --input "/img-scan/${tar_name}" --config .trivy.yaml --quiet --scanners vuln --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1
+    "${TRIVY_IMAGE}" image --input "/img-scan/${oci_name}" --config .trivy.yaml --quiet --scanners vuln --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1
 done
 echo "✔ Trivy image superado con 0 vulnerabilidades HIGH/CRITICAL en todas las arquitecturas (${PLATFORMS})."
 

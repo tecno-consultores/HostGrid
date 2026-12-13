@@ -1,6 +1,6 @@
 # HostGrid Web (`hostgrid-web`)
 
-Operations web console for **HostGrid** (React + TypeScript + Vite + Tailwind CSS, WCAG 2.2 AA verified via `@axe-core/playwright`) packaged on hardened `nginx:1.27-alpine` with OWASP secure headers (OSHP), authentication/enrollment rate limiting, and HTTP or HTTPS/TLS 1.3 (optional mTLS) reverse proxying to `hostgrid-server`.
+Operations web console for **HostGrid** (React + TypeScript + Vite + Tailwind CSS, WCAG 2.2 AA verified via `@axe-core/playwright`) packaged on hardened `nginx:1.30-alpine` with OWASP secure headers (OSHP), authentication/enrollment rate limiting, and HTTP or HTTPS/TLS 1.3 (optional mTLS) reverse proxying to `hostgrid-server`.
 
 - **Source code & full documentation:** https://github.com/tecno-consultores/HostGrid
 - **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
@@ -12,7 +12,7 @@ Operations web console for **HostGrid** (React + TypeScript + Vite + Tailwind CS
 
 ## Container Security Features
 
-- Multi-stage build (`node:22-alpine` -> `nginx:1.27-alpine`) using `npm ci --ignore-scripts` and `web/.npmrc` (`ignore-scripts=true`).
+- Multi-stage build (`node:22-alpine` -> `nginx:1.30-alpine`) using `npm ci --ignore-scripts` and `web/.npmrc` (`ignore-scripts=true`).
 - Non-root execution (`101:101`), `server_tokens off`, compatible with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`.
 - Strict SPA security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy`.
 - Nginx `limit_req_zone` (`429 Too Many Requests`) protecting `/api/v1/auth/login`, `/api/v1/auth/mfa/verify`, and `/api/v1/enrollments/register`.

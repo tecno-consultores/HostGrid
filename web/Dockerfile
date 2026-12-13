@@ -8,7 +8,7 @@ COPY index.html tsconfig.json vite.config.ts tailwind.config.js postcss.config.j
 COPY src ./src
 RUN npm run build
 
-FROM nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10 AS runtime
+FROM nginx:1.30-alpine@sha256:f0727776f9401cbf050049551a438f4a5343b007220b14c9432af54a0bb9a849 AS runtime
 
 ARG BUILD_DATE="unknown"
 ARG VERSION="0.2.0"
@@ -22,7 +22,8 @@ LABEL org.opencontainers.image.title="HostGrid Operations Console" \
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=builder /build/dist /usr/share/nginx/html
 
-RUN rm -f /etc/nginx/conf.d/default.conf \
+RUN apk upgrade --no-cache \
+    && rm -f /etc/nginx/conf.d/default.conf \
     && sed -i '/^user /d' /etc/nginx/nginx.conf \
     && sed -i 's|^pid .*;|pid /tmp/nginx.pid;|' /etc/nginx/nginx.conf \
     && sed -i 's|include /etc/nginx/conf.d/\*.conf;|include /tmp/nginx-default.conf;|' /etc/nginx/nginx.conf \

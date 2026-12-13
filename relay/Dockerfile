@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -mod=readonly -trim
     -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/hostgrid-relay ./cmd/hostgrid-relay
 
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS runtime
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 
 ARG BUILD_DATE="unknown"
 ARG VERSION="0.2.0"
