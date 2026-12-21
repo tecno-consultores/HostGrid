@@ -5,7 +5,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
-VERSION="0.2.0"
+VERSION="0.3.0"
 OUT_DIR="$ROOT_DIR/dist/sbom"
 PRIVKEY=""
 
@@ -14,7 +14,7 @@ usage() {
 Usage: build_sbom.sh [options]
 
 Options:
-  --version <ver>    Release version string (default: 0.2.0)
+  --version <ver>    Release version string (default: 0.3.0)
   --out-dir <dir>    Output directory for SBOM and SHA256SUMS (default: dist/sbom)
   --privkey <pem>    Optional Ed25519 PEM private key to sign hostgrid-sbom.cdx.json
   -h, --help         Show this help message

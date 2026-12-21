@@ -4,6 +4,8 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-21
+
 ### Añadido
 - **Preparación Multi-Worker / HA y Carga Realista de Flota (`0008_v030_pg_rate_limit`)**:
   - **Rate Limiter Compartido en PostgreSQL `UNLOGGED` (`rate_limit_hits`)**: nueva migración Alembic `0008_v030_pg_rate_limit`, tabla `UNLOGGED` sin sobrecarga WAL, `PostgresRateLimiter` serializado por bucket con `pg_advisory_xact_lock`, selector `HOSTGRID_RATE_LIMIT_BACKEND=memory|postgres` sin añadir Redis/KeyDB, y purga automática integrada en `ops_service.py`.

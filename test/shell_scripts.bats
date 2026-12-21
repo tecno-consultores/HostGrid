@@ -39,7 +39,7 @@
   done
 }
 
-@test "orphan template files are absent, root .dockerignore exists, and GPL-3.0-only v0.2.0 is unified" {
+@test "orphan template files are absent, root .dockerignore exists, and GPL-3.0-only v0.3.0 is unified" {
   for orphan in \
     web/nginx.conf \
     locustfile.py \
@@ -51,8 +51,8 @@
   [ -f .dockerignore ]
   grep -Fq 'GPL-3.0-only' server/pyproject.toml
   grep -Fq '"license": "GPL-3.0-only"' web/package.json
-  grep -Fq 'version = "0.2.0"' server/pyproject.toml
-  grep -Fq '"version": "0.2.0"' web/package.json
+  grep -Fq 'version = "0.3.0"' server/pyproject.toml
+  grep -Fq '"version": "0.3.0"' web/package.json
 }
 
 @test "scripts/limpieza.sh --dry-run never touches deploy/docker-compose*.yml" {
@@ -229,7 +229,7 @@ EOF
 }
 
 @test "tools-packaging/build_sbom.sh prints usage and rejects unknown flags" {
-  run sh tools-packaging/build_sbom.sh --help
+  run bash tools-packaging/build_sbom.sh --help
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage: build_sbom.sh"* ]]
 
@@ -247,7 +247,7 @@ EOF
 }
 
 @test "tools-packaging/build_linux_packages.sh prints usage and rejects invalid version" {
-  run sh tools-packaging/build_linux_packages.sh --help
+  run bash tools-packaging/build_linux_packages.sh --help
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage: build_linux_packages.sh"* ]]
 

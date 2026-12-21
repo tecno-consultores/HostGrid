@@ -51,13 +51,13 @@
 - [x] Agente Go `1.27` + Relay DMZ: soporte `zypper` (SUSE), verificación activa `gpg_verified`, caché offline de rollback `/var/lib/hostgrid/rollback/`, estado real de servicios SysVinit/OpenRC, rollback con contexto desacoplado, Relay fail-closed TLS 1.3 con caché streaming LRU y `singleflight`, y `agentless/collect_posix.sh` POSIX estricto.
 - [x] Paridad 100% API ↔ UI, ciclo de vida CRUD completo, paginación real, KPIs SQL globales, vista `/telemetry`, modularización de páginas, QR SVG offline, Step-Up 24 chars, cobertura `web >= 95%` + mutación `Mutmut`/`Stryker` (`MSI >= 80%`) y suite real Chromium Playwright + `@axe-core/playwright` WCAG 2.2 AA (`0` violaciones).
 
-## ✅ Hito 8: Estabilidad Operativa Día 2 y Parcheo Real (`Pre-v0.3.0`)
+## ✅ Hito 8: Estabilidad Operativa Día 2 y Parcheo Real (`v0.3.0`)
 - [x] Hardening CI/CD (`persist-credentials: false` en todos los workflows), higiene `.gitignore`, `web/stryker.conf.json` y digest actualizado de validación CALM.
 - [x] Migración Alembic `0007_v030_outbox_and_jobs`: tablas `background_jobs` y `webhook_outbox` (`FOR UPDATE SKIP LOCKED`), índice `ix_snapshots_host_ingested_at`, retención automática por lotes con simulación `dry_run`, worker embebido + `python -m app.worker` y rescan CVE asíncrono (`202 Accepted` + `/api/v1/ops/jobs*`).
 - [x] Syslog SIEM post-commit vía hooks SQLAlchemy (`after_commit`/`after_rollback`) con soporte TLS 1.3 RFC 5425 y métrica `hostgrid_syslog_dropped_total`.
 - [x] Prefetch activo de rollback offline en `hostgrid-agent`, indicador `rollback_coverage` y suite real `make test-patching-real` (`apt-get`/`dpkg` sin wrappers sintéticos en Debian efímero), junto con ampliación de cobertura Go, BATS, Karate BDD y `Mutmut`.
 
-## ✅ Hito 9: Preparación Multi-Worker / HA y Carga Realista de Flota (`Pre-v0.3.0`)
+## ✅ Hito 9: Preparación Multi-Worker / HA y Carga Realista de Flota (`v0.3.0`)
 - [x] Migración Alembic `0008_v030_pg_rate_limit`: tabla PostgreSQL `UNLOGGED` `rate_limit_hits` + `PostgresRateLimiter` con `pg_advisory_xact_lock` (`HOSTGRID_RATE_LIMIT_BACKEND=memory|postgres`) sin dependencias externas de caché.
 - [x] Serialización de migraciones (`pg_advisory_lock` en `server/alembic/env.py`) y bootstrap multi-worker (`pg_advisory_xact_lock` en `server/app/main.py`), más agregación Prometheus multi-worker (`HOSTGRID_METRICS_MULTIPROC_DIR`).
 - [x] Entrypoint multi-worker (`HOSTGRID_UVICORN_WORKERS`, `HOSTGRID_RUN_MIGRATIONS`, `--dry-run`), servicio dedicado `worker` (`--profile worker` + `--healthcheck`) en `deploy/docker-compose.yml` y suite de carga concurrente de flota `make qa-perf-fleet` (`20` agentes × `250` paquetes contra 2 workers + PG17).

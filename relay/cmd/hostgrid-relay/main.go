@@ -19,7 +19,7 @@ import (
 	"github.com/tecno-consultores/HostGrid/relay/internal/relay"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
 
 const maxRelayHeaderBytes = 1 << 20 // 1 MiB
 

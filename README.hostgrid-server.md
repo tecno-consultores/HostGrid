@@ -6,7 +6,7 @@ Centralized control plane for **HostGrid** built with Python 3.12 (FastAPI + asy
 - **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
 - **Runtime user:** non-root `hostgrid` (`UID 10001:10001`)
 - **Exposed ports:** `8000` (HTTP behind TLS proxy) / `8443` (native TLS 1.3 or mTLS)
-- **Available tags:** `0.2.0`, `latest`
+- **Available tags:** `0.3.0`, `0.2.0`, `latest`
 
 ---
 
@@ -14,7 +14,7 @@ Centralized control plane for **HostGrid** built with Python 3.12 (FastAPI + asy
 
 - Multi-stage build on `python:3.12-alpine` with frozen dependencies installed from `server/uv.lock` (`uv sync --frozen --no-dev`).
 - Non-root execution (`10001:10001`), compatible with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`.
-- Automatic Alembic migrations (`0001`–`0006`) executed on startup (`alembic upgrade head`), including PostgreSQL WORM immutability trigger `trg_audit_logs_worm_immutable` (`BEFORE UPDATE OR DELETE`).
+- Automatic Alembic migrations (`0001`–`0008`) serialized via PostgreSQL `pg_advisory_lock` on startup (`HOSTGRID_RUN_MIGRATIONS=true|false`), including WORM immutability trigger `trg_audit_logs_worm_immutable`, cooperative `SKIP LOCKED` `background_jobs`/`webhook_outbox`, and `UNLOGGED` `rate_limit_hits` for multi-worker deployments (`HOSTGRID_RATE_LIMIT_BACKEND=postgres`, `HOSTGRID_UVICORN_WORKERS`, `--profile worker`).
 - DISA STIG V6R5 compliance: fail-fast startup in `HOSTGRID_ENV=production` when using SQLite or an empty `HOSTGRID_VAULT_KEYRING_JSON`, minimum 15-character Argon2id passwords, 3-attempt lockout (15m, HTTP `423 Locked`), 15-minute JWT lifetime with sliding `/api/v1/auth/refresh`, AU-2 WORM failure auditing, and optional RFC 5424 Syslog SIEM forwarding (`HOSTGRID_SYSLOG_SIEM_URL`).
 - OWASP secure headers (OSHP), strict `extra="forbid"` + Unicode `NFKC` input validation, `defusedxml` anti-XXE OVAL parsing, RFC 6238 TOTP MFA, Step-Up MFA (TOTP or 19-char recovery code), HKDF-SHA256 `hmac_host` bundle verification, and AES-256-GCM Vault keyring with key rotation (`kid`).
 - `/docs` and `/openapi.json` are automatically disabled when `HOSTGRID_ENV=production`.
@@ -43,7 +43,7 @@ services:
       retries: 5
 
   server:
-    image: sinfallas/hostgrid-server:0.2.0
+    image: sinfallas/hostgrid-server:0.3.0
     restart: unless-stopped
     read_only: true
     tmpfs:

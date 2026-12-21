@@ -1,4 +1,4 @@
-# 🛡️ Estrategia y Cuadro de Pruebas (TESTING.md) — HostGrid (`v0.2.0`)
+# 🛡️ Estrategia y Cuadro de Pruebas (TESTING.md) — HostGrid (`v0.3.0`)
 
 - **Tier QA-11X:** `enterprise`
 - **Stacks cubiertos:** `go` (`agent/`, `relay/`, Go `1.27`), `fastapi` (`server/`), `react-frontend` (`web/`), `bash-scripts` (`scripts/`, `deploy/`, `tools-packaging/`, `agentless/`)

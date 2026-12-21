@@ -62,7 +62,7 @@ async def _handle_initialize(
         {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "hostgrid-mcp", "version": "0.2.0"},
+            "serverInfo": {"name": "hostgrid-mcp", "version": "0.3.0"},
         },
     )
 

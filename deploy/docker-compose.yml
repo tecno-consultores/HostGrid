@@ -45,7 +45,7 @@ services:
       start_period: 10s
 
   server:
-    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.2.0}
+    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.0}
     build:
       context: ../server
       dockerfile: Dockerfile
@@ -128,7 +128,7 @@ services:
       start_period: 15s
 
   worker:
-    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.2.0}
+    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.0}
     profiles:
       - worker
     build:
@@ -181,7 +181,7 @@ services:
       start_period: 15s
 
   web:
-    image: sinfallas/hostgrid-web:${HOSTGRID_IMAGE_TAG:-0.2.0}
+    image: sinfallas/hostgrid-web:${HOSTGRID_IMAGE_TAG:-0.3.0}
     build:
       context: ../web
       dockerfile: Dockerfile
@@ -222,7 +222,7 @@ services:
       start_period: 10s
 
   relay:
-    image: sinfallas/hostgrid-relay:${HOSTGRID_IMAGE_TAG:-0.2.0}
+    image: sinfallas/hostgrid-relay:${HOSTGRID_IMAGE_TAG:-0.3.0}
     profiles:
       - relay
     build:

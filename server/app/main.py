@@ -296,7 +296,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     is_prod = resolved_settings.hostgrid_env == "production"
     app = FastAPI(
         title="HostGrid Control Plane",
-        version="0.2.0",
+        version="0.3.0",
         docs_url=None if is_prod else "/docs",
         openapi_url=None if is_prod else "/openapi.json",
         redoc_url=None,
