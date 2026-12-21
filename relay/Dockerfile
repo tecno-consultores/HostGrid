@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 ARG TARGETARCH
 ARG VERSION="0.3.0"
@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -mod=readonly -trim
     -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/hostgrid-relay ./cmd/hostgrid-relay
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 
 ARG BUILD_DATE="unknown"
 ARG VERSION="0.3.0"
@@ -24,7 +24,8 @@ LABEL org.opencontainers.image.title="HostGrid DMZ Relay" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.created="${BUILD_DATE}"
 
-RUN addgroup -S -g 10001 hostgrid \
+RUN apk upgrade --no-cache \
+    && addgroup -S -g 10001 hostgrid \
     && adduser -S -u 10001 -G hostgrid -H -s /sbin/nologin hostgrid \
     && mkdir -p /var/cache/hostgrid-relay \
     && chown -R hostgrid:hostgrid /var/cache/hostgrid-relay

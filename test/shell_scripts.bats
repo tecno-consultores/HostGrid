@@ -161,6 +161,7 @@ EOF
   for df in server/Dockerfile web/Dockerfile relay/Dockerfile; do
     grep -Fq 'HEALTHCHECK' "$df"
     grep -Fq '@sha256:' "$df"
+    grep -Fq 'apk upgrade --no-cache' "$df"
   done
 }
 

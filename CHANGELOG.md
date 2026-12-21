@@ -4,6 +4,9 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Seguridad
+- **Imágenes base Docker sin CVEs (`0 HIGH/CRITICAL` en Trivy OCI)**: actualizados los digests fijados a `golang:1.27.5-alpine3.25` (mitiga `CVE-2026-97044`, `97048`, `97049`, `97050`, `97053`), `alpine:3.25.1`, `python:3.12.16-alpine3.25` y `nginx:1.30.9-alpine`, y añadido `apk upgrade --no-cache` en `server/Dockerfile` y `relay/Dockerfile` (mitiga `CVE-2026-124747` en `busybox`).
+
 ## [0.3.0] — 2026-12-21
 
 ### Añadido
