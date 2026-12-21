@@ -33,7 +33,7 @@ DOCKER_HARDEN := --rm --restart=no --init --cpus=2 --memory=2g --pids-limit=256 
         lint-server test-server lint-shell test-bats \
         lint-web test-web build-web \
         package-linux sbom publish-images \
-        test test-pg test-e2e-stack scan-trivy \
+        test test-pg test-e2e-stack test-patching-real scan-trivy \
         backup-pg restore-pg \
         generate-pki bundle-lynis validate-compose \
         qa-lint qa-unit qa-parity qa-orphans qa-contracts \
@@ -202,7 +202,8 @@ lint-shell: ## Valida scripts POSIX (-s sh) y Bash (-s bash) con shellcheck
 		"$(CURDIR)/scripts/test-postgres.sh" \
 		"$(CURDIR)/scripts/backup-postgres.sh" \
 		"$(CURDIR)/scripts/restore-postgres.sh" \
-		"$(CURDIR)/scripts/integration-e2e.sh"; do \
+		"$(CURDIR)/scripts/integration-e2e.sh" \
+		"$(CURDIR)/scripts/test-patching-real-distros.sh"; do \
 		if [ -f "$$f" ]; then posix_scripts="$$posix_scripts /workspace/$${f#$(CURDIR)/}"; fi; \
 	done; \
 	bash_scripts=""; \
@@ -307,6 +308,9 @@ restore-pg: ## Restaura respaldo PostgreSQL 17 validando SHA-256 y WORM (RESTORE
 
 test-e2e-stack: ## Ejecuta E2E full-stack Docker TLS 1.3 + mTLS (PG17 + Server + Web + Relay + Agent)
 	PY_IMAGE="$(PY_IMAGE)" "$(CURDIR)/scripts/integration-e2e.sh"
+
+test-patching-real: ## Ejecuta parcheo y rollback real apt-get/dpkg sin wrappers sintéticos en Debian efímero
+	PY_IMAGE="$(PY_IMAGE)" GO_IMAGE="$(GO_IMAGE)" "$(CURDIR)/scripts/test-patching-real-distros.sh"
 
 scan-trivy: ## Escanea Dockerfiles, Compose y dependencias con Trivy (0 HIGH/CRITICAL)
 	@mkdir -p "$(CURDIR)/.agents/.cache/trivy-db"

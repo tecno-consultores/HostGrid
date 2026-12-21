@@ -86,11 +86,14 @@ source_paths = ["app"]
 only_mutate = [
     "app/services/patching/governance.py",
     "app/services/normalizer/scoring.py",
+    "app/core/rbac.py",
+    "app/services/cve/versioning.py",
 ]
 also_copy = ["tests"]
 pytest_add_cli_args = ["-o", "addopts=", "-q"]
 pytest_add_cli_args_test_selection = [
     "tests/test_patching_governance.py",
     "tests/test_core_engines.py",
+    "tests/test_engines_v020.py",
 ]
 use_setproctitle = false

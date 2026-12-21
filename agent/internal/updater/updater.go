@@ -115,15 +115,25 @@ type PackageChange struct {
 	Action         string `json:"action"`
 }
 
+// RollbackCoverage classifies how completely target packages can be rolled back offline.
+type RollbackCoverage string
+
+const (
+	RollbackCoverageFullOffline    RollbackCoverage = "full_offline"
+	RollbackCoveragePartialOffline RollbackCoverage = "partial_offline"
+	RollbackCoverageOnlineOnly     RollbackCoverage = "online_only"
+)
+
 // DryRunReport captures the deterministic outcome of a non-mutating simulation.
 type DryRunReport struct {
-	PlanID         string          `json:"plan_id"`
-	PackageManager PackageManager  `json:"package_manager"`
-	Succeeded      bool            `json:"succeeded"`
-	RepoVerified   bool            `json:"repo_verified"`
-	PlannedChanges []PackageChange `json:"planned_changes"`
-	Warnings       []string        `json:"warnings,omitempty"`
-	SimulatedAt    time.Time       `json:"simulated_at"`
+	PlanID           string           `json:"plan_id"`
+	PackageManager   PackageManager   `json:"package_manager"`
+	Succeeded        bool             `json:"succeeded"`
+	RepoVerified     bool             `json:"repo_verified"`
+	RollbackCoverage RollbackCoverage `json:"rollback_coverage,omitempty"`
+	PlannedChanges   []PackageChange  `json:"planned_changes"`
+	Warnings         []string         `json:"warnings,omitempty"`
+	SimulatedAt      time.Time        `json:"simulated_at"`
 }
 
 // DryRunner simulates package upgrades without mutating host state (e.g. apt-get -s / dnf --assumeno).
@@ -133,11 +143,12 @@ type DryRunner interface {
 
 // PrePatchSnapshot records baseline host state before applying any governed patch wave.
 type PrePatchSnapshot struct {
-	PlanID          string            `json:"plan_id"`
-	CapturedAt      time.Time         `json:"captured_at"`
-	KernelVersion   string            `json:"kernel_version"`
-	ActiveServices  []string          `json:"active_services"`
-	PackageVersions map[string]string `json:"package_versions"`
+	PlanID           string            `json:"plan_id"`
+	CapturedAt       time.Time         `json:"captured_at"`
+	KernelVersion    string            `json:"kernel_version"`
+	ActiveServices   []string          `json:"active_services"`
+	PackageVersions  map[string]string `json:"package_versions"`
+	RollbackCoverage RollbackCoverage  `json:"rollback_coverage,omitempty"`
 }
 
 // HealthCheckResult records the outcome of Safe Mode verification after patching.
@@ -418,6 +429,9 @@ func (e *Executor) executeLiveMutation(
 	req PatchRequest,
 	report DryRunReport,
 ) (ExecutionStatus, DryRunReport, error) {
+	if nativeGuard, ok := e.Guard.(*NativeSafeModeGuard); ok {
+		nativeGuard.TargetPackages = req.Packages
+	}
 	pre, err := e.Guard.CapturePrePatch(ctx, req.PlanID)
 	if err != nil {
 		return StatusFailedHealthCheck, report, fmt.Errorf("capture pre-patch baseline: %w", err)

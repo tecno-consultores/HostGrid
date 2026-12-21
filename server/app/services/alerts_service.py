@@ -8,7 +8,7 @@ import hmac
 import ipaddress
 import json
 import socket
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import ParseResult, urlparse, urlunparse
 from uuid import UUID, uuid4
@@ -21,9 +21,9 @@ from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.observability import MetricsRegistry
 from app.core.rbac import ADMIN_ONLY, OPERATOR_OR_ADMIN, ActorContext, require_roles
-from app.core.security import format_rfc3339, sha256_hex
+from app.core.security import format_rfc3339, sha256_hex, utc_now
 from app.core.vault import VaultCryptoEnvelope, ephemeral_secret_buffer
-from app.db.models import AlertDelivery, AlertWebhook
+from app.db.models import AlertDelivery, AlertWebhook, WebhookOutbox
 from app.schemas.common import PaginatedResponse
 from app.schemas.ops import (
     AlertDeliveryResponse,
@@ -34,6 +34,7 @@ from app.schemas.ops import (
 from app.services.worm import append_audit_log
 
 ALERT_WEBHOOK_VAULT_PURPOSE = "alert_webhook_secret"
+_OUTBOX_BACKOFF_SECONDS: tuple[int, ...] = (5, 30, 120, 600, 1800)
 
 
 def _is_ip_blocked(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -533,6 +534,127 @@ async def _deliver_one(
     return _serialize_delivery(delivery)
 
 
+async def enqueue_webhook_outbox(
+    session: AsyncSession,
+    *,
+    webhooks: list[AlertWebhook],
+    event_type: str,
+    payload: dict[str, Any],
+) -> list[WebhookOutbox]:
+    """Persist outbound webhook events into transactional outbox for retried async delivery."""
+    now = utc_now()
+    entries = [
+        WebhookOutbox(
+            webhook_id=wh.id,
+            event_type=event_type,
+            payload_json=payload,
+            status="pending",
+            attempts=0,
+            max_attempts=len(_OUTBOX_BACKOFF_SECONDS),
+            next_attempt_at=now,
+        )
+        for wh in webhooks
+    ]
+    session.add_all(entries)
+    await session.commit()
+    return entries
+
+
+def _compute_next_backoff(attempt_number: int) -> timedelta:
+    idx = min(max(0, attempt_number - 1), len(_OUTBOX_BACKOFF_SECONDS) - 1)
+    return timedelta(seconds=_OUTBOX_BACKOFF_SECONDS[idx])
+
+
+def _apply_outbox_attempt_outcome(
+    item: WebhookOutbox,
+    *,
+    status: str,
+    error_detail: str | None,
+    now: datetime,
+) -> None:
+    item.attempts += 1
+    item.updated_at = now
+    if status in {"delivered", "skipped_ssrf"}:
+        item.status = status
+        item.last_error = error_detail
+        return
+    item.last_error = error_detail
+    if item.attempts >= item.max_attempts:
+        item.status = "dead_letter"
+        return
+    item.status = "retrying"
+    item.next_attempt_at = now + _compute_next_backoff(item.attempts)
+
+
+async def _load_due_outbox_items(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    limit: int,
+) -> list[WebhookOutbox]:
+    stmt = (
+        select(WebhookOutbox)
+        .where(
+            WebhookOutbox.status.in_(("pending", "retrying")),
+            WebhookOutbox.next_attempt_at <= now,
+        )
+        .order_by(WebhookOutbox.next_attempt_at.asc(), WebhookOutbox.created_at.asc())
+        .limit(limit)
+    )
+    if session.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update(skip_locked=True)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def process_due_webhook_outbox(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    limit: int = 20,
+    transport: httpx.AsyncBaseTransport | None = None,
+    metrics: MetricsRegistry | None = None,
+) -> int:
+    """Process due webhook outbox entries with exponential backoff and DLQ transition."""
+    now = utc_now()
+    items = await _load_due_outbox_items(session, now=now, limit=limit)
+    if not items:
+        return 0
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    wh_ids = {item.webhook_id for item in items}
+    wh_rows = (
+        await session.execute(select(AlertWebhook).where(AlertWebhook.id.in_(wh_ids)))
+    ).scalars().all()
+    wh_map = {row.id: row for row in wh_rows}
+    processed = 0
+    for item in items:
+        wh = wh_map.get(item.webhook_id)
+        if wh is None or not wh.is_active:
+            item.status = "dead_letter"
+            item.last_error = "Webhook deleted or inactive."
+            item.updated_at = utc_now()
+            processed += 1
+            continue
+        receipt = await _deliver_one(
+            session,
+            webhook=wh,
+            vault=vault,
+            settings=settings,
+            event_type=item.event_type,
+            payload=item.payload_json,
+            transport=transport,
+            metrics=metrics,
+        )
+        _apply_outbox_attempt_outcome(
+            item,
+            status=receipt.status,
+            error_detail=receipt.error_detail,
+            now=utc_now(),
+        )
+        processed += 1
+    await session.commit()
+    return processed
+
+
 async def dispatch_alert_event(
     session: AsyncSession,
     *,
@@ -542,8 +664,9 @@ async def dispatch_alert_event(
     webhook_id: UUID | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     metrics: MetricsRegistry | None = None,
+    immediate: bool = False,
 ) -> list[AlertDeliveryResponse]:
-    """Dispatch signed alert event to active subscribed webhooks (isolated best-effort)."""
+    """Dispatch signed alert event immediately (test/mock) or via persistent PG outbox."""
     stmt = select(AlertWebhook).where(AlertWebhook.is_active.is_(True))
     if webhook_id is not None:
         stmt = stmt.where(AlertWebhook.id == webhook_id)
@@ -554,6 +677,15 @@ async def dispatch_alert_event(
         if webhook_id is not None or event_type in (wh.events_json or [])
     ]
     if not matched:
+        return []
+    should_deliver_now = immediate or transport is not None or event_type == "ops.test"
+    if not should_deliver_now:
+        await enqueue_webhook_outbox(
+            session,
+            webhooks=matched,
+            event_type=event_type,
+            payload=payload,
+        )
         return []
     vault = VaultCryptoEnvelope.from_settings(settings)
     results: list[AlertDeliveryResponse] = []

@@ -572,5 +572,24 @@ export interface AlertDeliveryItem {
 export interface MaintenancePruneResponse {
   readonly pruned_revoked_tokens: number;
   readonly pruned_mfa_challenges: number;
+  readonly pruned_snapshots?: number;
+  readonly pruned_alert_deliveries?: number;
+  readonly pruned_idempotency_records?: number;
+  readonly dry_run?: boolean;
   readonly executed_at: string;
+}
+
+export interface BackgroundJobItem {
+  readonly id: string;
+  readonly job_type: string;
+  readonly status: string;
+  readonly progress_current: number;
+  readonly progress_total: number;
+  readonly attempts: number;
+  readonly max_attempts: number;
+  readonly result: Readonly<Record<string, unknown>> | null;
+  readonly error_detail: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly finished_at: string | null;
 }

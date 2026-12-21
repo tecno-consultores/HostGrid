@@ -10,6 +10,7 @@
 | **Hito 6** | Rate limiting, métricas Prometheus, backup/restore PG17, webhooks HMAC-SHA256 y UI operativa | Alta | ✅ Completado | `100%` |
 | **Gobernanza QA-11X** | Tier `enterprise`, FINOS CALM, ADRs, lockfiles congelados, BATS, pirámide QA Docker y tag `v0.1.0` | Alta | ✅ Completado | `100%` |
 | **Hito 7** | Release `v0.2.0`: DISA STIG V6R5, Syslog RFC 5424, Parcheo `zypper`/Rollback, Paridad 100% UI y E2E Real | Alta | ✅ Completado | `100%` |
+| **Hito 8** | Estabilidad Día 2 (`0007`): Retención BD, Outbox/Jobs PG17 `SKIP LOCKED`, Syslog Post-Commit TLS 1.3 y Parcheo Real Debian | Alta | ✅ Completado | `100%` |
 
 ## ✅ Fase 0–1: MVP Offline-First
 - [x] Estructura del monorepo, `ARCHITECTURE.md`, `SPEC.md`, `Makefile` dockerizado y Compose endurecido.
@@ -48,3 +49,9 @@
 - [x] Controles DISA STIG V6R5 completos: contraseñas `>= 15` chars, bloqueo a 3 intentos (`423 Locked`), JWT `15m` + renovación deslizante `/auth/refresh` + inactividad UI `15m`, migración `0006` + trigger PostgreSQL WORM `trg_audit_logs_worm_immutable`, auditoría `AU-2` de fallos y fail-fast en `HOSTGRID_ENV=production`.
 - [x] Agente Go `1.27` + Relay DMZ: soporte `zypper` (SUSE), verificación activa `gpg_verified`, caché offline de rollback `/var/lib/hostgrid/rollback/`, estado real de servicios SysVinit/OpenRC, rollback con contexto desacoplado, Relay fail-closed TLS 1.3 con caché streaming LRU y `singleflight`, y `agentless/collect_posix.sh` POSIX estricto.
 - [x] Paridad 100% API ↔ UI, ciclo de vida CRUD completo, paginación real, KPIs SQL globales, vista `/telemetry`, modularización de páginas, QR SVG offline, Step-Up 24 chars, cobertura `web >= 95%` + mutación `Mutmut`/`Stryker` (`MSI >= 80%`) y suite real Chromium Playwright + `@axe-core/playwright` WCAG 2.2 AA (`0` violaciones).
+
+## ✅ Hito 8: Estabilidad Operativa Día 2 y Parcheo Real (`Pre-v0.3.0`)
+- [x] Hardening CI/CD (`persist-credentials: false` en todos los workflows), higiene `.gitignore`, `web/stryker.conf.json` y digest actualizado de validación CALM.
+- [x] Migración Alembic `0007_v030_outbox_and_jobs`: tablas `background_jobs` y `webhook_outbox` (`FOR UPDATE SKIP LOCKED`), índice `ix_snapshots_host_ingested_at`, retención automática por lotes con simulación `dry_run`, worker embebido + `python -m app.worker` y rescan CVE asíncrono (`202 Accepted` + `/api/v1/ops/jobs*`).
+- [x] Syslog SIEM post-commit vía hooks SQLAlchemy (`after_commit`/`after_rollback`) con soporte TLS 1.3 RFC 5425 y métrica `hostgrid_syslog_dropped_total`.
+- [x] Prefetch activo de rollback offline en `hostgrid-agent`, indicador `rollback_coverage` y suite real `make test-patching-real` (`apt-get`/`dpkg` sin wrappers sintéticos en Debian efímero), junto con ampliación de cobertura Go, BATS, Karate BDD y `Mutmut`.

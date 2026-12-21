@@ -53,19 +53,22 @@ EXPECTED_TABLES = {
     "mfa_challenges",
     "alert_webhooks",
     "alert_deliveries",
+    "background_jobs",
+    "webhook_outbox",
 }
-BASE_TABLES = EXPECTED_TABLES - {
+REVISION_0005_TABLES = EXPECTED_TABLES - {"background_jobs", "webhook_outbox"}
+BASE_TABLES = REVISION_0005_TABLES - {
     "revoked_tokens",
     "mfa_challenges",
     "alert_webhooks",
     "alert_deliveries",
 }
-REVISION_0002_TABLES = EXPECTED_TABLES - {
+REVISION_0002_TABLES = REVISION_0005_TABLES - {
     "mfa_challenges",
     "alert_webhooks",
     "alert_deliveries",
 }
-REVISION_0004_TABLES = EXPECTED_TABLES - {"alert_webhooks", "alert_deliveries"}
+REVISION_0004_TABLES = REVISION_0005_TABLES - {"alert_webhooks", "alert_deliveries"}
 
 
 def _require_pg_url() -> str:
@@ -143,14 +146,20 @@ def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatc
 
     command.upgrade(cfg, "0005_alert_webhooks")
     tables_0005 = asyncio.run(_fetch_public_tables(pg_url))
-    assert EXPECTED_TABLES.issubset(tables_0005)
+    assert REVISION_0005_TABLES.issubset(tables_0005)
+    assert "background_jobs" not in tables_0005
 
     command.upgrade(cfg, "head")
     tables_head = asyncio.run(_fetch_public_tables(pg_url))
     assert EXPECTED_TABLES.issubset(tables_head)
 
+    command.downgrade(cfg, "0006_v020_stig_worm_lifecycle")
+    tables_0006 = asyncio.run(_fetch_public_tables(pg_url))
+    assert REVISION_0005_TABLES.issubset(tables_0006)
+    assert "background_jobs" not in tables_0006
+
     command.downgrade(cfg, "0005_alert_webhooks")
-    assert EXPECTED_TABLES.issubset(asyncio.run(_fetch_public_tables(pg_url)))
+    assert REVISION_0005_TABLES.issubset(asyncio.run(_fetch_public_tables(pg_url)))
 
     command.downgrade(cfg, "0004_password_history")
     assert "alert_webhooks" not in asyncio.run(_fetch_public_tables(pg_url))

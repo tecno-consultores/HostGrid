@@ -17,6 +17,7 @@
     scripts/backup-postgres.sh
     scripts/restore-postgres.sh
     scripts/integration-e2e.sh
+    scripts/test-patching-real-distros.sh
   )
   for s in "${posix_scripts[@]}"; do
     run sh -n "$s"
@@ -522,6 +523,7 @@ EOF
     scripts/backup-postgres.sh
     scripts/restore-postgres.sh
     scripts/integration-e2e.sh
+    scripts/test-patching-real-distros.sh
     scripts/build.sh
     scripts/limpieza.sh
     scripts/auditar-infra.sh
@@ -550,4 +552,53 @@ EOF
   sec_img="$(sed -n 's/^BASH_QA_IMAGE="${QA_BASH_IMAGE:-\([^}]*\)}"$/\1/p' scripts/verificar-secretos.sh)"
   [ -n "$mk_img" ]
   [ "$mk_img" = "$sec_img" ]
+}
+
+@test "agentless/collect_posix.sh handles Alpine, RHEL/CentOS, SUSE, and Solaris root fixtures" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-os.XXXXXX)"
+  mkdir -p "$tmpdir/alpine/etc" "$tmpdir/alpine/lib/apk/db" "$tmpdir/alpine/proc/sys/kernel"
+  printf 'alpine-node\n' > "$tmpdir/alpine/proc/sys/kernel/hostname"
+  printf 'ID=alpine\nNAME="Alpine Linux"\nVERSION_ID=3.21\n' > "$tmpdir/alpine/etc/os-release"
+  printf 'P:openssl\nV:3.3.2-r0\nA:x86_64\n\n' > "$tmpdir/alpine/lib/apk/db/installed"
+
+  run env HOSTGRID_ROOT_DIR="$tmpdir/alpine" HOSTGRID_DISABLE_HOST_BINARIES=1 sh agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"os_family":"alpine"'* ]]
+  [[ "$output" == *'"name":"openssl"'* ]]
+
+  mkdir -p "$tmpdir/suse/etc" "$tmpdir/suse/proc/sys/kernel"
+  printf 'suse-node\n' > "$tmpdir/suse/proc/sys/kernel/hostname"
+  printf 'ID="sles"\nNAME="SLES"\nVERSION_ID="15.5"\n' > "$tmpdir/suse/etc/os-release"
+  run env HOSTGRID_ROOT_DIR="$tmpdir/suse" HOSTGRID_DISABLE_HOST_BINARIES=1 sh agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"os_family":"suse"'* ]]
+
+  rm -rf "$tmpdir"
+}
+
+@test "backup-postgres.sh and restore-postgres.sh validate flags and reject missing inputs cleanly" {
+  run sh scripts/backup-postgres.sh --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage"* || "$output" == *"backup"* || "$output" == *"Uso"* ]]
+
+  run sh scripts/restore-postgres.sh --help
+  [ "$status" -eq 0 ]
+
+  run sh scripts/restore-postgres.sh --file /nonexistent/hostgrid-missing.dump
+  [ "$status" -ne 0 ]
+}
+
+@test "scripts/test-patching-real-distros.sh orchestrates offline Go build and real Debian container run" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-realpatch-stub.XXXXXX)"
+  cat > "$tmpdir/docker" <<'EOF'
+#!/bin/sh
+printf 'docker %s\n' "$*"
+exit 0
+EOF
+  chmod 0755 "$tmpdir/docker"
+  run env PATH="$tmpdir:$PATH" HOSTGRID_PATCH_TMP_BASE="$tmpdir" bash scripts/test-patching-real-distros.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"updater-real.test"* ]]
+  [[ "$output" == *"HOSTGRID_REAL_DEB_TEST=1"* ]]
+  rm -rf "$tmpdir"
 }

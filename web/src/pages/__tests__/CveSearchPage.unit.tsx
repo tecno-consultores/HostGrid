@@ -169,5 +169,77 @@ describe("CveSearchPage", () => {
     await user.paste('[{"cve_id":"CVE-2026-1","ecosystem":"Debian:12","package_name":"openssl"}]');
     await user.click(screen.getByRole("button", { name: /Importar Feed Offline/i }));
     expect(await screen.findByText(/Error importando feed CVE offline/i)).toBeInTheDocument();
+
+    // Async background rescan job enqueue, manual status refresh, and error paths
+    vi.spyOn(hostGridApi, "rescanFleetCvesAsync")
+      .mockResolvedValueOnce({
+        id: "job-12345678-aaaa",
+        job_type: "cve.rescan_fleet",
+        status: "pending",
+        progress_current: 0,
+        progress_total: 4,
+        attempts: 0,
+        max_attempts: 3,
+        result: null,
+        error_detail: null,
+        created_at: "2026-12-21T18:00:00Z",
+        updated_at: "2026-12-21T18:00:00Z",
+        finished_at: null,
+      })
+      .mockRejectedValueOnce(new ApiError(500, "Cola de jobs llena"));
+    vi.spyOn(hostGridApi, "getOpsJob")
+      .mockResolvedValueOnce({
+        id: "job-12345678-aaaa",
+        job_type: "cve.rescan_fleet",
+        status: "completed",
+        progress_current: 4,
+        progress_total: 4,
+        attempts: 1,
+        max_attempts: 3,
+        result: { hosts_rescanned: 4 },
+        error_detail: null,
+        created_at: "2026-12-21T18:00:00Z",
+        updated_at: "2026-12-21T18:00:05Z",
+        finished_at: "2026-12-21T18:00:05Z",
+      })
+      .mockRejectedValueOnce(new Error("poll err"));
+
+    await user.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+    expect(await screen.findByText(/Trabajo asíncrono/i)).toBeInTheDocument();
+    // Exercise setInterval polling branch & error_detail display
+    const origSetInterval = window.setInterval;
+    const intervalSpy = vi.spyOn(window, "setInterval").mockImplementation((cb) => {
+      if (typeof cb === "function") cb();
+      return 1 as unknown as ReturnType<typeof window.setInterval>;
+    });
+    vi.spyOn(hostGridApi, "rescanFleetCvesAsync").mockResolvedValueOnce({
+      id: "job-poll-1111",
+      job_type: "cve.rescan_fleet",
+      status: "running",
+      progress_current: 1,
+      progress_total: 4,
+      attempts: 1,
+      max_attempts: 3,
+      result: null,
+      error_detail: "reintentando lote",
+      created_at: "2026-12-21T18:00:00Z",
+      updated_at: "2026-12-21T18:00:01Z",
+      finished_at: null,
+    });
+    await user.click(screen.getByRole("button", { name: /Refrescar estado/i }));
+    expect(await screen.findByText(/completed/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Refrescar estado/i }));
+    expect(
+      await screen.findByText(/Error consultando estado del trabajo en 2º plano/i)
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+    expect(await screen.findByText(/reintentando lote/i)).toBeInTheDocument();
+    vi.spyOn(hostGridApi, "rescanFleetCvesAsync").mockRejectedValueOnce(
+      new ApiError(500, "Cola de jobs llena")
+    );
+    await user.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+    expect(await screen.findByText(/Cola de jobs llena/i)).toBeInTheDocument();
+    intervalSpy.mockRestore();
+    window.setInterval = origSetInterval;
   });
 });

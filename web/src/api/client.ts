@@ -8,6 +8,7 @@ import type {
   AlertWebhookUpdateRequest,
   AuditLogItem,
   AuditVerifyResponse,
+  BackgroundJobItem,
   ChangePasswordRequest,
   CveFeedImportRequest,
   CveFeedImportResponse,
@@ -496,6 +497,12 @@ export const hostGridApi = {
     });
   },
 
+  rescanFleetCvesAsync(): Promise<BackgroundJobItem> {
+    return apiRequest<BackgroundJobItem>("/api/v1/cves/rescan-fleet?async_mode=true", {
+      method: "POST",
+    });
+  },
+
   listAuditLogs(limit = 50, offset = 0): Promise<PaginatedResponse<AuditLogItem>> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (offset > 0) params.set("offset", String(offset));
@@ -689,10 +696,22 @@ export const hostGridApi = {
     return apiTextRequest("/api/v1/ops/metrics");
   },
 
-  pruneExpiredAuthArtifacts(): Promise<MaintenancePruneResponse> {
-    return apiRequest<MaintenancePruneResponse>("/api/v1/ops/maintenance/prune", {
+  pruneExpiredAuthArtifacts(dryRun = false): Promise<MaintenancePruneResponse> {
+    const suffix = dryRun ? "?dry_run=true" : "";
+    return apiRequest<MaintenancePruneResponse>(`/api/v1/ops/maintenance/prune${suffix}`, {
       method: "POST",
     });
+  },
+
+  listOpsJobs(limit = 25, offset = 0): Promise<PaginatedResponse<BackgroundJobItem>> {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return apiRequest<PaginatedResponse<BackgroundJobItem>>(
+      `/api/v1/ops/jobs?${params.toString()}`
+    );
+  },
+
+  getOpsJob(jobId: string): Promise<BackgroundJobItem> {
+    return apiRequest<BackgroundJobItem>(`/api/v1/ops/jobs/${encodeURIComponent(jobId)}`);
   },
 
   revokeHostCredential(

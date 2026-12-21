@@ -175,6 +175,7 @@ class AgentPatchJobResultRequest(StrictBaseModel):
     planned_changes_count: int = Field(default=0, ge=0)
     healthy_after_patch: bool | None = None
     rolled_back: bool = False
+    rollback_coverage: Literal["full_offline", "partial_offline", "online_only"] | None = None
     detail: str = Field(default="", max_length=500)
     warnings: list[str] = Field(default_factory=list, max_length=32)
 

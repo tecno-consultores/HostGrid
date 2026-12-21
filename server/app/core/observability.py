@@ -9,6 +9,8 @@ import threading
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+from app.core.syslog_sink import get_syslog_dropped_count
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SAFE_EXTRA_FIELDS = (
     "request_id",
@@ -162,6 +164,9 @@ class MetricsRegistry:
             "# HELP hostgrid_auth_rate_limited_total Total auth/enrollment 429 blocks.",
             "# TYPE hostgrid_auth_rate_limited_total counter",
             f"hostgrid_auth_rate_limited_total {rate_limited}",
+            "# HELP hostgrid_syslog_dropped_total Total Syslog SIEM events dropped on queue full.",
+            "# TYPE hostgrid_syslog_dropped_total counter",
+            f"hostgrid_syslog_dropped_total {get_syslog_dropped_count()}",
             "# HELP hostgrid_webhook_deliveries_total Outbound alert webhook deliveries.",
             "# TYPE hostgrid_webhook_deliveries_total counter",
         ])

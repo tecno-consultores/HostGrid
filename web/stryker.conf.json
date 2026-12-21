@@ -35,6 +35,7 @@
     "src/utils/prometheus.ts",
     "src/utils/dialog.ts",
     "src/context/AuthContext.tsx",
-    "src/api/client.ts:56-265"
+    "src/api/client.ts:56-265",
+    "!src/**/*.{unit,spec,test}.*"
   ]
 }

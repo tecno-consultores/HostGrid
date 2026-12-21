@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { useCallback, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { CalendarClock, Database, RefreshCw, Search } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
@@ -8,6 +8,7 @@ import { EolBadge, SeverityBadge } from "../components/Badges";
 import { PaginationBar } from "../components/PaginationBar";
 import { useAuth } from "../context/AuthContext";
 import type {
+  BackgroundJobItem,
   CveAdvisoryIn,
   CveFeedFormat,
   CveFeedImportResponse,
@@ -41,6 +42,7 @@ export function CveSearchPage() {
   const [syncResult, setSyncResult] = useState<CveFeedImportResponse | null>(null);
   const [normalizedSyncCount, setNormalizedSyncCount] = useState<number | null>(null);
   const [rescanResult, setRescanResult] = useState<FleetRescanResponse | null>(null);
+  const [asyncJob, setAsyncJob] = useState<BackgroundJobItem | null>(null);
 
   const [eolLoaded, setEolLoaded] = useState(false);
   const [eolLoading, setEolLoading] = useState(false);
@@ -184,6 +186,43 @@ export function CveSearchPage() {
     }
   };
 
+  const refreshAsyncJob = useCallback(async (jobId: string) => {
+    try {
+      const updated = await hostGridApi.getOpsJob(jobId);
+      setAsyncJob(updated);
+    } catch (err) {
+      setSyncError(
+        err instanceof ApiError ? err.detail : "Error consultando estado del trabajo en 2º plano."
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!asyncJob || (asyncJob.status !== "pending" && asyncJob.status !== "running")) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      void refreshAsyncJob(asyncJob.id);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [asyncJob, refreshAsyncJob]);
+
+  const handleRescanFleetAsync = async () => {
+    setSyncing(true);
+    setSyncError(null);
+    setRescanResult(null);
+    try {
+      const job = await hostGridApi.rescanFleetCvesAsync();
+      setAsyncJob(job);
+    } catch (err) {
+      setSyncError(
+        err instanceof ApiError ? err.detail : "Error encolando re-escaneo asíncrono de flota."
+      );
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   const handleRescanFleet = async () => {
     setSyncing(true);
     setSyncError(null);
@@ -285,6 +324,28 @@ export function CveSearchPage() {
               </div>
             )}
 
+            {asyncJob && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-700 bg-indigo-950 p-3 text-xs text-indigo-100 tabular-nums"
+              >
+                <span>
+                  Trabajo asíncrono <code className="font-mono">{asyncJob.id.slice(0, 8)}</code> (
+                  <strong className="uppercase">{asyncJob.status}</strong>):{" "}
+                  {asyncJob.progress_current}/{asyncJob.progress_total} servidores
+                  {asyncJob.error_detail ? ` — ${asyncJob.error_detail}` : ""}.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void refreshAsyncJob(asyncJob.id)}
+                  className="inline-flex min-h-7 items-center gap-1 rounded border border-indigo-600 bg-indigo-900 px-2.5 py-1 text-[11px] font-medium text-indigo-100 hover:bg-indigo-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                >
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  <span>Refrescar estado</span>
+                </button>
+              </div>
+            )}
+
             <form onSubmit={(e) => void handleImportFeed(e)} className="space-y-3">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
@@ -355,6 +416,15 @@ export function CveSearchPage() {
                 </label>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => void handleRescanFleetAsync()}
+                    className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-indigo-700 bg-indigo-950 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Re-escanear en 2º plano</span>
+                  </button>
                   <button
                     type="button"
                     disabled={syncing}

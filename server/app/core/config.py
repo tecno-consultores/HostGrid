@@ -140,6 +140,50 @@ class Settings(BaseSettings):
         default="",
         alias="HOSTGRID_SYSLOG_SIEM_URL",
     )
+    hostgrid_syslog_ca_cert: str = Field(
+        default="",
+        alias="HOSTGRID_SYSLOG_CA_CERT",
+    )
+    hostgrid_snapshot_retention_days: int = Field(
+        default=90,
+        alias="HOSTGRID_SNAPSHOT_RETENTION_DAYS",
+        ge=7,
+        le=3650,
+    )
+    hostgrid_min_snapshots_per_host: int = Field(
+        default=5,
+        alias="HOSTGRID_MIN_SNAPSHOTS_PER_HOST",
+        ge=2,
+        le=500,
+    )
+    hostgrid_alert_delivery_retention_days: int = Field(
+        default=90,
+        alias="HOSTGRID_ALERT_DELIVERY_RETENTION_DAYS",
+        ge=7,
+        le=3650,
+    )
+    hostgrid_idempotency_retention_days: int = Field(
+        default=7,
+        alias="HOSTGRID_IDEMPOTENCY_RETENTION_DAYS",
+        ge=1,
+        le=365,
+    )
+    hostgrid_enable_embedded_worker: bool = Field(
+        default=True,
+        alias="HOSTGRID_ENABLE_EMBEDDED_WORKER",
+    )
+    hostgrid_auto_prune_interval_minutes: int = Field(
+        default=360,
+        alias="HOSTGRID_AUTO_PRUNE_INTERVAL_MINUTES",
+        ge=15,
+        le=10080,
+    )
+    hostgrid_worker_poll_interval_sec: float = Field(
+        default=5.0,
+        alias="HOSTGRID_WORKER_POLL_INTERVAL_SEC",
+        ge=0.2,
+        le=300.0,
+    )
     hostgrid_mcp_token: str = Field(
         default="",
         alias="HOSTGRID_MCP_TOKEN",

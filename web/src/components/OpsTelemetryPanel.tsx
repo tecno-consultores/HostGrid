@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, Bell, RefreshCw } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
-import type { AlertDeliveryItem, AlertWebhookItem } from "../types/api";
+import type { AlertDeliveryItem, AlertWebhookItem, BackgroundJobItem } from "../types/api";
 import { parsePrometheusMetrics, type ParsedOpsMetrics } from "../utils/prometheus";
 import { PaginationBar } from "./PaginationBar";
 
@@ -32,6 +32,16 @@ const DELIVERY_STATUS_STYLE: Readonly<
     symbol: "▲",
     label: "Bloqueado SSRF",
     cls: "border-amber-700 bg-amber-950 text-amber-200",
+  },
+  retrying: {
+    symbol: "↻",
+    label: "Reintentando",
+    cls: "border-amber-700 bg-amber-950 text-amber-200",
+  },
+  dead_letter: {
+    symbol: "✕",
+    label: "Dead Letter",
+    cls: "border-red-700 bg-red-950 text-red-200",
   },
 };
 
@@ -97,6 +107,8 @@ export function OpsTelemetryPanel({
   const [deliveriesOffset, setDeliveriesOffset] = useState(0);
   const [deliveriesLoading, setDeliveriesLoading] = useState(false);
   const [deliveriesError, setDeliveriesError] = useState<string | null>(null);
+  const [jobs, setJobs] = useState<readonly BackgroundJobItem[]>([]);
+  const [jobsTotal, setJobsTotal] = useState(0);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
 
   const loadMetrics = useCallback(async (announce = false) => {
@@ -149,6 +161,15 @@ export function OpsTelemetryPanel({
     [showDeliveries]
   );
 
+  const loadJobs = useCallback(async () => {
+    if (!showDeliveries) return;
+    const res = await hostGridApi.listOpsJobs(10, 0).catch(() => null);
+    if (res && Array.isArray(res.items) && res.items.every((j) => typeof j.job_type === "string")) {
+      setJobs(res.items);
+      setJobsTotal(typeof res.total === "number" ? res.total : res.items.length);
+    }
+  }, [showDeliveries]);
+
   useEffect(() => {
     void loadMetrics(false);
   }, [loadMetrics, refreshToken]);
@@ -156,8 +177,9 @@ export function OpsTelemetryPanel({
   useEffect(() => {
     if (showDeliveries) {
       void loadDeliveries(deliveriesOffset, false);
+      void loadJobs();
     }
-  }, [loadDeliveries, deliveriesOffset, refreshToken, showDeliveries]);
+  }, [loadDeliveries, loadJobs, deliveriesOffset, refreshToken, showDeliveries]);
 
   const webhookNameById = new Map(webhooks.map((w) => [w.id, w.name]));
 
@@ -184,6 +206,7 @@ export function OpsTelemetryPanel({
             void loadMetrics(true);
             if (showDeliveries) {
               void loadDeliveries(deliveriesOffset, true);
+              void loadJobs();
             }
           }}
           className="inline-flex min-h-7 items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
@@ -378,6 +401,39 @@ export function OpsTelemetryPanel({
                 onPageChange={setDeliveriesOffset}
               />
             </>
+          )}
+        </div>
+      )}
+
+      {showDeliveries && (
+        <div className="space-y-2 rounded border border-slate-800 bg-slate-950 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-slate-100">
+              Cola de Trabajos Asíncronos (<code className="font-mono">/api/v1/ops/jobs</code>)
+            </h3>
+            <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+              Jobs: {jobsTotal}
+            </span>
+          </div>
+          {jobs.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              No hay trabajos en segundo plano registrados todavía.
+            </p>
+          ) : (
+            <ul className="divide-y divide-slate-800 text-xs">
+              {jobs.map((job) => (
+                <li
+                  key={job.id}
+                  className="flex flex-wrap items-center justify-between gap-2 py-1.5 tabular-nums"
+                >
+                  <span className="font-mono text-[11px] text-sky-200">{job.job_type}</span>
+                  <span className="text-slate-300">
+                    {job.status} · {job.progress_current}/{job.progress_total} · intento{" "}
+                    {job.attempts}/{job.max_attempts}
+                  </span>
+                </li>
+              ))}
+            </ul>
           )}
         </div>
       )}

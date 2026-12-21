@@ -766,6 +766,7 @@ func buildPatchJobResult(
 		RepoVerified:        report.RepoVerified,
 		PlannedChangesCount: len(report.PlannedChanges),
 		RolledBack:          execStatus == updater.StatusRolledBack,
+		RollbackCoverage:    string(report.RollbackCoverage),
 		Detail:              detail,
 		Warnings:            sanitizeWarnings(report.Warnings, 32, 255),
 	}

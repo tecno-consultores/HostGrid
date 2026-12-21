@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import tempfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -698,35 +699,73 @@ async def _rescan_single_host_snapshot(
     return len(cve_res.matches), cve_res.critical_count, cve_res.high_count
 
 
-async def rescan_fleet_cves(
+_RESCAN_BATCH_SIZE = 20
+
+
+async def _load_batch_hosts_and_snapshots(
     session: AsyncSession,
-    *,
-    actor: ActorContext,
-) -> FleetRescanResponse:
-    """Re-evaluate latest snapshots across all hosts against the current offline CVE DB."""
-    require_roles(actor, ADMIN_ONLY)
-    latest_map = await _latest_snapshot_map(session)
-    hosts_rescanned = 0
-    total_matches = 0
-    critical_matches = 0
-    high_matches = 0
-    for host_id, (snap_id, _) in latest_map.items():
-        host = (await session.execute(select(Host).where(Host.id == host_id))).scalar_one_or_none()
-        snap = (
-            await session.execute(select(Snapshot).where(Snapshot.id == snap_id))
-        ).scalar_one_or_none()
+    batch_pairs: list[tuple[UUID, UUID]],
+) -> tuple[dict[UUID, Host], dict[UUID, Snapshot]]:
+    host_ids = [hid for hid, _ in batch_pairs]
+    snap_ids = [sid for _, sid in batch_pairs]
+    hosts = (await session.execute(select(Host).where(Host.id.in_(host_ids)))).scalars().all()
+    snaps = (
+        await session.execute(select(Snapshot).where(Snapshot.id.in_(snap_ids)))
+    ).scalars().all()
+    return {h.id: h for h in hosts}, {s.id: s for s in snaps}
+
+
+async def _rescan_host_batch(
+    session: AsyncSession,
+    batch_pairs: list[tuple[UUID, UUID]],
+) -> tuple[int, int, int, int]:
+    hosts_by_id, snaps_by_id = await _load_batch_hosts_and_snapshots(session, batch_pairs)
+    rescanned = matches = critical = high = 0
+    for host_id, snap_id in batch_pairs:
+        host = hosts_by_id.get(host_id)
+        snap = snaps_by_id.get(snap_id)
         if host is None or snap is None:
             continue
         m_cnt, c_cnt, h_cnt = await _rescan_single_host_snapshot(session, host, snap)
-        hosts_rescanned += 1
+        rescanned += 1
+        matches += m_cnt
+        critical += c_cnt
+        high += h_cnt
+    return rescanned, matches, critical, high
+
+
+async def rescan_fleet_cves_batched(
+    session: AsyncSession,
+    *,
+    actor_id: UUID | None,
+    actor_username: str,
+    batch_size: int = _RESCAN_BATCH_SIZE,
+    commit_per_batch: bool = False,
+    on_progress: Callable[[int, int], Awaitable[None]] | None = None,
+) -> FleetRescanResponse:
+    """Re-evaluate latest host snapshots in bounded batches without N+1 queries."""
+    latest_map = await _latest_snapshot_map(session)
+    pairs = [(hid, sid) for hid, (sid, _) in latest_map.items()]
+    total_hosts = len(pairs)
+    hosts_rescanned = total_matches = critical_matches = high_matches = 0
+
+    for start in range(0, total_hosts, max(1, batch_size)):
+        r_cnt, m_cnt, c_cnt, h_cnt = await _rescan_host_batch(
+            session, pairs[start : start + max(1, batch_size)]
+        )
+        hosts_rescanned += r_cnt
         total_matches += m_cnt
         critical_matches += c_cnt
         high_matches += h_cnt
+        if on_progress is not None:
+            await on_progress(hosts_rescanned, total_hosts)
+        if commit_per_batch:
+            await session.commit()
 
     await append_audit_log(
         session,
-        actor_id=actor.actor_id,
-        actor_username=actor.username,
+        actor_id=actor_id,
+        actor_username=actor_username,
         action="cve_feed.fleet_rescanned",
         resource_type="cve_advisories",
         resource_id="fleet_rescan",
@@ -743,6 +782,20 @@ async def rescan_fleet_cves(
         total_cve_matches=total_matches,
         critical_matches=critical_matches,
         high_matches=high_matches,
+    )
+
+
+async def rescan_fleet_cves(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+) -> FleetRescanResponse:
+    """Re-evaluate latest snapshots across all hosts against the current offline CVE DB."""
+    require_roles(actor, ADMIN_ONLY)
+    return await rescan_fleet_cves_batched(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
     )
 
 

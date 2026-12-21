@@ -169,13 +169,31 @@ func (r *NativeDryRunner) DryRun(ctx context.Context, req PatchRequest) (DryRunR
 	args, extraEnv := buildDryRunArgs(pm, req.Packages)
 	out, err := resolveRunner(r.Run)(ctx, extraEnv, binPath, args...)
 	succeeded, finalErr := normalizeDryRunError(pm, out, err)
+	coverage, warnings := evaluateDryRunRollbackCoverage(ctx, r.Env, pm, req.Packages)
 	return DryRunReport{
-		PlanID:         req.PlanID,
-		PackageManager: pm,
-		Succeeded:      succeeded,
-		PlannedChanges: parseDryRunOutput(pm, out),
-		SimulatedAt:    time.Now().UTC(),
+		PlanID:           req.PlanID,
+		PackageManager:   pm,
+		Succeeded:        succeeded,
+		RollbackCoverage: coverage,
+		PlannedChanges:   parseDryRunOutput(pm, out),
+		Warnings:         warnings,
+		SimulatedAt:      time.Now().UTC(),
 	}, finalErr
+}
+
+func evaluateDryRunRollbackCoverage(
+	ctx context.Context,
+	env probe.Env,
+	pm PackageManager,
+	targetPackages []string,
+) (RollbackCoverage, []string) {
+	normEnv := normalizeProbeEnv(env)
+	versions, _ := collectPackageVersionMap(ctx, normEnv)
+	coverage := InspectHostRollbackCoverage(normEnv.RootDir, pm, versions, targetPackages)
+	if coverage != RollbackCoverageFullOffline {
+		return coverage, []string{"rollback_coverage=" + string(coverage)}
+	}
+	return coverage, nil
 }
 
 func normalizeDryRunError(pm PackageManager, out []byte, err error) (bool, error) {
@@ -333,6 +351,7 @@ type NativeSafeModeGuard struct {
 	Run               CommandRunner
 	ReachabilityCheck func(ctx context.Context) bool
 	RollbackCacheDir  string
+	TargetPackages    []string
 }
 
 func collectPackageVersionMap(ctx context.Context, env probe.Env) (map[string]string, error) {
@@ -379,22 +398,34 @@ func (g *NativeSafeModeGuard) CapturePrePatch(ctx context.Context, planID string
 	if versions == nil {
 		versions = map[string]string{}
 	}
-	g.persistOfflineCache(env, planID, versions)
+	coverage := g.persistOfflineCache(ctx, env, planID, versions)
 	return PrePatchSnapshot{
-		PlanID:          planID,
-		CapturedAt:      time.Now().UTC(),
-		KernelVersion:   probeRes.KernelVersion,
-		ActiveServices:  active,
-		PackageVersions: versions,
+		PlanID:           planID,
+		CapturedAt:       time.Now().UTC(),
+		KernelVersion:    probeRes.KernelVersion,
+		ActiveServices:   active,
+		PackageVersions:  versions,
+		RollbackCoverage: coverage,
 	}, nil
 }
 
-func (g *NativeSafeModeGuard) persistOfflineCache(env probe.Env, planID string, versions map[string]string) {
+func (g *NativeSafeModeGuard) persistOfflineCache(
+	ctx context.Context,
+	env probe.Env,
+	planID string,
+	versions map[string]string,
+) RollbackCoverage {
 	if !validPlanIDRe.MatchString(planID) {
-		return
+		return RollbackCoverageOnlineOnly
 	}
 	pm, _ := DetectPackageManager(env)
-	_, _ = SaveRollbackCache(g.RollbackCacheDir, env.RootDir, planID, pm, versions)
+	manifest, err := SaveRollbackCacheWithPrefetch(
+		ctx, env, g.Run, g.RollbackCacheDir, planID, pm, versions, g.TargetPackages,
+	)
+	if err != nil {
+		return RollbackCoverageOnlineOnly
+	}
+	return manifest.RollbackCoverage
 }
 
 // VerifyPostPatch evaluates live running services and Control Plane reachability against SafeModePolicy.

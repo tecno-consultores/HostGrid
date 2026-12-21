@@ -95,6 +95,34 @@ describe("OpsTelemetryPanel", () => {
           })
         );
       }
+      if (url.includes("/api/v1/ops/jobs")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: "job-1",
+                  job_type: "cve.rescan_fleet",
+                  status: "completed",
+                  progress_current: 3,
+                  progress_total: 3,
+                  attempts: 1,
+                  max_attempts: 3,
+                  result: { hosts_rescanned: 3 },
+                  error_detail: null,
+                  created_at: "2026-12-21T18:00:00Z",
+                  updated_at: "2026-12-21T18:00:02Z",
+                  finished_at: "2026-12-21T18:00:02Z",
+                },
+              ],
+              total: 1,
+              limit: 10,
+              offset: 0,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
       return Promise.resolve(
         new Response(
           JSON.stringify({ items: SAMPLE_DELIVERIES, total: 4, limit: 50, offset: 0 }),
@@ -116,6 +144,8 @@ describe("OpsTelemetryPanel", () => {
     expect(screen.getByText("queued")).toBeInTheDocument();
     expect(screen.getByText("Bad Gateway")).toBeInTheDocument();
     expect(screen.getByText("Total: 4")).toBeInTheDocument();
+    expect(screen.getByText("cve.rescan_fleet")).toBeInTheDocument();
+    expect(screen.getByText("Jobs: 1")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Refrescar telemetría/i }));
     await waitFor(() => {

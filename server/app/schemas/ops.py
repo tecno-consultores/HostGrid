@@ -87,8 +87,29 @@ class AlertDeliveryResponse(StrictBaseModel):
 
 
 class MaintenancePruneResponse(StrictBaseModel):
-    """Summary of expired auth artifacts purged by admin maintenance."""
+    """Summary of expired auth and retention artifacts purged by admin maintenance."""
 
     pruned_revoked_tokens: int
     pruned_mfa_challenges: int
+    pruned_snapshots: int = 0
+    pruned_alert_deliveries: int = 0
+    pruned_idempotency_records: int = 0
+    dry_run: bool = False
     executed_at: str
+
+
+class BackgroundJobResponse(StrictBaseModel):
+    """Status snapshot for a PostgreSQL-backed asynchronous Control Plane job."""
+
+    id: UUID
+    job_type: str
+    status: str
+    progress_current: int
+    progress_total: int
+    attempts: int
+    max_attempts: int
+    result: dict[str, object] | None = None
+    error_detail: str | None = None
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None

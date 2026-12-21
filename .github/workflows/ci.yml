@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Run linters, workflow check, CALM, secrets, and compose validation via containerized make
         run: |
           ./scripts/verificar-secretos.sh
@@ -42,6 +44,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Run unit tests, BATS, and frontend build via containerized make
         run: |
           ./scripts/make-in-docker.sh test-agent
@@ -58,6 +62,8 @@ jobs:
     needs: [lint]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Run PostgreSQL 17 integration suite via containerized make
         run: ./scripts/make-in-docker.sh test-pg
 
@@ -68,6 +74,8 @@ jobs:
     needs: [lint, unit-tests]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Build static binaries, Linux packages, and run full-stack mTLS + Patching + Syslog E2E
         run: |
           ./scripts/make-in-docker.sh package-linux
@@ -80,6 +88,8 @@ jobs:
     needs: [lint, unit-tests]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Run Playwright Chromium + axe-core WCAG 2.2 AA suite via containerized make
         run: ./scripts/make-in-docker.sh qa-e2e-browser
 
@@ -90,5 +100,7 @@ jobs:
     needs: [lint]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Run Trivy security scan via containerized make
         run: ./scripts/make-in-docker.sh scan-trivy

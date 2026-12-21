@@ -1,15 +1,19 @@
 package updater
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/tecno-consultores/HostGrid/agent/internal/probe"
 )
 
 // DefaultRollbackCacheDir stores per-plan offline rollback manifests and cached package archives.
@@ -20,11 +24,12 @@ const (
 
 // RollbackManifest records pre-patch versions and locally cached package archives for offline rollback.
 type RollbackManifest struct {
-	PlanID          string            `json:"plan_id"`
-	CapturedAt      time.Time         `json:"captured_at"`
-	PackageManager  PackageManager    `json:"package_manager"`
-	PackageVersions map[string]string `json:"package_versions"`
-	CachedFiles     map[string]string `json:"cached_files"`
+	PlanID           string            `json:"plan_id"`
+	CapturedAt       time.Time         `json:"captured_at"`
+	PackageManager   PackageManager    `json:"package_manager"`
+	PackageVersions  map[string]string `json:"package_versions"`
+	CachedFiles      map[string]string `json:"cached_files"`
+	RollbackCoverage RollbackCoverage  `json:"rollback_coverage,omitempty"`
 }
 
 func resolveRollbackPlanDir(cacheBaseDir, planID string) (string, error) {
@@ -300,4 +305,237 @@ func lookupBinary(lookPath func(string) (string, error), name string) (string, b
 	}
 	bin, err := lookPath(name)
 	return bin, err == nil && bin != ""
+}
+
+// EvaluateRollbackCoverage classifies offline rollback readiness for target packages.
+func EvaluateRollbackCoverage(targetPackages []string, cachedFiles map[string]string) RollbackCoverage {
+	if len(targetPackages) == 0 {
+		return RollbackCoverageOnlineOnly
+	}
+	hits := countCachedTargets(targetPackages, cachedFiles)
+	if hits == len(targetPackages) {
+		return RollbackCoverageFullOffline
+	}
+	if hits > 0 {
+		return RollbackCoveragePartialOffline
+	}
+	return RollbackCoverageOnlineOnly
+}
+
+func countCachedTargets(targets []string, cached map[string]string) int {
+	hits := 0
+	for _, pkg := range targets {
+		if _, ok := validCachedArchivePath(cached[pkg]); ok {
+			hits++
+		}
+	}
+	return hits
+}
+
+// InspectHostRollbackCoverage inspects host package cache directories read-only for target packages.
+func InspectHostRollbackCoverage(
+	rootDir string,
+	pm PackageManager,
+	pkgVersions map[string]string,
+	targetPackages []string,
+) RollbackCoverage {
+	if len(targetPackages) == 0 || len(pkgVersions) == 0 {
+		return RollbackCoverageOnlineOnly
+	}
+	targetMap := filterTargetVersions(pkgVersions, targetPackages)
+	if len(targetMap) == 0 {
+		return RollbackCoverageOnlineOnly
+	}
+	found := findHostCachedArchives(rootDir, pm, targetMap)
+	return EvaluateRollbackCoverage(targetPackages, found)
+}
+
+func filterTargetVersions(pkgVersions map[string]string, targets []string) map[string]string {
+	subset := make(map[string]string, len(targets))
+	for _, pkg := range targets {
+		if ver, ok := pkgVersions[pkg]; ok && ver != "" {
+			subset[pkg] = ver
+		}
+	}
+	return subset
+}
+
+func findHostCachedArchives(
+	rootDir string,
+	pm PackageManager,
+	targetVersions map[string]string,
+) map[string]string {
+	found := make(map[string]string)
+	dirs, ext := packageCacheDirsForPM(rootDir, pm)
+	for _, srcDir := range dirs {
+		scanDirForMatchingArchives(srcDir, ext, targetVersions, found)
+	}
+	return found
+}
+
+func scanDirForMatchingArchives(
+	dir, ext string,
+	pkgVersions, found map[string]string,
+) {
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ext) {
+			return nil
+		}
+		if pkgName, ok := matchCachedPackageArchive(d.Name(), pkgVersions); ok {
+			found[pkgName] = path
+		}
+		return nil
+	})
+}
+
+const prefetchArchiveTimeout = 45 * time.Second
+
+// SaveRollbackCacheWithPrefetch saves rollback manifest, attempting non-destructive prefetch of missing targets.
+func SaveRollbackCacheWithPrefetch(
+	ctx context.Context,
+	env probe.Env,
+	run CommandRunner,
+	cacheBaseDir, planID string,
+	pm PackageManager,
+	pkgVersions map[string]string,
+	targetPackages []string,
+) (RollbackManifest, error) {
+	planDir, err := resolveRollbackPlanDir(cacheBaseDir, planID)
+	if err != nil {
+		return RollbackManifest{}, err
+	}
+	if err := os.MkdirAll(planDir, 0o700); err != nil {
+		return RollbackManifest{}, err
+	}
+	cachedFiles := backupCachedPackages(env.RootDir, planDir, pm, pkgVersions)
+	prefetchMissingTargetArchives(ctx, env, run, pm, planDir, pkgVersions, targetPackages, cachedFiles)
+	manifest := RollbackManifest{
+		PlanID:           planID,
+		CapturedAt:       time.Now().UTC(),
+		PackageManager:   pm,
+		PackageVersions:  pkgVersions,
+		CachedFiles:      cachedFiles,
+		RollbackCoverage: EvaluateRollbackCoverage(targetPackages, cachedFiles),
+	}
+	return writeRollbackManifest(planDir, manifest)
+}
+
+func writeRollbackManifest(planDir string, manifest RollbackManifest) (RollbackManifest, error) {
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return RollbackManifest{}, err
+	}
+	manifestPath := filepath.Join(planDir, "manifest.json")
+	if err := os.WriteFile(manifestPath, append(raw, '\n'), 0o600); err != nil {
+		return RollbackManifest{}, err
+	}
+	return manifest, nil
+}
+
+type prefetchBuilder func(planDir string, specs []string) ([]string, []string)
+
+var prefetchCmdBuilders = map[PackageManager]prefetchBuilder{
+	PackageManagerAPT: func(_ string, specs []string) ([]string, []string) {
+		return append([]string{"-q", "download", "--"}, specs...),
+			[]string{"DEBIAN_FRONTEND=noninteractive"}
+	},
+	PackageManagerDNF: func(planDir string, specs []string) ([]string, []string) {
+		return append([]string{"download", "--destdir", planDir, "--"}, specs...), nil
+	},
+	PackageManagerYUM: func(planDir string, specs []string) ([]string, []string) {
+		return append([]string{"download", "--destdir", planDir, "--"}, specs...), nil
+	},
+	PackageManagerZypper: func(planDir string, specs []string) ([]string, []string) {
+		return append([]string{"--non-interactive", "--pkg-cache-dir", planDir, "download", "--"}, specs...), nil
+	},
+	PackageManagerAPK: func(planDir string, specs []string) ([]string, []string) {
+		return append([]string{"fetch", "--output", planDir, "--"}, specs...), nil
+	},
+}
+
+func runPrefetchCommand(
+	ctx context.Context,
+	run CommandRunner,
+	workDir string,
+	extraEnv []string,
+	binary string,
+	args ...string,
+) ([]byte, error) {
+	if run != nil {
+		return run(ctx, extraEnv, binary, args...)
+	}
+	cmd := exec.CommandContext(ctx, binary, args...) // #nosec G204 -- caller validates binary via LookPath and allowlisted package specs
+	cmd.Dir = workDir
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	return cmd.CombinedOutput()
+}
+
+func resolvePrefetchInvocation(
+	env probe.Env,
+	pm PackageManager,
+	planDir string,
+	missing map[string]string,
+) (string, []string, []string, bool) {
+	_, pmBin := DetectPackageManager(env)
+	if pmBin == "" || len(missing) == 0 {
+		return "", nil, nil, false
+	}
+	specs, err := buildRollbackSpecs(pm, missing)
+	if err != nil || len(specs) == 0 {
+		return "", nil, nil, false
+	}
+	args, extraEnv, ok := buildPrefetchCmd(pm, planDir, specs)
+	return pmBin, args, extraEnv, ok
+}
+
+func prefetchMissingTargetArchives(
+	ctx context.Context,
+	env probe.Env,
+	run CommandRunner,
+	pm PackageManager,
+	planDir string,
+	pkgVersions map[string]string,
+	targetPackages []string,
+	cached map[string]string,
+) {
+	missing := missingTargetVersions(pkgVersions, targetPackages, cached)
+	pmBin, args, extraEnv, ok := resolvePrefetchInvocation(env, pm, planDir, missing)
+	if !ok {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, prefetchArchiveTimeout)
+	defer cancel()
+	_, _ = runPrefetchCommand(pctx, run, planDir, extraEnv, pmBin, args...)
+	if _, ext := packageCacheDirsForPM(env.RootDir, pm); ext != "" {
+		scanDirForMatchingArchives(planDir, ext, missing, cached)
+	}
+}
+
+func missingTargetVersions(
+	pkgVersions map[string]string,
+	targets []string,
+	cached map[string]string,
+) map[string]string {
+	missing := make(map[string]string)
+	for _, pkg := range targets {
+		ver := pkgVersions[pkg]
+		if ver == "" {
+			continue
+		}
+		if _, ok := validCachedArchivePath(cached[pkg]); !ok {
+			missing[pkg] = ver
+		}
+	}
+	return missing
+}
+
+func buildPrefetchCmd(pm PackageManager, planDir string, specs []string) ([]string, []string, bool) {
+	builder, ok := prefetchCmdBuilders[pm]
+	if !ok {
+		return nil, nil, false
+	}
+	args, extraEnv := builder(planDir, specs)
+	return args, extraEnv, true
 }

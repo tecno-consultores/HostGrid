@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,11 +20,12 @@ from app.core.config import Settings, get_settings
 from app.core.errors import DomainError, build_problem_response, register_exception_handlers
 from app.core.observability import JsonLogFormatter, MetricsRegistry, resolve_request_id
 from app.core.rate_limit import SlidingWindowRateLimiter, extract_client_ip
-from app.core.syslog_sink import configure_syslog_sink
+from app.core.syslog_sink import configure_syslog_sink, flush_syslog_sink
 from app.db.base import create_engine_and_sessionmaker
 from app.db.schema import init_schema
 from app.services.auth_service import ensure_bootstrap_admin
 from app.services.eol.detector import seed_eol_catalog
+from app.services.jobs_service import run_worker_loop
 from app.services.ops_service import collect_db_metrics_gauges
 
 _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
@@ -222,7 +224,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure a HostGrid FastAPI application instance."""
     resolved_settings = settings or get_settings()
     _configure_structured_logging()
-    configure_syslog_sink(resolved_settings.hostgrid_syslog_siem_url)
+    configure_syslog_sink(
+        resolved_settings.hostgrid_syslog_siem_url,
+        ca_cert=resolved_settings.hostgrid_syslog_ca_cert,
+    )
     engine, session_factory = create_engine_and_sessionmaker(resolved_settings.database_url)
 
     @asynccontextmanager
@@ -233,8 +238,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await seed_eol_catalog(session)
             await session.commit()
             await ensure_bootstrap_admin(session, resolved_settings)
-        yield
-        await engine.dispose()
+        stop_event = asyncio.Event()
+        worker_task: asyncio.Task[None] | None = None
+        if (
+            resolved_settings.hostgrid_enable_embedded_worker
+            and resolved_settings.hostgrid_env != "testing"
+        ):
+            worker_task = asyncio.create_task(
+                run_worker_loop(
+                    session_factory,
+                    settings=resolved_settings,
+                    stop_event=stop_event,
+                    metrics=application.state.metrics,
+                )
+            )
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if worker_task is not None:
+                worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker_task
+            flush_syslog_sink(timeout=2.0)
+            await engine.dispose()
 
     is_prod = resolved_settings.hostgrid_env == "production"
     app = FastAPI(

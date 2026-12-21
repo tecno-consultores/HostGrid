@@ -393,6 +393,10 @@ describe("hostGridApi client resilience", () => {
     await hostGridApi.listUsers(25, 5);
     await hostGridApi.listAuditLogs(25, 5);
     await hostGridApi.listPatchPlans("APPROVED", 25, 5);
+    await hostGridApi.rescanFleetCvesAsync();
+    await hostGridApi.pruneExpiredAuthArtifacts(true);
+    await hostGridApi.listOpsJobs(10, 0);
+    await hostGridApi.getOpsJob("job-1");
     expect(globalThis.fetch).toHaveBeenCalled();
   });
 

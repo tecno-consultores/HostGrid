@@ -180,12 +180,12 @@ export function AlertWebhooksSection({
     }
   };
 
-  const handlePruneAuthMaintenance = async () => {
+  const handlePruneAuthMaintenance = async (dryRun = false) => {
     setPruneBusy(true);
     setPruneError(null);
     setPruneNotice(null);
     try {
-      const res = await hostGridApi.pruneExpiredAuthArtifacts();
+      const res = await hostGridApi.pruneExpiredAuthArtifacts(dryRun);
       setPruneNotice(res);
     } catch (err) {
       setPruneError(
@@ -206,15 +206,25 @@ export function AlertWebhooksSection({
           </h3>
         </div>
         {isAdmin && (
-          <button
-            type="button"
-            disabled={pruneBusy}
-            onClick={() => void handlePruneAuthMaintenance()}
-            className="inline-flex min-h-7 items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{pruneBusy ? "Purgando..." : "Purgar tokens y desafíos expirados"}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={pruneBusy}
+              onClick={() => void handlePruneAuthMaintenance(true)}
+              className="inline-flex min-h-7 items-center gap-1.5 rounded border border-sky-800 bg-sky-950 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            >
+              <span>Simular retención</span>
+            </button>
+            <button
+              type="button"
+              disabled={pruneBusy}
+              onClick={() => void handlePruneAuthMaintenance(false)}
+              className="inline-flex min-h-7 items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{pruneBusy ? "Purgando..." : "Purgar tokens y desafíos expirados"}</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -228,8 +238,15 @@ export function AlertWebhooksSection({
           role="status"
           className="rounded border border-emerald-800 bg-emerald-950 p-2 text-emerald-200 tabular-nums"
         >
-          Mantenimiento completado: {pruneNotice.pruned_revoked_tokens} tokens JWT y{" "}
-          {pruneNotice.pruned_mfa_challenges} desafíos MFA expirados purgados.
+          {pruneNotice.dry_run ? "Simulación de retención: " : "Mantenimiento completado: "}
+          {pruneNotice.pruned_revoked_tokens} tokens JWT y {pruneNotice.pruned_mfa_challenges}{" "}
+          desafíos MFA expirados
+          {(pruneNotice.pruned_snapshots ?? 0) > 0 ||
+          (pruneNotice.pruned_alert_deliveries ?? 0) > 0 ||
+          (pruneNotice.pruned_idempotency_records ?? 0) > 0
+            ? `, ${pruneNotice.pruned_snapshots ?? 0} snapshots, ${pruneNotice.pruned_alert_deliveries ?? 0} entregas y ${pruneNotice.pruned_idempotency_records ?? 0} registros de idempotencia`
+            : ""}
+          {pruneNotice.dry_run ? " elegibles para purga." : " purgados."}
         </div>
       )}
 

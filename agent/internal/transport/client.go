@@ -101,6 +101,7 @@ type PatchJobResult struct {
 	PlannedChangesCount int      `json:"planned_changes_count"`
 	HealthyAfterPatch   *bool    `json:"healthy_after_patch,omitempty"`
 	RolledBack          bool     `json:"rolled_back"`
+	RollbackCoverage    string   `json:"rollback_coverage,omitempty"`
 	Detail              string   `json:"detail,omitempty"`
 	Warnings            []string `json:"warnings,omitempty"`
 }

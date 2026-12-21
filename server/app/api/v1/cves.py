@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Offline CVE sync, feed import, fleet rescan, and reverse search endpoints (/api/v1/cves)."""
 
 from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response, status
 
 from app.api.deps import AppSettings, DbSession, UserActor
 from app.schemas.host import (
@@ -15,12 +16,14 @@ from app.schemas.host import (
     CveSyncResponse,
     FleetRescanResponse,
 )
+from app.schemas.ops import BackgroundJobResponse
 from app.services.cve.matcher import (
     import_offline_cve_feed,
     rescan_fleet_cves,
     search_cves_across_fleet,
     sync_cve_advisories,
 )
+from app.services.jobs_service import enqueue_cve_rescan_job
 
 router = APIRouter(prefix="/cves", tags=["cves"])
 
@@ -61,10 +64,15 @@ async def import_feed(
     )
 
 
-@router.post("/rescan-fleet", response_model=FleetRescanResponse)
+@router.post("/rescan-fleet", response_model=FleetRescanResponse | BackgroundJobResponse)
 async def rescan_fleet(
     actor: UserActor,
     session: DbSession,
-) -> FleetRescanResponse:
-    """Re-evaluate all hosts' latest snapshots against the local offline CVE database."""
+    response: Response,
+    async_mode: Annotated[bool, Query()] = False,
+) -> FleetRescanResponse | BackgroundJobResponse:
+    """Re-evaluate all hosts' latest snapshots synchronously or via async PG17 job (202)."""
+    if async_mode:
+        response.status_code = status.HTTP_202_ACCEPTED
+        return await enqueue_cve_rescan_job(session, actor=actor)
     return await rescan_fleet_cves(session, actor=actor)

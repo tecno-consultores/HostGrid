@@ -371,5 +371,19 @@ describe("OperationsPage and subcomponents", () => {
     await user.type(toolInput, "lynis");
     await user.click(screen.getByRole("button", { name: /Registrar Bundle Portable/i }));
     expect(await screen.findByText(/Selecciona el archivo \.tar\.gz del bundle portable/i)).toBeInTheDocument();
+
+    // Retention dry-run simulation notice with snapshot/delivery/idempotency counters
+    vi.spyOn(hostGridApi, "pruneExpiredAuthArtifacts").mockResolvedValueOnce({
+      pruned_revoked_tokens: 1,
+      pruned_mfa_challenges: 2,
+      pruned_snapshots: 4,
+      pruned_alert_deliveries: 3,
+      pruned_idempotency_records: 5,
+      dry_run: true,
+      executed_at: "2026-12-21T18:00:00Z",
+    });
+    await user.click(screen.getByRole("button", { name: /Simular retención/i }));
+    expect(await screen.findByText(/Simulación de retención: 1 tokens JWT/i)).toBeInTheDocument();
+    expect(screen.getByText(/4 snapshots, 3 entregas y 5 registros/i)).toBeInTheDocument();
   });
 });

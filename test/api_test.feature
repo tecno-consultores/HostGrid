@@ -86,3 +86,67 @@ Feature: HostGrid Control Plane REST API v1 Black-Box Contracts (Karate BDD)
     When method get
     Then status 200
     And match response.items == '#[]'
+
+    Given path '/api/v1/ops/maintenance/prune'
+    And param dry_run = true
+    And header Authorization = bearerHeader
+    When method post
+    Then status 200
+    And match response.dry_run == true
+    And match response.pruned_snapshots == '#number'
+
+    Given path '/api/v1/cves/rescan-fleet'
+    And param async_mode = true
+    And header Authorization = bearerHeader
+    When method post
+    Then status 202
+    And match response.job_type == 'cve.rescan_fleet'
+    * def queuedJobId = response.id
+
+    Given path '/api/v1/ops/jobs', queuedJobId
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And match response.id == queuedJobId
+
+    Given path '/api/v1/ops/jobs'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And assert response.total >= 1
+
+    Given path '/api/v1/enrollments/tokens'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And match response.items == '#[]'
+
+    Given path '/api/v1/bundles'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And match response.items == '#[]'
+
+    Given path '/api/v1/patching/plans'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And match response.items == '#[]'
+
+    Given path '/api/v1/alerts/webhooks'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And match response.items == '#[]'
+
+    Given path '/api/v1/users'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And assert response.total >= 1
+
+    Given path '/api/v1/audit/logs'
+    And header Authorization = bearerHeader
+    When method get
+    Then status 200
+    And assert response.total >= 1

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import desc, select, text
+from sqlalchemy import desc, event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import ALL_USER_ROLES, ActorContext, require_roles
@@ -57,6 +57,37 @@ def _syslog_severity_for_action(action: str) -> int:
     return 5
 
 
+def _attach_post_commit_syslog_hooks(session: AsyncSession) -> None:
+    """Ensure WORM syslog events are only emitted after DB COMMIT and discarded on ROLLBACK."""
+    if session.info.get("_syslog_hooks_attached"):
+        return
+    sync_sess = session.sync_session
+
+    def _on_commit(_sess: object) -> None:
+        pending = session.info.pop("_pending_syslog_events", [])
+        for severity, msgid, message in pending:
+            emit_syslog_event(severity=severity, msgid=msgid, message=message)
+
+    def _on_rollback(_sess: object) -> None:
+        session.info.pop("_pending_syslog_events", None)
+
+    event.listen(sync_sess, "after_commit", _on_commit)
+    event.listen(sync_sess, "after_rollback", _on_rollback)
+    session.info["_syslog_hooks_attached"] = True
+
+
+def _queue_post_commit_syslog(
+    session: AsyncSession,
+    *,
+    severity: int,
+    msgid: str,
+    message: str,
+) -> None:
+    _attach_post_commit_syslog_hooks(session)
+    pending: list[tuple[int, str, str]] = session.info.setdefault("_pending_syslog_events", [])
+    pending.append((severity, msgid, message))
+
+
 async def append_audit_log(
     session: AsyncSession,
     *,
@@ -102,7 +133,8 @@ async def append_audit_log(
     )
     session.add(entry)
     await session.flush()
-    emit_syslog_event(
+    _queue_post_commit_syslog(
+        session,
         severity=_syslog_severity_for_action(action),
         msgid=action,
         message=json.dumps(
