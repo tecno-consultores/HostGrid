@@ -37,7 +37,7 @@ DOCKER_HARDEN := --rm --restart=no --init --cpus=2 --memory=2g --pids-limit=256 
         backup-pg restore-pg \
         generate-pki bundle-lynis validate-compose \
         qa-lint qa-unit qa-parity qa-orphans qa-contracts \
-        qa-bdd qa-e2e-browser qa-mutation qa-dast qa-perf qa-chaos \
+        qa-bdd qa-e2e-browser qa-mutation qa-dast qa-perf qa-perf-fleet qa-chaos \
         qa-calm qa-ast qa-all certify clean-cache qa-clean \
         up down logs clean
 
@@ -252,7 +252,7 @@ test-bats: ## Ejecuta pruebas BATS para scripts shell con cobertura kcov en cont
 		-v "$(CURDIR):/app:ro" \
 		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /app \
-		"$(BASH_QA_IMAGE)" bash -c 'set -euo pipefail; kcov --bash-method=PS4 --include-path=/app/scripts,/app/agentless,/app/deploy,/app/tools-packaging /tmp/kcov-out bats test/shell_scripts.bats; xml_file=$$(find /tmp/kcov-out -name cobertura.xml | head -n 1); if [ -n "$$xml_file" ]; then grep -v "^<!DOCTYPE " "$$xml_file" > /coverage/bash-cobertura.xml; fi'
+		"$(BASH_QA_IMAGE)" bash -c 'set -euo pipefail; kcov --bash-method=PS4 --include-path=/app/scripts,/app/agentless,/app/deploy,/app/tools-packaging,/app/server /tmp/kcov-out bats test/shell_scripts.bats; xml_file=$$(find /tmp/kcov-out -name cobertura.xml | head -n 1); if [ -n "$$xml_file" ]; then grep -v "^<!DOCTYPE " "$$xml_file" > /coverage/bash-cobertura.xml; fi'
 
 build-web: ## Compila bundle de producción del frontend en contenedor Node efímero
 	@mkdir -p "$(WEB_DIR)/dist"
@@ -372,11 +372,11 @@ bundle-lynis: ## Empaqueta y firma Lynis portable en contenedor Docker (requiere
 validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, integration y qa
 	POSTGRES_PASSWORD=ephemeral_compose_validation_only \
 	HOSTGRID_JWT_SECRET=ephemeral_compose_validation_secret_only \
-	docker compose --profile relay -f "$(COMPOSE_FILE)" config --quiet
+	docker compose --profile relay --profile worker -f "$(COMPOSE_FILE)" config --quiet
 	POSTGRES_PASSWORD=ephemeral_compose_validation_only \
 	HOSTGRID_JWT_SECRET=ephemeral_compose_validation_secret_only \
 	HOSTGRID_SYSLOG_ADDRESS=udp://127.0.0.1:514 \
-	docker compose --profile relay -f "$(COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
+	docker compose --profile relay --profile worker -f "$(COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
 	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
@@ -453,6 +453,18 @@ qa-perf: ## Compuerta QA-11X L10 (k6 smoke/load autenticado contra Control Plane
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile load down -v --remove-orphans' EXIT INT TERM; \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile load up -d --wait --wait-timeout 90 api && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile load run --rm -T k6-smoke
+
+qa-perf-fleet: ## Compuerta QA-11X L10 (k6 carga concurrente de flota: 20 agentes, 2 workers, PG rate-limit)
+	@mkdir -p "$(CURDIR)/reports"
+	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile load-fleet down -v --remove-orphans' EXIT INT TERM; \
+	export QA_UID=$$(id -u) QA_GID=$$(id -g) \
+		HOSTGRID_UVICORN_WORKERS=2 \
+		HOSTGRID_ENABLE_EMBEDDED_WORKER=false \
+		HOSTGRID_RATE_LIMIT_BACKEND=postgres \
+		HOSTGRID_AUTH_RATE_LIMIT_PER_MIN=200 \
+		HOSTGRID_METRICS_MULTIPROC_DIR=/tmp/hostgrid-metrics; \
+	docker compose -f "$(QA_COMPOSE_FILE)" --profile load-fleet up -d --wait --wait-timeout 90 api && \
+	docker compose -f "$(QA_COMPOSE_FILE)" --profile load-fleet run --rm -T --no-deps k6-fleet
 
 qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos Pumba + carga + verificación WORM)
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos down -v --remove-orphans' EXIT INT TERM; \

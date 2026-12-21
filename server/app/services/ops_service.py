@@ -32,6 +32,7 @@ from app.db.models import (
 )
 from app.schemas.ops import MaintenancePruneResponse
 from app.services.patching.models import PatchPlanStatus
+from app.services.rate_limit_store import prune_stale_rate_limit_hits
 from app.services.worm import append_audit_log
 
 _PRUNE_BATCH_SIZE = 200
@@ -223,6 +224,7 @@ async def _execute_retention_deletes(
     idem_res = await session.execute(
         delete(IdempotencyRecord).where(IdempotencyRecord.created_at < idem_cutoff)
     )
+    await prune_stale_rate_limit_hits(session, now=now)
     return (
         _rowcount(tok_res),
         _rowcount(mfa_res),

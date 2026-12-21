@@ -5,11 +5,28 @@ from __future__ import annotations
 
 import asyncio
 import signal
+import sys
+
+from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.syslog_sink import configure_syslog_sink, flush_syslog_sink
 from app.db.base import create_engine_and_sessionmaker
 from app.services.jobs_service import run_worker_loop
+
+
+async def check_worker_db_health() -> int:
+    """Verify database connectivity for standalone worker container healthcheck."""
+    settings = get_settings()
+    engine, _ = create_engine_and_sessionmaker(settings.database_url)
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return 0
+    except Exception:
+        return 1
+    finally:
+        await engine.dispose()
 
 
 async def run_standalone_worker() -> None:
@@ -31,8 +48,11 @@ async def run_standalone_worker() -> None:
         await engine.dispose()
 
 
-def main() -> None:
-    """Run standalone worker until SIGINT/SIGTERM."""
+def main(argv: list[str] | None = None) -> None:
+    """Run standalone worker until SIGINT/SIGTERM, or execute DB healthcheck."""
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--healthcheck"]:
+        raise SystemExit(asyncio.run(check_worker_db_health()))
     asyncio.run(run_standalone_worker())
 
 

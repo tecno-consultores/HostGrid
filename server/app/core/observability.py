@@ -1,17 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Structured JSON logging, X-Request-ID correlation, and Prometheus 0.0.4 metrics."""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
+import time
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from app.core.syslog_sink import get_syslog_dropped_count
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_WORKER_FILE_RE = re.compile(r"^worker-(\d+)\.json$")
+_MULTIPROC_FLUSH_INTERVAL_SEC = 1.0
 _SAFE_EXTRA_FIELDS = (
     "request_id",
     "method",
@@ -20,6 +26,15 @@ _SAFE_EXTRA_FIELDS = (
     "duration_ms",
     "client_ip",
 )
+
+_MetricsSnapshot = tuple[
+    dict[tuple[str, str, int], int],
+    dict[tuple[str, str], float],
+    dict[tuple[str, str], int],
+    int,
+    dict[str, int],
+    int,
+]
 
 
 def resolve_request_id(raw_header: str | None) -> str:
@@ -44,6 +59,98 @@ def normalize_path_bucket(path: str) -> str:
     return "/".join(parts) or "/"
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _serialize_snapshot(snap: _MetricsSnapshot) -> dict[str, object]:
+    reqs, dur_sum, dur_count, rate_limited, deliveries, syslog_dropped = snap
+    return {
+        "http_requests": [[m, p, c, v] for (m, p, c), v in reqs.items()],
+        "duration_sum": [[m, p, v] for (m, p), v in dur_sum.items()],
+        "duration_count": [[m, p, v] for (m, p), v in dur_count.items()],
+        "rate_limited_total": rate_limited,
+        "webhook_deliveries": deliveries,
+        "syslog_dropped_total": syslog_dropped,
+    }
+
+
+def _as_int(value: object) -> int:
+    return int(value) if isinstance(value, (int, float, str)) else 0
+
+
+def _as_float(value: object) -> float:
+    return float(value) if isinstance(value, (int, float, str)) else 0.0
+
+
+def _merge_http_requests(
+    items: object,
+    reqs: dict[tuple[str, str, int], int],
+) -> None:
+    if not isinstance(items, list):
+        return
+    for row in items:
+        if isinstance(row, list) and len(row) == 4:
+            key = (str(row[0]), str(row[1]), _as_int(row[2]))
+            reqs[key] = reqs.get(key, 0) + _as_int(row[3])
+
+
+def _merge_duration_sum(
+    items: object,
+    dur_sum: dict[tuple[str, str], float],
+) -> None:
+    if not isinstance(items, list):
+        return
+    for row in items:
+        if isinstance(row, list) and len(row) == 3:
+            key = (str(row[0]), str(row[1]))
+            dur_sum[key] = dur_sum.get(key, 0.0) + _as_float(row[2])
+
+
+def _merge_duration_count(
+    items: object,
+    dur_count: dict[tuple[str, str], int],
+) -> None:
+    if not isinstance(items, list):
+        return
+    for row in items:
+        if isinstance(row, list) and len(row) == 3:
+            key = (str(row[0]), str(row[1]))
+            dur_count[key] = dur_count.get(key, 0) + _as_int(row[2])
+
+
+def _merge_deliveries(
+    mapping: object,
+    deliveries: dict[str, int],
+) -> None:
+    if not isinstance(mapping, dict):
+        return
+    for status_k, val in mapping.items():
+        deliveries[str(status_k)] = deliveries.get(str(status_k), 0) + _as_int(val)
+
+
+def _merge_worker_payload(
+    raw: dict[str, object],
+    reqs: dict[tuple[str, str, int], int],
+    dur_sum: dict[tuple[str, str], float],
+    dur_count: dict[tuple[str, str], int],
+    deliveries: dict[str, int],
+) -> tuple[int, int]:
+    _merge_http_requests(raw.get("http_requests"), reqs)
+    _merge_duration_sum(raw.get("duration_sum"), dur_sum)
+    _merge_duration_count(raw.get("duration_count"), dur_count)
+    _merge_deliveries(raw.get("webhook_deliveries"), deliveries)
+    return _as_int(raw.get("rate_limited_total", 0)), _as_int(raw.get("syslog_dropped_total", 0))
+
+
 class JsonLogFormatter(logging.Formatter):
     """Render single-line structured JSON log records safe against log forging."""
 
@@ -62,15 +169,18 @@ class JsonLogFormatter(logging.Formatter):
 
 
 class MetricsRegistry:
-    """Thread-safe in-process Prometheus exposition metrics collector."""
+    """Thread-safe Prometheus collector with optional multi-worker directory aggregation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, multiproc_dir: str = "") -> None:
         self._lock = threading.Lock()
         self._http_requests: dict[tuple[str, str, int], int] = {}
         self._duration_sum: dict[tuple[str, str], float] = {}
         self._duration_count: dict[tuple[str, str], int] = {}
         self._rate_limited_total = 0
         self._webhook_deliveries: dict[str, int] = {}
+        self._multiproc_dir = Path(multiproc_dir.strip()) if multiproc_dir.strip() else None
+        self._last_flush_monotonic = 0.0
+        self._pid = os.getpid()
 
     def record_request(
         self,
@@ -91,26 +201,21 @@ class MetricsRegistry:
                 0.0, duration_seconds
             )
             self._duration_count[dur_key] = self._duration_count.get(dur_key, 0) + 1
+        self._maybe_flush_multiproc(force=False)
 
     def inc_rate_limited(self) -> None:
         """Increment rejected rate-limit request counter."""
         with self._lock:
             self._rate_limited_total += 1
+        self._maybe_flush_multiproc(force=False)
 
     def inc_webhook_delivery(self, status: str) -> None:
         """Increment outbound webhook delivery outcome counter."""
         with self._lock:
             self._webhook_deliveries[status] = self._webhook_deliveries.get(status, 0) + 1
+        self._maybe_flush_multiproc(force=False)
 
-    def _snapshot(
-        self,
-    ) -> tuple[
-        dict[tuple[str, str, int], int],
-        dict[tuple[str, str], float],
-        dict[tuple[str, str], int],
-        int,
-        dict[str, int],
-    ]:
+    def _snapshot(self) -> _MetricsSnapshot:
         with self._lock:
             return (
                 dict(self._http_requests),
@@ -118,7 +223,76 @@ class MetricsRegistry:
                 dict(self._duration_count),
                 self._rate_limited_total,
                 dict(self._webhook_deliveries),
+                get_syslog_dropped_count(),
             )
+
+    def _maybe_flush_multiproc(self, *, force: bool) -> None:
+        if self._multiproc_dir is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_flush_monotonic) < _MULTIPROC_FLUSH_INTERVAL_SEC:
+            return
+        self._last_flush_monotonic = now
+        self._write_worker_snapshot()
+
+    def _write_worker_snapshot(self) -> None:
+        if self._multiproc_dir is None:
+            return
+        try:
+            self._multiproc_dir.mkdir(parents=True, exist_ok=True)
+            data = json.dumps(_serialize_snapshot(self._snapshot()), separators=(",", ":"))
+            tmp_path = self._multiproc_dir / f".worker-{self._pid}.tmp"
+            final_path = self._multiproc_dir / f"worker-{self._pid}.json"
+            tmp_path.write_text(data, encoding="utf-8")
+            os.replace(tmp_path, final_path)
+        except OSError:
+            return
+
+    def cleanup_worker_file(self) -> None:
+        """Remove this worker's multiproc metrics file on graceful shutdown."""
+        if self._multiproc_dir is None:
+            return
+        try:
+            (self._multiproc_dir / f"worker-{self._pid}.json").unlink(missing_ok=True)
+        except OSError:
+            return
+
+    @staticmethod
+    def _load_json_dict(path: Path) -> dict[str, object] | None:
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _read_active_worker_file(self, path: Path) -> dict[str, object] | None:
+        match = _WORKER_FILE_RE.match(path.name)
+        if not match:
+            return None
+        pid = int(match.group(1))
+        if pid != self._pid and not _is_pid_alive(pid):
+            path.unlink(missing_ok=True)
+            return None
+        return self._load_json_dict(path)
+
+    def _aggregate_multiproc_snapshot(self) -> _MetricsSnapshot:
+        if self._multiproc_dir is None:
+            return self._snapshot()
+        self._write_worker_snapshot()
+        reqs: dict[tuple[str, str, int], int] = {}
+        dur_sum: dict[tuple[str, str], float] = {}
+        dur_count: dict[tuple[str, str], int] = {}
+        deliveries: dict[str, int] = {}
+        rate_limited = 0
+        syslog_dropped = 0
+        for entry in sorted(self._multiproc_dir.glob("worker-*.json")):
+            payload = self._read_active_worker_file(entry)
+            if payload is None:
+                continue
+            rl_inc, sd_inc = _merge_worker_payload(payload, reqs, dur_sum, dur_count, deliveries)
+            rate_limited += rl_inc
+            syslog_dropped += sd_inc
+        return reqs, dur_sum, dur_count, rate_limited, deliveries, syslog_dropped
 
     @staticmethod
     def _append_http_metrics(
@@ -157,7 +331,9 @@ class MetricsRegistry:
 
     def render_prometheus(self, db_gauges: dict[str, int]) -> str:
         """Render HTTP, rate-limit, webhook, and fleet DB gauges in Prometheus 0.0.4."""
-        reqs, dur_sum, dur_count, rate_limited, deliveries = self._snapshot()
+        reqs, dur_sum, dur_count, rate_limited, deliveries, syslog_dropped = (
+            self._aggregate_multiproc_snapshot()
+        )
         lines: list[str] = []
         self._append_http_metrics(lines, reqs, dur_sum, dur_count)
         lines.extend([
@@ -166,7 +342,7 @@ class MetricsRegistry:
             f"hostgrid_auth_rate_limited_total {rate_limited}",
             "# HELP hostgrid_syslog_dropped_total Total Syslog SIEM events dropped on queue full.",
             "# TYPE hostgrid_syslog_dropped_total counter",
-            f"hostgrid_syslog_dropped_total {get_syslog_dropped_count()}",
+            f"hostgrid_syslog_dropped_total {syslog_dropped}",
             "# HELP hostgrid_webhook_deliveries_total Outbound alert webhook deliveries.",
             "# TYPE hostgrid_webhook_deliveries_total counter",
         ])

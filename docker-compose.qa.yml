@@ -83,6 +83,11 @@ services:
       HOSTGRID_BUNDLES_DIR: /tmp/hostgrid-bundles
       HOSTGRID_CVE_CACHE_DIR: /tmp/hostgrid-cve-cache
       HOSTGRID_CORS_ORIGINS: "http://web:8080,http://127.0.0.1:8080,http://localhost:5173"
+      HOSTGRID_AUTH_RATE_LIMIT_PER_MIN: "${HOSTGRID_AUTH_RATE_LIMIT_PER_MIN:-20}"
+      HOSTGRID_RATE_LIMIT_BACKEND: "${HOSTGRID_RATE_LIMIT_BACKEND:-memory}"
+      HOSTGRID_ENABLE_EMBEDDED_WORKER: "${HOSTGRID_ENABLE_EMBEDDED_WORKER:-true}"
+      HOSTGRID_UVICORN_WORKERS: "${HOSTGRID_UVICORN_WORKERS:-1}"
+      HOSTGRID_METRICS_MULTIPROC_DIR: "${HOSTGRID_METRICS_MULTIPROC_DIR:-}"
       PYTHONPATH: /tmp/srv_qa
     depends_on:
       uv-cache-init:
@@ -106,14 +111,14 @@ services:
       - -eu
       - -c
       - |
-        mkdir -p /tmp/srv_qa /tmp/hostgrid-bundles /tmp/hostgrid-cve-cache
+        mkdir -p /tmp/srv_qa /tmp/hostgrid-bundles /tmp/hostgrid-cve-cache /tmp/hostgrid-metrics
         cp /app/server/pyproject.toml /app/server/uv.lock /app/server/alembic.ini /tmp/srv_qa/
         cp -r /app/server/app /app/server/alembic /tmp/srv_qa/
         cd /tmp/srv_qa
         uv sync --frozen --no-dev --no-install-project -q
         /tmp/qa-venv/bin/alembic upgrade head
         eval "$$(/tmp/qa-venv/bin/python -c 'import base64; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat; k=Ed25519PrivateKey.generate(); print("export HOSTGRID_BUNDLE_SIGNING_PRIVKEY_B64=" + base64.b64encode(k.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())).decode()); print("export HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64=" + base64.b64encode(k.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode())')"
-        exec /tmp/qa-venv/bin/uvicorn app.main:get_asgi_app --factory --host 0.0.0.0 --port 8000
+        exec /tmp/qa-venv/bin/uvicorn app.main:get_asgi_app --factory --host 0.0.0.0 --port 8000 --workers "${HOSTGRID_UVICORN_WORKERS:-1}"
 
   web:
     build:
@@ -265,6 +270,39 @@ services:
       api:
         condition: service_healthy
     command: ["run", "/scripts/smoke.k6.js"]
+
+  k6-fleet:
+    image: grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+    hostname: hostgrid_qa_k6_fleet
+    pull_policy: if_not_present
+    mem_limit: 512m
+    restart: "no"
+    cpus: "${QA_CPU_LIMIT:-2.0}"
+    pids_limit: 256
+    user: "${QA_UID:-1000}:${QA_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    profiles:
+      - load-fleet
+    environment:
+      HOME: /tmp
+      API_BASE_URL: "${API_BASE_URL:-http://api:8000}"
+      HOSTGRID_QA_ADMIN_USER: "qa_admin"
+      HOSTGRID_QA_ADMIN_PASS: "placeholder-qa-admin-pass-2026!"
+      HOSTGRID_FLEET_VUS: "${HOSTGRID_FLEET_VUS:-20}"
+      HOSTGRID_FLEET_DURATION: "${HOSTGRID_FLEET_DURATION:-25s}"
+      HOSTGRID_FLEET_PACKAGES: "${HOSTGRID_FLEET_PACKAGES:-250}"
+    volumes:
+      - ./tests/load:/scripts:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["run", "/scripts/fleet_ingestion.k6.js"]
 
   prometheus:
     image: prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3

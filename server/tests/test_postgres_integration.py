@@ -27,6 +27,7 @@ from app.db.models import User
 from app.db.schema import init_schema
 from app.main import create_app
 from app.services.eol.detector import seed_eol_catalog
+from app.services.rate_limit_store import PostgresRateLimiter, prune_stale_rate_limit_hits
 from app.services.worm import append_audit_log, verify_audit_chain
 from tests.conftest import FIXTURES_DIR, login_as
 
@@ -55,8 +56,10 @@ EXPECTED_TABLES = {
     "alert_deliveries",
     "background_jobs",
     "webhook_outbox",
+    "rate_limit_hits",
 }
-REVISION_0005_TABLES = EXPECTED_TABLES - {"background_jobs", "webhook_outbox"}
+REVISION_0007_TABLES = EXPECTED_TABLES - {"rate_limit_hits"}
+REVISION_0005_TABLES = REVISION_0007_TABLES - {"background_jobs", "webhook_outbox"}
 BASE_TABLES = REVISION_0005_TABLES - {
     "revoked_tokens",
     "mfa_challenges",
@@ -149,9 +152,19 @@ def test_postgres_alembic_upgrade_downgrade_cycle(monkeypatch: pytest.MonkeyPatc
     assert REVISION_0005_TABLES.issubset(tables_0005)
     assert "background_jobs" not in tables_0005
 
+    command.upgrade(cfg, "0007_v030_outbox_and_jobs")
+    tables_0007 = asyncio.run(_fetch_public_tables(pg_url))
+    assert REVISION_0007_TABLES.issubset(tables_0007)
+    assert "rate_limit_hits" not in tables_0007
+
     command.upgrade(cfg, "head")
     tables_head = asyncio.run(_fetch_public_tables(pg_url))
     assert EXPECTED_TABLES.issubset(tables_head)
+
+    command.downgrade(cfg, "0007_v030_outbox_and_jobs")
+    tables_back_7 = asyncio.run(_fetch_public_tables(pg_url))
+    assert REVISION_0007_TABLES.issubset(tables_back_7)
+    assert "rate_limit_hits" not in tables_back_7
 
     command.downgrade(cfg, "0006_v020_stig_worm_lifecycle")
     tables_0006 = asyncio.run(_fetch_public_tables(pg_url))
@@ -839,3 +852,47 @@ def test_postgres_full_api_patching_and_idempotency(
     monkeypatch.setenv("DATABASE_URL", pg_url)
     command.upgrade(_alembic_config(), "head")
     asyncio.run(_run_pg_full_api_flow(pg_url, tmp_path, ed25519_keys))
+
+
+async def _verify_pg_unlogged_rate_limiter(pg_url: str) -> None:
+    engine, session_factory = create_engine_and_sessionmaker(pg_url)
+    try:
+        await _truncate_all_tables(engine)
+        async with engine.connect() as conn:
+            relpersistence: object = (
+                await conn.execute(
+                    text(
+                        "SELECT relpersistence::text FROM pg_class "
+                        "WHERE relname = 'rate_limit_hits'"
+                    )
+                )
+            ).scalar_one()
+        assert str(relpersistence) == "u"
+
+        limiter = PostgresRateLimiter(session_factory, max_requests=4, window_seconds=60)
+        results = await asyncio.gather(
+            *[limiter.check("10.20.30.40:/api/v1/auth/login") for _ in range(10)]
+        )
+        allowed_count = sum(1 for allowed, _ in results if allowed)
+        blocked_count = sum(1 for allowed, retry in results if not allowed and retry >= 1)
+        assert allowed_count == 4
+        assert blocked_count == 6
+
+        async with session_factory() as session:
+            pruned = await prune_stale_rate_limit_hits(
+                session,
+                now=datetime.now(UTC).replace(year=2099),
+                older_than_seconds=60,
+            )
+            await session.commit()
+        assert pruned == 4
+    finally:
+        await engine.dispose()
+
+
+def test_postgres_rate_limit_unlogged_and_concurrent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PG17 rate_limit_hits is UNLOGGED and atomic under concurrent advisory locks."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_unlogged_rate_limiter(pg_url))

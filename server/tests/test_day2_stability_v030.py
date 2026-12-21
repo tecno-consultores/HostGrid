@@ -657,14 +657,26 @@ async def test_lifespan_embedded_worker_batched_rescan_and_error_branches(
 
     assert _resolve_retention_windows(None) == (90, 5, 90, 7)
 
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'dev_lifespan.db'}"
+    jwt_secret = secrets.token_hex(32)
     dev_settings = Settings(
         HOSTGRID_ENV="development",
-        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
-        DATABASE_URL=f"sqlite+aiosqlite:///{tmp_path / 'dev_lifespan.db'}",
+        HOSTGRID_JWT_SECRET=jwt_secret,
+        DATABASE_URL=db_url,
         HOSTGRID_ENABLE_EMBEDDED_WORKER=True,
-        HOSTGRID_WORKER_POLL_INTERVAL_SEC=0.2,
+        HOSTGRID_WORKER_POLL_INTERVAL_SEC=30.0,
     )
-    app = create_app(dev_settings)
+    embedded_app = create_app(dev_settings)
+    async with embedded_app.router.lifespan_context(embedded_app):
+        await asyncio.sleep(0)
+
+    manual_settings = Settings(
+        HOSTGRID_ENV="development",
+        HOSTGRID_JWT_SECRET=jwt_secret,
+        DATABASE_URL=db_url,
+        HOSTGRID_ENABLE_EMBEDDED_WORKER=False,
+    )
+    app = create_app(manual_settings)
     async with app.router.lifespan_context(app):
         async with app.state.session_factory() as session:
             assert await _delete_snapshot_batch(session, []) == 0

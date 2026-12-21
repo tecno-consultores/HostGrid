@@ -575,3 +575,16 @@ class WebhookOutbox(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )
+
+
+class RateLimitHit(Base):
+    """UNLOGGED sliding-window hit row for shared multi-worker PostgreSQL rate limiting."""
+
+    __tablename__ = "rate_limit_hits"
+    __table_args__ = (Index("ix_rate_limit_hits_bucket_hit_at", "bucket_key", "hit_at"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    bucket_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    hit_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )

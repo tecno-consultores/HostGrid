@@ -114,6 +114,14 @@ class Settings(BaseSettings):
         ge=1,
         le=1000,
     )
+    hostgrid_rate_limit_backend: Literal["memory", "postgres"] = Field(
+        default="memory",
+        alias="HOSTGRID_RATE_LIMIT_BACKEND",
+    )
+    hostgrid_metrics_multiproc_dir: str = Field(
+        default="",
+        alias="HOSTGRID_METRICS_MULTIPROC_DIR",
+    )
     hostgrid_trust_proxy_headers: bool = Field(
         default=False,
         alias="HOSTGRID_TRUST_PROXY_HEADERS",

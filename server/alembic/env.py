@@ -1,4 +1,5 @@
-"""Alembic async environment configuration for HostGrid."""
+# SPDX-License-Identifier: GPL-3.0-only
+"""Alembic async environment configuration with PostgreSQL advisory migration lock."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.db import models as _models  # noqa: F401
 from app.db.base import Base
+from app.db.migration_lock import run_with_pg_migration_lock
 
 config = context.config
 if config.config_file_name is not None:
@@ -38,10 +40,14 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    """Execute migration commands against an active DB connection."""
-    context.configure(connection=connection, target_metadata=target_metadata)
-    with context.begin_transaction():
-        context.run_migrations()
+    """Execute migration commands serialized via pg_advisory_lock on PostgreSQL."""
+
+    def _run() -> None:
+        context.configure(connection=connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+
+    run_with_pg_migration_lock(connection, _run)
 
 
 async def run_async_migrations() -> None:

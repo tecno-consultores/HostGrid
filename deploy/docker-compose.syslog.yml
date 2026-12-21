@@ -17,6 +17,8 @@ services:
     logging: *hostgrid-syslog
   server:
     logging: *hostgrid-syslog
+  worker:
+    logging: *hostgrid-syslog
   web:
     logging: *hostgrid-syslog
   relay:

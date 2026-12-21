@@ -11,6 +11,7 @@
 | **Gobernanza QA-11X** | Tier `enterprise`, FINOS CALM, ADRs, lockfiles congelados, BATS, pirámide QA Docker y tag `v0.1.0` | Alta | ✅ Completado | `100%` |
 | **Hito 7** | Release `v0.2.0`: DISA STIG V6R5, Syslog RFC 5424, Parcheo `zypper`/Rollback, Paridad 100% UI y E2E Real | Alta | ✅ Completado | `100%` |
 | **Hito 8** | Estabilidad Día 2 (`0007`): Retención BD, Outbox/Jobs PG17 `SKIP LOCKED`, Syslog Post-Commit TLS 1.3 y Parcheo Real Debian | Alta | ✅ Completado | `100%` |
+| **Hito 9** | Escala Multi-Worker / HA (`0008`): Lock Alembic PG, Rate Limit `UNLOGGED`, Métricas Multiproc, Worker Dedicado y Carga k6 de Flota | Alta | ✅ Completado | `100%` |
 
 ## ✅ Fase 0–1: MVP Offline-First
 - [x] Estructura del monorepo, `ARCHITECTURE.md`, `SPEC.md`, `Makefile` dockerizado y Compose endurecido.
@@ -55,3 +56,8 @@
 - [x] Migración Alembic `0007_v030_outbox_and_jobs`: tablas `background_jobs` y `webhook_outbox` (`FOR UPDATE SKIP LOCKED`), índice `ix_snapshots_host_ingested_at`, retención automática por lotes con simulación `dry_run`, worker embebido + `python -m app.worker` y rescan CVE asíncrono (`202 Accepted` + `/api/v1/ops/jobs*`).
 - [x] Syslog SIEM post-commit vía hooks SQLAlchemy (`after_commit`/`after_rollback`) con soporte TLS 1.3 RFC 5425 y métrica `hostgrid_syslog_dropped_total`.
 - [x] Prefetch activo de rollback offline en `hostgrid-agent`, indicador `rollback_coverage` y suite real `make test-patching-real` (`apt-get`/`dpkg` sin wrappers sintéticos en Debian efímero), junto con ampliación de cobertura Go, BATS, Karate BDD y `Mutmut`.
+
+## ✅ Hito 9: Preparación Multi-Worker / HA y Carga Realista de Flota (`Pre-v0.3.0`)
+- [x] Migración Alembic `0008_v030_pg_rate_limit`: tabla PostgreSQL `UNLOGGED` `rate_limit_hits` + `PostgresRateLimiter` con `pg_advisory_xact_lock` (`HOSTGRID_RATE_LIMIT_BACKEND=memory|postgres`) sin dependencias externas de caché.
+- [x] Serialización de migraciones (`pg_advisory_lock` en `server/alembic/env.py`) y bootstrap multi-worker (`pg_advisory_xact_lock` en `server/app/main.py`), más agregación Prometheus multi-worker (`HOSTGRID_METRICS_MULTIPROC_DIR`).
+- [x] Entrypoint multi-worker (`HOSTGRID_UVICORN_WORKERS`, `HOSTGRID_RUN_MIGRATIONS`, `--dry-run`), servicio dedicado `worker` (`--profile worker` + `--healthcheck`) en `deploy/docker-compose.yml` y suite de carga concurrente de flota `make qa-perf-fleet` (`20` agentes × `250` paquetes contra 2 workers + PG17).

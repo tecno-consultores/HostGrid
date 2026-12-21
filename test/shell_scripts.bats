@@ -602,3 +602,69 @@ EOF
   [[ "$output" == *"HOSTGRID_REAL_DEB_TEST=1"* ]]
   rm -rf "$tmpdir"
 }
+
+@test "server/docker-entrypoint.sh --dry-run enforces multi-worker, migrations, TLS, and worker compose profile" {
+  # Strict POSIX /bin/sh verification
+  run env -u HOSTGRID_TLS_CERTFILE -u HOSTGRID_TLS_KEYFILE -u HOSTGRID_TLS_CA_CERTS \
+    -u HOSTGRID_RUN_MIGRATIONS -u HOSTGRID_UVICORN_WORKERS -u HOSTGRID_METRICS_MULTIPROC_DIR \
+    -u HOSTGRID_ENABLE_EMBEDDED_WORKER \
+    sh server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"MIGRATIONS=true"* ]]
+  [[ "$output" == *"EMBEDDED_WORKER=true"* ]]
+  [[ "$output" == *"--port 8000 --workers 1"* ]]
+
+  # kcov-instrumented branch verification across multi-worker, TLS/mTLS, and validation paths
+  run env HOSTGRID_RUN_MIGRATIONS=false HOSTGRID_UVICORN_WORKERS=3 \
+    HOSTGRID_ENABLE_EMBEDDED_WORKER=true \
+    bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"MIGRATIONS=false"* ]]
+  [[ "$output" == *"EMBEDDED_WORKER=false"* ]]
+  [[ "$output" == *"METRICS_MULTIPROC_DIR=/tmp/hostgrid-metrics"* ]]
+  [[ "$output" == *"--port 8000 --workers 3"* ]]
+
+  run env HOSTGRID_TLS_CERTFILE=/etc/certs/s.pem HOSTGRID_TLS_KEYFILE=/etc/certs/s.key \
+    HOSTGRID_TLS_CA_CERTS=/etc/certs/ca.pem \
+    bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--port 8443 --workers 1 --ssl-certfile /etc/certs/s.pem --ssl-keyfile /etc/certs/s.key --ssl-ca-certs /etc/certs/ca.pem --ssl-cert-reqs 2"* ]]
+
+  run env HOSTGRID_UVICORN_WORKERS=0 bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+
+  run env HOSTGRID_UVICORN_WORKERS=abc bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+
+  run env HOSTGRID_RUN_MIGRATIONS=maybe bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+
+  run bash server/docker-entrypoint.sh --invalid-flag
+  [ "$status" -eq 2 ]
+
+  run env -u HOSTGRID_TLS_KEYFILE HOSTGRID_TLS_CERTFILE=/etc/certs/s.pem bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+
+  run env -u HOSTGRID_TLS_CERTFILE HOSTGRID_TLS_KEYFILE=/etc/certs/s.key bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+
+  run env -u HOSTGRID_TLS_CERTFILE -u HOSTGRID_TLS_KEYFILE HOSTGRID_TLS_CA_CERTS=/etc/certs/ca.pem bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+
+  tmpdir="$(mktemp -d /tmp/hostgrid-ep-test.XXXXXX)"
+  printf '#!/bin/sh\nprintf "STUB_ALEMBIC %%s\\n" "$*"\n' > "$tmpdir/alembic"
+  printf '#!/bin/sh\nprintf "STUB_UVICORN %%s\\n" "$*"\n' > "$tmpdir/uvicorn"
+  chmod 0755 "$tmpdir/alembic" "$tmpdir/uvicorn"
+  run env PATH="$tmpdir:$PATH" HOSTGRID_METRICS_MULTIPROC_DIR="$tmpdir/metrics" \
+    HOSTGRID_RUN_MIGRATIONS=true HOSTGRID_UVICORN_WORKERS=1 \
+    bash server/docker-entrypoint.sh
+  [ "$status" -eq 0 ]
+  [ -d "$tmpdir/metrics" ]
+  [[ "$output" == *"STUB_ALEMBIC upgrade head"* ]]
+  [[ "$output" == *"STUB_UVICORN app.main:get_asgi_app"* ]]
+  rm -rf "$tmpdir"
+
+  grep -Fq 'HOSTGRID_RATE_LIMIT_BACKEND' deploy/docker-compose.yml
+  grep -Fq 'HOSTGRID_UVICORN_WORKERS' deploy/docker-compose.yml
+  grep -Fq -- '- worker' deploy/docker-compose.yml
+}

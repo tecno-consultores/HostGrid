@@ -73,13 +73,14 @@ cache_dir = "/tmp/pytest_cache"
 markers = [
     "postgres: real PostgreSQL 17 integration tests requiring HOSTGRID_PG_TEST_URL",
 ]
-addopts = "--import-mode=importlib --strict-markers --cov=app --cov-report=term-missing --cov-fail-under=95"
+addopts = "--import-mode=importlib --strict-markers --cov=app --cov=alembic --cov-report=term-missing --cov-fail-under=95"
 
 [tool.coverage.run]
 data_file = "/tmp/.coverage"
 branch = true
 concurrency = ["greenlet", "thread"]
-source = ["app"]
+source = ["app", "alembic"]
+omit = ["alembic/versions/*"]
 
 [tool.mutmut]
 source_paths = ["app"]

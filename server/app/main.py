@@ -27,6 +27,7 @@ from app.services.auth_service import ensure_bootstrap_admin
 from app.services.eol.detector import seed_eol_catalog
 from app.services.jobs_service import run_worker_loop
 from app.services.ops_service import collect_db_metrics_gauges
+from app.services.rate_limit_store import PostgresRateLimiter
 
 _PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
@@ -77,15 +78,19 @@ def _apply_security_headers(request: Request, response: Response) -> None:
         )
 
 
-def _check_auth_rate_limit(
+async def _check_auth_rate_limit(
     request: Request,
     client_ip: str,
     request_id: str,
 ) -> JSONResponse | None:
     if request.method.upper() != "POST" or request.url.path not in _RATE_LIMITED_PATHS:
         return None
-    limiter: SlidingWindowRateLimiter = request.app.state.rate_limiter
-    allowed, retry_after = limiter.check(f"{client_ip}:{request.url.path}")
+    limiter: SlidingWindowRateLimiter | PostgresRateLimiter = request.app.state.rate_limiter
+    key = f"{client_ip}:{request.url.path}"
+    if isinstance(limiter, PostgresRateLimiter):
+        allowed, retry_after = await limiter.check(key)
+    else:
+        allowed, retry_after = limiter.check(key)
     if allowed:
         return None
     metrics: MetricsRegistry = request.app.state.metrics
@@ -152,7 +157,7 @@ def _register_observability_middleware(app: FastAPI) -> None:
         client_ip = extract_client_ip(
             request, trust_proxy_headers=settings.hostgrid_trust_proxy_headers
         )
-        blocked = _check_auth_rate_limit(request, client_ip, request_id)
+        blocked = await _check_auth_rate_limit(request, client_ip, request_id)
         response = blocked if blocked is not None else await call_next(request)
         response.headers.setdefault("X-Request-ID", request_id)
         _record_access_event(
@@ -220,6 +225,33 @@ def _register_system_routes(app: FastAPI, resolved_settings: Settings) -> None:
         )
 
 
+def _build_rate_limiter(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> SlidingWindowRateLimiter | PostgresRateLimiter:
+    if settings.hostgrid_rate_limit_backend == "postgres":
+        return PostgresRateLimiter(
+            session_factory,
+            max_requests=settings.hostgrid_auth_rate_limit_per_min,
+        )
+    return SlidingWindowRateLimiter(max_requests=settings.hostgrid_auth_rate_limit_per_min)
+
+
+async def _bootstrap_startup_state(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    """Serialize initial EOL seeding and bootstrap admin creation across multi-worker startups."""
+    async with session_factory() as session:
+        if session.get_bind().dialect.name == "postgresql":
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('hostgrid_app_bootstrap'))")
+            )
+        await seed_eol_catalog(session)
+        await ensure_bootstrap_admin(session, settings)
+        await session.commit()
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure a HostGrid FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -234,10 +266,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         if resolved_settings.database_url.startswith("sqlite"):
             await init_schema(engine)
-        async with session_factory() as session:
-            await seed_eol_catalog(session)
-            await session.commit()
-            await ensure_bootstrap_admin(session, resolved_settings)
+        await _bootstrap_startup_state(session_factory, resolved_settings)
         stop_event = asyncio.Event()
         worker_task: asyncio.Task[None] | None = None
         if (
@@ -261,6 +290,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 with suppress(asyncio.CancelledError):
                     await worker_task
             flush_syslog_sink(timeout=2.0)
+            application.state.metrics.cleanup_worker_file()
             await engine.dispose()
 
     is_prod = resolved_settings.hostgrid_env == "production"
@@ -275,10 +305,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = resolved_settings
     app.state.engine = engine
     app.state.session_factory = session_factory
-    app.state.rate_limiter = SlidingWindowRateLimiter(
-        max_requests=resolved_settings.hostgrid_auth_rate_limit_per_min
+    app.state.rate_limiter = _build_rate_limiter(resolved_settings, session_factory)
+    app.state.metrics = MetricsRegistry(
+        multiproc_dir=resolved_settings.hostgrid_metrics_multiproc_dir
     )
-    app.state.metrics = MetricsRegistry()
     app.state.webhook_transport = None
 
     _register_observability_middleware(app)
