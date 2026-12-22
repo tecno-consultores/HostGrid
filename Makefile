@@ -383,6 +383,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	docker compose --profile relay --profile worker -f "$(COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
 	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
+	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
 	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
@@ -390,6 +391,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" config --quiet
 	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
+	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
 	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
@@ -398,6 +400,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
 	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
+	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
 	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \

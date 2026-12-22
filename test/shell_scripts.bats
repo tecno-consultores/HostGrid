@@ -712,4 +712,6 @@ EOF
   grep -Fq '@sha256:' deploy/Dockerfile.packager
   grep -Fq 'db-migrate:' deploy/docker-compose.yml
   grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY' deploy/docker-compose.yml
+  grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY' deploy/docker-compose.integration.yml
+  grep -Fq -- '-v "$TMP_DIR:$TMP_DIR"' scripts/integration-e2e.sh
 }

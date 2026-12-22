@@ -57,17 +57,19 @@ docker run --rm --restart=no --init --network none --security-opt=no-new-privile
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -v "$ROOT_DIR:$ROOT_DIR" \
+    -v "$TMP_DIR:$TMP_DIR" \
     -w "$ROOT_DIR" \
     "$PY_IMAGE" sh "$ROOT_DIR/deploy/generate-pki.sh" \
     --out-dir "$PKI_DIR" --container-readable --force >/dev/null
 
 HOSTGRID_E2E_PG_PASSWORD=$(rand_hex 32)
 HOSTGRID_E2E_JWT_SECRET=$(rand_hex 32)
+HOSTGRID_E2E_AUDIT_HMAC_KEY=$(rand_hex 32)
 HOSTGRID_E2E_ADMIN_PASSWORD=$(rand_hex 24)
 HOSTGRID_E2E_VAULT_KEYRING_JSON=$(docker run --rm --restart=no --network none --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" "$PY_IMAGE" python3 -c 'import base64, json, secrets; print(json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")}))')
 HOSTGRID_E2E_ED25519_PUB_B64=$(cat "$PKI_DIR/ed25519/bundle-signing.pub.b64")
 HOSTGRID_E2E_ED25519_PRIV_B64=$(cat "$PKI_DIR/ed25519/bundle-signing.priv.b64")
-export HOSTGRID_E2E_PG_PASSWORD HOSTGRID_E2E_JWT_SECRET HOSTGRID_E2E_ADMIN_PASSWORD
+export HOSTGRID_E2E_PG_PASSWORD HOSTGRID_E2E_JWT_SECRET HOSTGRID_E2E_AUDIT_HMAC_KEY HOSTGRID_E2E_ADMIN_PASSWORD
 export HOSTGRID_E2E_VAULT_KEYRING_JSON HOSTGRID_E2E_ED25519_PUB_B64 HOSTGRID_E2E_ED25519_PRIV_B64
 export HOSTGRID_E2E_PKI_DIR="$PKI_DIR"
 
@@ -102,6 +104,7 @@ docker run --rm --restart=no --init --network none --security-opt=no-new-privile
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -v "$ROOT_DIR:$ROOT_DIR" \
+    -v "$TMP_DIR:$TMP_DIR" \
     -w "$ROOT_DIR" \
     "$PY_IMAGE" sh "$ROOT_DIR/tools-packaging/build_lynis_bundle.sh" \
     --source-dir "$LYNIS_SRC" \
