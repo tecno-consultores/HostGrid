@@ -384,6 +384,22 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_PKI_DIR=/tmp/ephemeral-pki \
 	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" config --quiet
+	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
+	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
+	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
+	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+	HOSTGRID_E2E_PKI_DIR=/tmp/ephemeral-pki \
+	HOSTGRID_SYSLOG_ADDRESS=udp://127.0.0.1:514 \
+	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
+	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
+	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
+	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
+	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+	HOSTGRID_E2E_PKI_DIR=/tmp/ephemeral-pki \
+	HOSTGRID_SYSLOG_ADDRESS=udp://127.0.0.1:514 \
+	docker compose --profile worker -f "$(INTEGRATION_COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
 	docker compose -f "$(QA_COMPOSE_FILE)" config --quiet
 	@echo "docker-compose.yml, docker-compose.syslog.yml, docker-compose.integration.yml y docker-compose.qa.yml válidos."
 
@@ -419,10 +435,10 @@ qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs
 
 qa-e2e-browser: ## Compuerta QA-11X L07 (Playwright Chromium real + @axe-core/playwright WCAG 2.2 AA)
-	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e down -v --remove-orphans' EXIT INT TERM; \
+	@trap 'rc=$$?; if [ "$$rc" -ne 0 ]; then docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e logs --tail=80 || true; fi; docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e down -v --remove-orphans; exit "$$rc"' EXIT INT TERM; \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e build web && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e up -d --wait --wait-timeout 120 web && \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e run --rm -T playwright
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e run --rm -T --no-deps playwright
 
 qa-mutation: ## Compuerta QA-11X L08 (mutación real Mutmut en server/ + Stryker en web/ con MSI >= 80%)
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \

@@ -44,7 +44,7 @@ docker run -d --rm \
 ready=0
 waited=0
 while [ "$waited" -lt 30 ]; do
-    if docker exec "$DB_NAME" pg_isready -U hostgrid -d hostgrid_test >/dev/null 2>&1; then
+    if docker exec "$DB_NAME" pg_isready -h 127.0.0.1 -U hostgrid -d hostgrid_test >/dev/null 2>&1; then
         ready=1
         break
     fi

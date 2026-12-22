@@ -47,10 +47,11 @@ services:
     tmpfs:
       - /var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U hostgrid_qa -d hostgrid_qa"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hostgrid_qa -d hostgrid_qa"]
       interval: 3s
       timeout: 3s
       retries: 10
+      start_period: 5s
 
   api:
     image: sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d

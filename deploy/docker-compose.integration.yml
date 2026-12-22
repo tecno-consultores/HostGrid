@@ -28,7 +28,7 @@ services:
     networks:
       - e2e_internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U hostgrid -d hostgrid_e2e"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hostgrid -d hostgrid_e2e"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -87,6 +87,47 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+      start_period: 10s
+
+  worker:
+    profiles:
+      - worker
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    restart: "no"
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["python3", "-m", "app.worker"]
+    environment:
+      HOSTGRID_ENV: production
+      HOSTGRID_JWT_SECRET: ${HOSTGRID_E2E_JWT_SECRET:?HOSTGRID_E2E_JWT_SECRET is required}
+      HOSTGRID_VAULT_ACTIVE_KID: k1
+      HOSTGRID_VAULT_KEYRING_JSON: ${HOSTGRID_E2E_VAULT_KEYRING_JSON:-}
+      DATABASE_URL: postgresql+asyncpg://hostgrid:${HOSTGRID_E2E_PG_PASSWORD:?HOSTGRID_E2E_PG_PASSWORD is required}@db:5432/hostgrid_e2e
+      HOSTGRID_SYSLOG_SIEM_URL: ${HOSTGRID_E2E_SYSLOG_SIEM_URL:-}
+    volumes:
+      - e2e_cve_cache:/var/lib/hostgrid/cve-cache
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - e2e_internal
+      - e2e_edge
+    healthcheck:
+      test: ["CMD", "python3", "-m", "app.worker", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
       start_period: 10s
 
   web:

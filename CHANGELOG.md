@@ -4,6 +4,9 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Corregido
+- **CI/CD GitHub Actions (`test-e2e-stack`, `HostGrid Release` y `qa-e2e-browser`)**: añadido el servicio endurecido `worker` bajo `profiles: [worker]` en `deploy/docker-compose.integration.yml` para restaurar la compatibilidad con el overlay `deploy/docker-compose.syslog.yml` (corrige `service "worker" has neither an image nor a build context specified`); ampliado `make validate-compose` y `test/shell_scripts.bats` para validar la combinación `integration + syslog` con y sin `--profile worker`; endurecidos los healthchecks `pg_isready -h 127.0.0.1` en `docker-compose.qa.yml`, `deploy/docker-compose.yml`, `deploy/docker-compose.integration.yml` y `scripts/test-postgres.sh` (eliminando la condición de carrera en socket Unix durante `initdb`); añadido `--no-deps` y volcado automático de logs en fallo en `make qa-e2e-browser`; y actualizado `actions/checkout` fijado por SHA-40 a `v7.0.1` (Node.js 24 nativo, manteniendo `persist-credentials: false`).
+
 ### Seguridad
 - **Imágenes base Docker sin CVEs (`0 HIGH/CRITICAL` en Trivy OCI)**: actualizados los digests fijados a `golang:1.27.5-alpine3.25` (mitiga `CVE-2026-97044`, `97048`, `97049`, `97050`, `97053`), `alpine:3.25.1`, `python:3.12.16-alpine3.25` y `nginx:1.30.9-alpine`, y añadido `apk upgrade --no-cache` en `server/Dockerfile` y `relay/Dockerfile` (mitiga `CVE-2026-124747` en `busybox`).
 

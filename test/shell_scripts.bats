@@ -669,3 +669,29 @@ EOF
   grep -Fq 'HOSTGRID_UVICORN_WORKERS' deploy/docker-compose.yml
   grep -Fq -- '- worker' deploy/docker-compose.yml
 }
+
+@test "deploy/docker-compose.syslog.yml services exist in both production and integration compose files and PG healthchecks target TCP" {
+  syslog_services=$(awk '/^services:/{in_s=1; next} in_s && /^[a-zA-Z0-9_-]+:/{exit} in_s && /^  [a-zA-Z0-9_-]+:/{sub(/^  /, ""); sub(/:.*/, ""); print}' deploy/docker-compose.syslog.yml)
+  [ -n "$syslog_services" ]
+  for svc in $syslog_services; do
+    grep -Eq "^  ${svc}:" deploy/docker-compose.yml
+    grep -Eq "^  ${svc}:" deploy/docker-compose.integration.yml
+  done
+
+  grep -Fq -- '-f "$(INTEGRATION_COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)"' Makefile
+  grep -Fq 'pg_isready -h 127.0.0.1' docker-compose.qa.yml
+  grep -Fq 'pg_isready -h 127.0.0.1' deploy/docker-compose.yml
+  grep -Fq 'pg_isready -h 127.0.0.1' deploy/docker-compose.integration.yml
+
+  tmpdir="$(mktemp -d /tmp/hostgrid-pgtest-stub.XXXXXX)"
+  cat > "$tmpdir/docker" <<EOF
+#!/bin/sh
+printf 'docker %s\n' "\$*" >> "$tmpdir/docker.log"
+exit 0
+EOF
+  chmod 0755 "$tmpdir/docker"
+  run env PATH="$tmpdir:$PATH" bash scripts/test-postgres.sh
+  [ "$status" -eq 0 ]
+  grep -Fq 'pg_isready -h 127.0.0.1 -U hostgrid -d hostgrid_test' "$tmpdir/docker.log"
+  rm -rf "$tmpdir"
+}
