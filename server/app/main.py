@@ -19,7 +19,11 @@ from app.api.v1 import api_v1_router
 from app.core.config import Settings, get_settings
 from app.core.errors import DomainError, build_problem_response, register_exception_handlers
 from app.core.observability import JsonLogFormatter, MetricsRegistry, resolve_request_id
-from app.core.rate_limit import SlidingWindowRateLimiter, extract_client_ip
+from app.core.rate_limit import (
+    SlidingWindowRateLimiter,
+    extract_client_ip,
+    is_trusted_proxy_peer,
+)
 from app.core.syslog_sink import configure_syslog_sink, flush_syslog_sink
 from app.db.base import create_engine_and_sessionmaker
 from app.db.schema import init_schema
@@ -54,9 +58,15 @@ def _configure_structured_logging() -> None:
     _ACCESS_LOGGER.propagate = False
 
 
-def _is_https_request(request: Request) -> bool:
+def _is_https_request(request: Request, settings: Settings | None = None) -> bool:
     if request.url.scheme == "https":
         return True
+    resolved = settings or getattr(request.app.state, "settings", None)
+    if resolved is None or not resolved.hostgrid_trust_proxy_headers:
+        return False
+    peer_ip = request.client.host if request.client is not None else ""
+    if not is_trusted_proxy_peer(peer_ip, resolved.trusted_proxy_networks):
+        return False
     forwarded_proto = request.headers.get("x-forwarded-proto", "")
     first_proto = forwarded_proto.split(",", 1)[0].strip().lower()
     return first_proto == "https"
@@ -155,7 +165,9 @@ def _register_observability_middleware(app: FastAPI) -> None:
         request.state.request_id = request_id
         settings: Settings = request.app.state.settings
         client_ip = extract_client_ip(
-            request, trust_proxy_headers=settings.hostgrid_trust_proxy_headers
+            request,
+            trust_proxy_headers=settings.hostgrid_trust_proxy_headers,
+            trusted_proxy_cidrs=settings.trusted_proxy_networks,
         )
         blocked = await _check_auth_rate_limit(request, client_ip, request_id)
         response = blocked if blocked is not None else await call_next(request)
@@ -252,6 +264,14 @@ async def _bootstrap_startup_state(
         await session.commit()
 
 
+def _log_embedded_worker_exit(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        _ACCESS_LOGGER.error("embedded_worker_crashed: %s", exc, exc_info=exc)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure a HostGrid FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -281,6 +301,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     metrics=application.state.metrics,
                 )
             )
+            worker_task.add_done_callback(_log_embedded_worker_exit)
         try:
             yield
         finally:
@@ -289,7 +310,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 worker_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker_task
-            flush_syslog_sink(timeout=2.0)
+            await asyncio.to_thread(flush_syslog_sink, 2.0)
             application.state.metrics.cleanup_worker_file()
             await engine.dispose()
 

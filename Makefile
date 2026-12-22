@@ -371,9 +371,13 @@ bundle-lynis: ## Empaqueta y firma Lynis portable en contenedor Docker (requiere
 
 validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, integration y qa
 	POSTGRES_PASSWORD=ephemeral_compose_validation_only \
+	HOSTGRID_APP_DB_PASSWORD=ephemeral_app_db_validation_only \
+	HOSTGRID_AUDIT_HMAC_KEY=ephemeral_audit_hmac_validation_key_0123456789 \
 	HOSTGRID_JWT_SECRET=ephemeral_compose_validation_secret_only \
 	docker compose --profile relay --profile worker -f "$(COMPOSE_FILE)" config --quiet
 	POSTGRES_PASSWORD=ephemeral_compose_validation_only \
+	HOSTGRID_APP_DB_PASSWORD=ephemeral_app_db_validation_only \
+	HOSTGRID_AUDIT_HMAC_KEY=ephemeral_audit_hmac_validation_key_0123456789 \
 	HOSTGRID_JWT_SECRET=ephemeral_compose_validation_secret_only \
 	HOSTGRID_SYSLOG_ADDRESS=udp://127.0.0.1:514 \
 	docker compose --profile relay --profile worker -f "$(COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
@@ -482,11 +486,10 @@ qa-perf-fleet: ## Compuerta QA-11X L10 (k6 carga concurrente de flota: 20 agente
 	docker compose -f "$(QA_COMPOSE_FILE)" --profile load-fleet up -d --wait --wait-timeout 90 api && \
 	docker compose -f "$(QA_COMPOSE_FILE)" --profile load-fleet run --rm -T --no-deps k6-fleet
 
-qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos Pumba + carga + verificación WORM)
+qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos socketless chaos-proxy + carga + verificación WORM)
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos down -v --remove-orphans' EXIT INT TERM; \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos up -d --wait --wait-timeout 90 api prometheus && \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T pumba && \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T k6-smoke && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos up -d --wait --wait-timeout 90 api prometheus chaos-proxy && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T -e API_BASE_URL=http://chaos-proxy:18080 k6-smoke && \
 	docker run $(DOCKER_HARDEN) --network host $(DOCKER_USER) -e HOME=/tmp "$(PY_IMAGE)" python3 -c 'import json, urllib.request; d=json.loads(urllib.request.urlopen("http://127.0.0.1:19090/api/v1/query?query=up%7Bjob%3D%22hostgrid_qa%22%7D", timeout=5).read()); assert d["status"]=="success" and d["data"]["result"] and d["data"]["result"][0]["value"][1]=="1", d; print("Prometheus scrape up==1 verified post-chaos")'
 
 qa-calm: ## Valida arquitectura FINOS CALM y controles obligatorios

@@ -44,8 +44,10 @@ def _computed_eol_status(entry: EolCatalog) -> Literal["supported", "approaching
         os_version=entry.os_version,
         standard_eol_date=entry.standard_eol_date,
     )
-    if evaluation.status in {"eol", "approaching_eol"}:
-        return evaluation.status  # type: ignore[return-value]
+    if evaluation.status == "eol":
+        return "eol"
+    if evaluation.status == "approaching_eol":
+        return "approaching_eol"
     return "supported"
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID
 
 from sqlalchemy import desc, func, select, update
@@ -33,6 +33,7 @@ from app.schemas.enrollment import (
     EnrollmentTokenCreateRequest,
     EnrollmentTokenListItem,
     EnrollmentTokenResponse,
+    EnvironmentType,
     HeartbeatRequest,
     HeartbeatResponse,
     HostCredentialRevokeRequest,
@@ -63,7 +64,10 @@ def _serialize_token_item(record: EnrollmentToken) -> EnrollmentTokenListItem:
     return EnrollmentTokenListItem(
         id=record.id,
         label=record.label,
-        environment=record.environment,  # type: ignore[arg-type]
+        environment=cast(
+            EnvironmentType,
+            record.environment,
+        ),
         created_by=record.created_by,
         expires_at=format_rfc3339(record.expires_at),
         used_at=format_rfc3339(record.used_at) if record.used_at is not None else None,

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import os
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,6 +22,12 @@ from app.schemas.host import AuditLogItem, AuditVerifyResponse
 GENESIS_HASH = "0" * 64
 
 
+def _resolve_audit_hmac_key(explicit_key: str | None = None) -> str:
+    if explicit_key is not None:
+        return explicit_key.strip()
+    return os.environ.get("HOSTGRID_AUDIT_HMAC_KEY", "").strip()
+
+
 def compute_audit_record_hash(
     *,
     seq_num: int,
@@ -29,8 +38,9 @@ def compute_audit_record_hash(
     resource_type: str,
     resource_id: str,
     details: dict[str, Any],
+    hmac_key: str | None = None,
 ) -> str:
-    """Compute deterministic SHA-256 hash for an audit log record."""
+    """Compute deterministic HMAC-SHA256 (or SHA-256 fallback) hash for an audit record."""
     payload = {
         "seq_num": seq_num,
         "prev_record_hash": prev_record_hash,
@@ -41,7 +51,11 @@ def compute_audit_record_hash(
         "resource_id": resource_id,
         "details": details,
     }
-    return sha256_hex(canonical_json_bytes(payload))
+    raw_bytes = canonical_json_bytes(payload)
+    resolved_key = _resolve_audit_hmac_key(hmac_key)
+    if resolved_key:
+        return hmac.new(resolved_key.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
+    return sha256_hex(raw_bytes)
 
 
 async def _acquire_worm_lock(session: AsyncSession) -> None:
@@ -153,7 +167,13 @@ async def append_audit_log(
     return entry
 
 
-def _is_record_valid(entry: AuditLog, expected_seq: int, expected_prev: str) -> bool:
+def _is_record_valid(
+    entry: AuditLog,
+    expected_seq: int,
+    expected_prev: str,
+    *,
+    hmac_key: str | None = None,
+) -> bool:
     if entry.seq_num != expected_seq or entry.prev_record_hash != expected_prev:
         return False
     expected_hash = compute_audit_record_hash(
@@ -165,16 +185,18 @@ def _is_record_valid(entry: AuditLog, expected_seq: int, expected_prev: str) -> 
         resource_type=entry.resource_type,
         resource_id=entry.resource_id,
         details=entry.details_json,
+        hmac_key=hmac_key,
     )
-    return entry.record_hash == expected_hash
+    return hmac.compare_digest(entry.record_hash, expected_hash)
 
 
 async def verify_audit_chain(
     session: AsyncSession,
     *,
     actor: ActorContext | None = None,
+    hmac_key: str | None = None,
 ) -> AuditVerifyResponse:
-    """Verify full monotonic sequence and SHA-256 chain integrity via streaming chunks."""
+    """Verify full monotonic sequence and HMAC/SHA-256 chain integrity via streaming chunks."""
     if actor is not None:
         require_roles(actor, ALL_USER_ROLES)
     stmt = select(AuditLog).order_by(AuditLog.seq_num.asc()).execution_options(yield_per=500)
@@ -192,7 +214,9 @@ async def verify_audit_chain(
         checked += 1
         last_seq = entry.seq_num
         last_hash = entry.record_hash
-        if broken_at is None and not _is_record_valid(entry, checked, expected_prev):
+        if broken_at is None and not _is_record_valid(
+            entry, checked, expected_prev, hmac_key=hmac_key
+        ):
             broken_at = entry.seq_num
         expected_prev = entry.record_hash
 

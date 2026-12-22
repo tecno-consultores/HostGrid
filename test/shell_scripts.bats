@@ -290,8 +290,8 @@ EOF
   ! grep -Fq "unsafe-inline" "$hdr_http"
   ! grep -Fq "unsafe-inline" "$conf_http"
   grep -Fq 'proxy_connect_timeout 5s;' "$conf_http"
-  grep -Fq 'proxy_send_timeout 120s;' "$conf_http"
-  grep -Fq 'proxy_read_timeout 120s;' "$conf_http"
+  grep -Fq 'proxy_send_timeout 180s;' "$conf_http"
+  grep -Fq 'proxy_read_timeout 180s;' "$conf_http"
   grep -Fq 'Cache-Control "no-cache"' "$conf_http"
   grep -Fq 'Cache-Control "public, max-age=31536000, immutable"' "$conf_http"
   grep -Fq "include $hdr_http;" "$conf_http"
@@ -618,6 +618,14 @@ EOF
   # kcov-instrumented branch verification across multi-worker, TLS/mTLS, and validation paths
   run env HOSTGRID_RUN_MIGRATIONS=false HOSTGRID_UVICORN_WORKERS=3 \
     HOSTGRID_ENABLE_EMBEDDED_WORKER=true \
+    HOSTGRID_RATE_LIMIT_BACKEND=memory \
+    bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"HOSTGRID_RATE_LIMIT_BACKEND=postgres"* ]]
+
+  run env HOSTGRID_RUN_MIGRATIONS=false HOSTGRID_UVICORN_WORKERS=3 \
+    HOSTGRID_ENABLE_EMBEDDED_WORKER=true \
+    HOSTGRID_RATE_LIMIT_BACKEND=postgres \
     bash server/docker-entrypoint.sh --dry-run
   [ "$status" -eq 0 ]
   [[ "$output" == *"MIGRATIONS=false"* ]]
@@ -694,4 +702,14 @@ EOF
   [ "$status" -eq 0 ]
   grep -Fq 'pg_isready -h 127.0.0.1 -U hostgrid -d hostgrid_test' "$tmpdir/docker.log"
   rm -rf "$tmpdir"
+}
+
+@test "Ola 0 hardening: zero docker.sock mounts, pinned Dockerfiles, and socketless chaos-proxy" {
+  ! grep -Fq '/var/run/docker.sock' docker-compose.qa.yml
+  ! grep -Fq '/var/run/docker.sock' scripts/make-in-docker.sh
+  grep -Fq 'chaos-proxy:' docker-compose.qa.yml
+  grep -Fq '@sha256:' deploy/Dockerfile.make
+  grep -Fq '@sha256:' deploy/Dockerfile.packager
+  grep -Fq 'db-migrate:' deploy/docker-compose.yml
+  grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY' deploy/docker-compose.yml
 }

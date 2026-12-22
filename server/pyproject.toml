@@ -89,6 +89,13 @@ only_mutate = [
     "app/services/normalizer/scoring.py",
     "app/core/rbac.py",
     "app/services/cve/versioning.py",
+    "app/core/rate_limit.py",
+    "app/services/worm.py",
+    "app/services/artifacts/tool_bundles.py",
+    "app/services/alerts_service.py",
+    "app/services/auth_service.py",
+    "app/services/mfa_service.py",
+    "app/core/vault.py",
 ]
 also_copy = ["tests"]
 pytest_add_cli_args = ["-o", "addopts=", "-q"]

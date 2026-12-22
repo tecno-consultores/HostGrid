@@ -349,24 +349,59 @@ services:
       api:
         condition: service_healthy
 
-  pumba:
-    image: gaiaadm/pumba:0.10.1@sha256:07f89803f5ce89d2ae0bf0b67d0fc3e094324626afd2e2402bcd9dc62ff409f5
-    hostname: hostgrid_qa_pumba
+  chaos-proxy:
+    image: sinfallas/base-node-ionic:26@sha256:6f47c02a88b79e8123ee461b2098fedc553ab253df81e13f9bb9a21e5a6b2a77
+    hostname: hostgrid_qa_chaos_proxy
     pull_policy: if_not_present
-    mem_limit: 512m
+    mem_limit: 256m
     restart: "no"
-    cpus: "${QA_CPU_LIMIT:-2.0}"
-    pids_limit: 256
+    cpus: "${QA_CPU_LIMIT:-1.0}"
+    pids_limit: 128
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32M,noexec,nosuid,nodev
     profiles:
       - chaos
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
     depends_on:
       api:
         condition: service_healthy
-    command: ["netem", "--tc-image", "gaiadocker/iproute2@sha256:d0cd5819fbeaf2e7501dcb223bb5bad4fda7c1e76ff9877baba6e559c70b6d1e", "--duration", "12s", "delay", "--time", "150", "--jitter", "30", "re2:.*[-_]api[-_][0-9]+$"]
+    environment:
+      CHAOS_UPSTREAM_HOST: api
+      CHAOS_UPSTREAM_PORT: "8000"
+      CHAOS_DELAY_MS: "${CHAOS_DELAY_MS:-150}"
+      CHAOS_JITTER_MS: "${CHAOS_JITTER_MS:-30}"
+      CHAOS_LISTEN_PORT: "18080"
+    entrypoint:
+      - node
+      - -e
+      - |
+        const http = require('node:http');
+        const host = process.env.CHAOS_UPSTREAM_HOST || 'api';
+        const port = Number(process.env.CHAOS_UPSTREAM_PORT || 8000);
+        const delayMs = Number(process.env.CHAOS_DELAY_MS || 150);
+        const jitterMs = Number(process.env.CHAOS_JITTER_MS || 30);
+        const listenPort = Number(process.env.CHAOS_LISTEN_PORT || 18080);
+        http.createServer((req, res) => {
+          const wait = delayMs + Math.floor(Math.random() * (jitterMs + 1));
+          setTimeout(() => {
+            const upstream = http.request({ host, port, method: req.method, path: req.url, headers: req.headers }, (upRes) => {
+              res.writeHead(upRes.statusCode || 502, upRes.headers);
+              upRes.pipe(res);
+            });
+            upstream.on('error', () => { res.writeHead(502); res.end('chaos_upstream_error'); });
+            req.pipe(upstream);
+          }, wait);
+        }).listen(listenPort, '0.0.0.0');
+    healthcheck:
+      test: ["CMD-SHELL", "node -e 'fetch(\"http://127.0.0.1:18080/healthz\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
 networks:
   default:

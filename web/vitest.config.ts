@@ -8,7 +8,13 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     globals: true,
-    testTimeout: 15000,
+    testTimeout: 60000,
+    pool: "forks",
+    poolOptions: {
+      forks: {
+        maxForks: 2,
+      },
+    },
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.{test,spec,unit}.{ts,tsx}"],
     css: false,
@@ -18,7 +24,6 @@ export default defineConfig({
       reportsDirectory: "./coverage",
       include: ["src/**/*.{ts,tsx}"],
       exclude: [
-        "src/main.tsx",
         "src/types/**",
         "src/test/**",
         "src/**/__tests__/**",

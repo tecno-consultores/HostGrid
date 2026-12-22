@@ -620,8 +620,10 @@ async def test_standalone_worker_entrypoint_wires_lifecycle(
         stop_event: asyncio.Event,
         metrics: object = None,
     ) -> None:
+        from app.core.observability import MetricsRegistry
+
         assert settings.hostgrid_env == "testing"
-        assert metrics is None
+        assert isinstance(metrics, MetricsRegistry)
         called.append("ran")
         stop_event.set()
 

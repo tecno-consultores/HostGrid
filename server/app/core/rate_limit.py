@@ -65,12 +65,44 @@ def _sanitize_ip_candidate(raw: str) -> str | None:
         return None
 
 
-def extract_client_ip(request: Request, *, trust_proxy_headers: bool) -> str:
-    """Resolve client IP from socket or trusted X-Forwarded-For header."""
-    if trust_proxy_headers:
-        forwarded = request.headers.get("x-forwarded-for", "")
-        if forwarded:
-            first = forwarded.split(",", 1)[0]
-            if (parsed := _sanitize_ip_candidate(first)) is not None:
-                return parsed
-    return request.client.host if request.client is not None else "unknown"
+def is_trusted_proxy_peer(
+    peer_ip: str,
+    trusted_proxy_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+) -> bool:
+    """Return True when peer_ip belongs to configured trusted proxy CIDRs (or loopback/private)."""
+    try:
+        addr = ipaddress.ip_address(peer_ip.strip())
+    except ValueError:
+        return False
+    if not trusted_proxy_cidrs:
+        return addr.is_loopback or addr.is_private
+    return any(addr in net for net in trusted_proxy_cidrs)
+
+
+def _resolve_rightmost_client_ip(
+    forwarded: str,
+    trusted_proxy_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> str | None:
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    for raw_hop in reversed(hops):
+        parsed = _sanitize_ip_candidate(raw_hop)
+        if parsed is None:
+            return None
+        if not is_trusted_proxy_peer(parsed, trusted_proxy_cidrs):
+            return parsed
+    return _sanitize_ip_candidate(hops[0]) if hops else None
+
+
+def extract_client_ip(
+    request: Request,
+    *,
+    trust_proxy_headers: bool,
+    trusted_proxy_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+) -> str:
+    """Resolve client IP from socket or rightmost untrusted X-Forwarded-For hop."""
+    peer_ip = request.client.host if request.client is not None else "unknown"
+    if not trust_proxy_headers or not is_trusted_proxy_peer(peer_ip, trusted_proxy_cidrs):
+        return peer_ip
+    forwarded = request.headers.get("x-forwarded-for", "")
+    resolved = _resolve_rightmost_client_ip(forwarded, trusted_proxy_cidrs) if forwarded else None
+    return resolved or peer_ip

@@ -137,7 +137,7 @@ async def _serialize_plan(session: AsyncSession, plan: PatchPlan) -> PatchPlanRe
             patch_plan_id=row.patch_plan_id,
             approver_id=row.approver_id,
             approver_username=usernames.get(row.approver_id, "unknown"),
-            decision=row.decision,  # type: ignore[arg-type]
+            decision="approved" if row.decision == "approved" else "rejected",
             rationale=row.rationale,
             decided_at=format_rfc3339(row.decided_at),
         )

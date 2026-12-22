@@ -37,23 +37,31 @@ async def test_oshp_security_headers_and_production_openapi(
     assert "default-src 'none'" in health.headers["content-security-policy"]
     assert "strict-transport-security" not in health.headers
 
-    https_health = await api_client.get(
+    # Untrusted X-Forwarded-Proto header must be ignored when trust_proxy_headers=False (SEG-10)
+    spoofed_https = await api_client.get(
         "/healthz",
         headers={"X-Forwarded-Proto": "https"},
     )
-    assert https_health.headers["strict-transport-security"].startswith("max-age=31536000")
+    assert "strict-transport-security" not in spoofed_https.headers
 
     valid_keyring = json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")})
     prod_settings = Settings(
         HOSTGRID_ENV="production",
         HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        HOSTGRID_AUDIT_HMAC_KEY=secrets.token_hex(32),
         DATABASE_URL="postgresql+asyncpg://u:p@127.0.0.1:5432/hostgrid_unused",
         HOSTGRID_VAULT_KEYRING_JSON=valid_keyring,
+        HOSTGRID_TRUST_PROXY_HEADERS=True,
     )
     prod_app = create_app(prod_settings)
     try:
         transport = httpx.ASGITransport(app=prod_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            https_health = await client.get(
+                "/healthz",
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            assert https_health.headers["strict-transport-security"].startswith("max-age=31536000")
             unauth = await client.get("/api/v1/auth/me")
             assert unauth.status_code == 401
             assert unauth.headers["x-frame-options"] == "DENY"

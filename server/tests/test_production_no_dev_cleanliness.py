@@ -40,6 +40,7 @@ async def test_production_app_hides_openapi_docs_and_rejects_unauthenticated_end
     monkeypatch.setenv("HOSTGRID_ENV", "production")
     monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@127.0.0.1:5432/hostgrid_unused")
     monkeypatch.setenv("HOSTGRID_JWT_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("HOSTGRID_AUDIT_HMAC_KEY", secrets.token_hex(32))
     monkeypatch.setenv("HOSTGRID_VAULT_KEYRING_JSON", valid_keyring)
     monkeypatch.setenv("HOSTGRID_METRICS_TOKEN", "")
     prod_settings = Settings()

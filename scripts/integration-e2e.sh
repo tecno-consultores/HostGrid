@@ -12,11 +12,11 @@ SYSLOG_COMPOSE_FILE="$ROOT_DIR/deploy/docker-compose.syslog.yml"
 PROJECT_NAME="hostgrid-e2e-$$"
 SYSLOG_CONTAINER="${PROJECT_NAME}-syslog"
 SYSLOG_HOST_PORT=$((25140 + ($$ % 10000)))
-ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.21}"
-PY_IMAGE="${PY_IMAGE:-python:3.12-slim}"
+ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab}"
+PY_IMAGE="${PY_IMAGE:-python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}"
 
-# Keep ephemeral E2E workspace under ROOT_DIR so paths match identically inside containerized make.
-TMP_DIR="$ROOT_DIR/.tmp-e2e-$$"
+# Keep ephemeral E2E workspace strictly under /tmp for Zero-Footprint on the source repo.
+TMP_DIR="/tmp/hostgrid-e2e-$$"
 mkdir -p "$TMP_DIR" "$TMP_DIR/syslog" "$TMP_DIR/rollback" "$TMP_DIR/e2e-pm" "$TMP_DIR/e2e-init"
 chmod 0700 "$TMP_DIR"
 

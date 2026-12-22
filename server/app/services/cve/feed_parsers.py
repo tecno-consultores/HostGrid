@@ -14,7 +14,7 @@ from defusedxml import ElementTree as DefusedET
 
 from app.core.errors import DomainError
 from app.schemas.host import CveAdvisoryIn
-from app.services.cve.matcher import resolve_ecosystem
+from app.services.cve.ecosystems import resolve_ecosystem
 
 _CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")

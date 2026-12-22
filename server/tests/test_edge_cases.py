@@ -109,6 +109,7 @@ async def test_bootstrap_admin_seed_idempotency_and_lifespan(tmp_path: Path) -> 
     prod_settings = Settings(
         HOSTGRID_ENV="production",
         HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        HOSTGRID_AUDIT_HMAC_KEY=secrets.token_hex(32),
         DATABASE_URL="postgresql+asyncpg://u:p@127.0.0.1:5432/hostgrid_unused",
         HOSTGRID_VAULT_KEYRING_JSON=valid_keyring,
     )

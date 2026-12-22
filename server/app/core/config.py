@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from functools import lru_cache
 from typing import Literal
 
@@ -126,6 +127,26 @@ class Settings(BaseSettings):
         default=False,
         alias="HOSTGRID_TRUST_PROXY_HEADERS",
     )
+    hostgrid_trusted_proxy_cidrs: str = Field(
+        default="",
+        alias="HOSTGRID_TRUSTED_PROXY_CIDRS",
+    )
+    hostgrid_audit_hmac_key: str = Field(
+        default="",
+        alias="HOSTGRID_AUDIT_HMAC_KEY",
+    )
+    hostgrid_uvicorn_workers: int = Field(
+        default=1,
+        alias="HOSTGRID_UVICORN_WORKERS",
+        ge=1,
+        le=64,
+    )
+    hostgrid_session_max_lifetime_minutes: int = Field(
+        default=480,
+        alias="HOSTGRID_SESSION_MAX_LIFETIME_MINUTES",
+        ge=15,
+        le=1440,
+    )
     hostgrid_metrics_token: str = Field(
         default="",
         alias="HOSTGRID_METRICS_TOKEN",
@@ -208,6 +229,23 @@ class Settings(BaseSettings):
             raise ValueError(
                 "HOSTGRID_VAULT_KEYRING_JSON must be configured when HOSTGRID_ENV=production."
             )
+        if len(self.hostgrid_audit_hmac_key.strip()) < 32:
+            raise ValueError(
+                "HOSTGRID_AUDIT_HMAC_KEY (>= 32 chars) must be configured when "
+                "HOSTGRID_ENV=production."
+            )
+
+    def _validate_runtime_invariants(self) -> None:
+        if self.hostgrid_uvicorn_workers > 1 and self.hostgrid_rate_limit_backend == "memory":
+            raise ValueError(
+                "HOSTGRID_UVICORN_WORKERS > 1 requires HOSTGRID_RATE_LIMIT_BACKEND=postgres "
+                "(fail-closed against per-worker memory rate limit bypass)."
+            )
+        if any(origin == "*" for origin in self.cors_origin_list):
+            raise ValueError(
+                "Wildcard '*' in HOSTGRID_CORS_ORIGINS is forbidden with credentialed CORS."
+            )
+        _ = self.trusted_proxy_networks
 
     @model_validator(mode="after")
     def _validate_secrets(self) -> Settings:
@@ -216,6 +254,7 @@ class Settings(BaseSettings):
                 "HOSTGRID_JWT_SECRET must be set via environment and be at least 32 characters."
             )
         self._validate_production_guards()
+        self._validate_runtime_invariants()
         if self.hostgrid_vault_keyring_json.strip():
             parse_keyring_json(self.hostgrid_vault_active_kid, self.hostgrid_vault_keyring_json)
         return self
@@ -224,6 +263,18 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """Return parsed non-empty CORS origins."""
         return [o.strip() for o in self.hostgrid_cors_origins.split(",") if o.strip()]
+
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Return parsed CIDR networks allowed to forward X-Forwarded-* headers."""
+        nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for raw in self.hostgrid_trusted_proxy_cidrs.split(","):
+            token = raw.strip()
+            if token:
+                nets.append(ipaddress.ip_network(token, strict=False))
+        return tuple(nets)
 
     @property
     def max_bundle_bytes(self) -> int:

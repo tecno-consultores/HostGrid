@@ -7,7 +7,9 @@ import {
   AuthProvider,
   computeRefreshDelayMs,
   IDLE_TIMEOUT_MS,
+  PRIVILEGED_IDLE_TIMEOUT_MS,
   REFRESH_BEFORE_EXPIRY_MS,
+  resolveIdleTimeoutMs,
   useAuth,
 } from "../AuthContext";
 import type { TokenResponse, UserProfile } from "../../types/api";
@@ -101,6 +103,10 @@ describe("AuthContext STIG idle timeout and sliding refresh", () => {
 
   it("computes refresh delays accurately across null, invalid, imminent, and normal expiry timestamps", () => {
     expect(computeRefreshDelayMs(null)).toBe(10 * 60 * 1000);
+    expect(resolveIdleTimeoutMs("admin")).toBe(PRIVILEGED_IDLE_TIMEOUT_MS);
+    expect(resolveIdleTimeoutMs("approver")).toBe(PRIVILEGED_IDLE_TIMEOUT_MS);
+    expect(resolveIdleTimeoutMs("operator")).toBe(IDLE_TIMEOUT_MS);
+    expect(resolveIdleTimeoutMs(undefined)).toBe(IDLE_TIMEOUT_MS);
     expect(computeRefreshDelayMs("not-an-iso")).toBe(10 * 60 * 1000);
     expect(computeRefreshDelayMs(new Date(Date.now() + 10_000).toISOString())).toBe(30_000);
     const delay = computeRefreshDelayMs(new Date(Date.now() + 5 * 60 * 1000).toISOString());
@@ -225,12 +231,14 @@ describe("AuthContext STIG idle timeout and sliding refresh", () => {
 
     expect(await screen.findByTestId("u2")).toHaveTextContent("operador");
 
-    // Logout with token calls API and clears stored token
+    // Logout with token calls API and clears stored token + localStorage/sessionStorage (SEG-14)
+    window.localStorage.setItem("hg_sensitive_cache", "secret-val");
     act(() => {
       ctxRef!.logout();
     });
     expect(logoutSpy).toHaveBeenCalledTimes(1);
     expect(getStoredToken()).toBeNull();
+    expect(window.localStorage.getItem("hg_sensitive_cache")).toBeNull();
     expect(screen.getByTestId("u2")).toHaveTextContent("anon");
 
     // Logout without token skips API call

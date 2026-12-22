@@ -44,6 +44,11 @@ case "$workers" in
 esac
 
 if [ "$workers" -gt 1 ]; then
+  rate_limit_backend="${HOSTGRID_RATE_LIMIT_BACKEND:-memory}"
+  if [ "$rate_limit_backend" = "memory" ]; then
+    echo "ERROR: HOSTGRID_UVICORN_WORKERS=$workers requires HOSTGRID_RATE_LIMIT_BACKEND=postgres (fail-closed)." >&2
+    exit 2
+  fi
   export HOSTGRID_ENABLE_EMBEDDED_WORKER="false"
   if [ -z "$multiproc_dir" ]; then
     multiproc_dir="/tmp/hostgrid-metrics"

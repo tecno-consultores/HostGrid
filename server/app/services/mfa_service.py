@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import Literal, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -55,7 +56,7 @@ def _user_profile(user: User) -> UserProfile:
         id=user.id,
         username=user.username,
         email=user.email,
-        role=user.role,  # type: ignore[arg-type]
+        role=cast(Literal["admin", "approver", "operator", "viewer"], user.role),
         is_active=user.is_active,
         mfa_enabled=user.mfa_enabled,
     )

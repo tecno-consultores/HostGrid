@@ -10,6 +10,7 @@ import re
 import tarfile
 import tempfile
 from pathlib import Path
+from typing import IO
 from uuid import UUID
 
 from sqlalchemy import Select, case, desc, func, select
@@ -46,6 +47,9 @@ ALLOWED_BUNDLE_ARCHES = frozenset({"noarch", "amd64", "arm64", "386"})
 MAX_TOOL_NAME_LEN = 64
 MAX_TOOL_VERSION_LEN = 32
 MAX_TOOL_BUNDLE_BYTES = 50 * 1024 * 1024
+MAX_TAR_MEMBERS = 2000
+DEFAULT_MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+_TAR_READ_CHUNK_BYTES = 65536
 
 
 def validate_safe_segment(value: str, field_name: str, *, max_length: int = 128) -> str:
@@ -144,19 +148,81 @@ def _validate_tar_member(member: tarfile.TarInfo) -> None:
         )
 
 
-def _validate_tool_tarball(tarball_bytes: bytes) -> None:
+def _raise_uncompressed_limit_exceeded(limit_bytes: int) -> None:
+    raise DomainError(
+        status_code=422,
+        title="Tool Archive Exceeds Uncompressed Limit",
+        detail=f"Tool bundle uncompressed payload exceeds {limit_bytes} bytes.",
+        error_type="urn:hostgrid:error:tool_bundle_decompression_limit",
+    )
+
+
+def _stream_read_bounded(
+    extracted: IO[bytes],
+    remaining_budget: int,
+    limit_bytes: int,
+) -> int:
+    read_total = 0
+    while chunk := extracted.read(_TAR_READ_CHUNK_BYTES):
+        read_total += len(chunk)
+        if read_total > remaining_budget:
+            _raise_uncompressed_limit_exceeded(limit_bytes)
+    return read_total
+
+
+def _measure_tar_member_bytes(
+    tf: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    remaining_budget: int,
+    limit_bytes: int,
+) -> int:
+    if member.size > remaining_budget:
+        _raise_uncompressed_limit_exceeded(limit_bytes)
+    if not member.isfile():
+        return 0
+    extracted = tf.extractfile(member)
+    if extracted is None:
+        return 0
+    return _stream_read_bounded(extracted, remaining_budget, limit_bytes)
+
+
+def _validate_tar_members_bounded(
+    tf: tarfile.TarFile,
+    max_uncompressed_bytes: int,
+) -> None:
+    count = 0
+    total_uncompressed = 0
+    for member in tf:
+        count += 1
+        if count > MAX_TAR_MEMBERS:
+            raise DomainError(
+                status_code=422,
+                title="Too Many Archive Entries",
+                detail=f"Tool bundle archive exceeds maximum {MAX_TAR_MEMBERS} entries.",
+                error_type="urn:hostgrid:error:unsafe_tool_bundle",
+            )
+        _validate_tar_member(member)
+        remaining = max_uncompressed_bytes - total_uncompressed
+        total_uncompressed += _measure_tar_member_bytes(
+            tf, member, remaining, max_uncompressed_bytes
+        )
+    if count == 0:
+        raise DomainError(
+            status_code=422,
+            title="Empty Tool Archive",
+            detail="Tool bundle archive must contain at least one entry.",
+            error_type="urn:hostgrid:error:invalid_tool_bundle",
+        )
+
+
+def _validate_tool_tarball(
+    tarball_bytes: bytes,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+) -> None:
     try:
         with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
-            members = tf.getmembers()
-            if not members:
-                raise DomainError(
-                    status_code=422,
-                    title="Empty Tool Archive",
-                    detail="Tool bundle archive must contain at least one entry.",
-                    error_type="urn:hostgrid:error:invalid_tool_bundle",
-                )
-            for member in members:
-                _validate_tar_member(member)
+            _validate_tar_members_bounded(tf, max_uncompressed_bytes)
     except (tarfile.TarError, EOFError, OSError) as exc:
         raise DomainError(
             status_code=422,
@@ -209,7 +275,17 @@ def _validate_provided_signature(
             detail="Ed25519 signature_b64 must decode to exactly 64 bytes.",
             error_type="urn:hostgrid:error:invalid_signature",
         )
-    if settings.hostgrid_bundle_signing_pubkey_b64 and not verify_ed25519_b64(
+    if not settings.hostgrid_bundle_signing_pubkey_b64.strip():
+        raise DomainError(
+            status_code=422,
+            title="Bundle Signing Key Not Configured",
+            detail=(
+                "HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64 must be configured to verify "
+                "provided Ed25519 signatures."
+            ),
+            error_type="urn:hostgrid:error:signing_key_unconfigured",
+        )
+    if not verify_ed25519_b64(
         settings.hostgrid_bundle_signing_pubkey_b64,
         canonical_bytes,
         clean_sig,
@@ -241,7 +317,11 @@ async def register_tool_bundle(
     clean_ver = validate_safe_segment(version, "version", max_length=MAX_TOOL_VERSION_LEN)
     clean_arch = validate_bundle_arch(arch)
     clean_file = validate_safe_segment(filename, "filename")
-    await asyncio.to_thread(_validate_tool_tarball, tarball_bytes)
+    await asyncio.to_thread(
+        _validate_tool_tarball,
+        tarball_bytes,
+        max_uncompressed_bytes=settings.max_bundle_uncompressed_bytes,
+    )
 
     digest = sha256_hex(tarball_bytes)
     size_bytes = len(tarball_bytes)

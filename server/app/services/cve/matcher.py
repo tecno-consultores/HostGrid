@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal, cast
 from uuid import UUID
 
 from sqlalchemy import delete, desc, or_, select
@@ -39,13 +40,17 @@ from app.schemas.host import (
     FleetRescanResponse,
 )
 from app.schemas.snapshot import NetworkPayload, PackageItem
+from app.services.cve.ecosystems import (
+    ECOSYSTEM_FAMILY_ALIASES,
+    ECOSYSTEM_PREFIX,
+    resolve_ecosystem,
+)
 from app.services.cve.versioning import is_version_vulnerable
 from app.services.drift.engine import (
     FindingDigest,
     compute_drift_items,
     load_previous_finding_digests,
 )
-from app.services.eol.detector import normalize_os_version_key
 from app.services.normalizer.native_analyzers import is_loopback_address, is_wildcard_address
 from app.services.normalizer.scoring import (
     NormalizedFinding,
@@ -56,23 +61,12 @@ from app.services.normalizer.scoring import (
 )
 from app.services.worm import append_audit_log
 
-ECOSYSTEM_FAMILY_ALIASES: dict[str, str] = {
-    "redhat": "rhel",
-    "red hat": "rhel",
-    "sles": "suse",
-    "opensuse": "suse",
-}
-
-ECOSYSTEM_PREFIX: dict[str, str] = {
-    "debian": "Debian",
-    "ubuntu": "Ubuntu",
-    "rhel": "RedHat",
-    "centos": "CentOS",
-    "alpine": "Alpine",
-    "suse": "SUSE",
-    "rocky": "Rocky",
-    "almalinux": "AlmaLinux",
-}
+__all__ = [
+    "ECOSYSTEM_FAMILY_ALIASES",
+    "ECOSYSTEM_PREFIX",
+    "PROCESS_PACKAGE_ALIASES",
+    "resolve_ecosystem",
+]
 
 PROCESS_PACKAGE_ALIASES: dict[str, frozenset[str]] = {
     "sshd": frozenset({"openssh-server", "openssh", "openssh-clients"}),
@@ -96,15 +90,6 @@ class CveMatchResult:
     findings: list[NormalizedFinding]
     critical_count: int
     high_count: int
-
-
-def resolve_ecosystem(os_family: str, os_version: str) -> str:
-    """Build canonical advisory ecosystem key such as Debian:12, Ubuntu:22.04, or RedHat:9."""
-    raw_family = os_family.strip().lower()
-    family = ECOSYSTEM_FAMILY_ALIASES.get(raw_family, raw_family)
-    prefix = ECOSYSTEM_PREFIX.get(family, family.title())
-    version = normalize_os_version_key(family, os_version)
-    return f"{prefix}:{version}"
 
 
 def _format_installed_version(pkg: PackageItem) -> str:
@@ -602,7 +587,10 @@ async def _load_snapshot_packages(
     ).scalars().all()
     return [
         PackageItem(
-            package_manager=row.package_manager,  # type: ignore[arg-type]
+            package_manager=cast(
+                Literal["dpkg", "rpm", "apk", "pkg", "pkginfo"],
+                row.package_manager,
+            ),
             name=row.name,
             source_package=row.source_package,
             epoch=row.epoch or "",

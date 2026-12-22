@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import DbSession, UserActor
+from app.api.deps import AppSettings, DbSession, UserActor
 from app.schemas.common import PaginatedResponse
 from app.schemas.host import AuditLogItem, AuditVerifyResponse
 from app.services.host_service import list_audit_logs
@@ -30,6 +30,11 @@ async def audit_logs(
 async def verify_audit(
     actor: UserActor,
     session: DbSession,
+    settings: AppSettings,
 ) -> AuditVerifyResponse:
-    """Verify integrity of the entire SHA-256 hash-chained WORM audit log."""
-    return await verify_audit_chain(session, actor=actor)
+    """Verify integrity of the entire HMAC/SHA-256 hash-chained WORM audit log."""
+    return await verify_audit_chain(
+        session,
+        actor=actor,
+        hmac_key=settings.hostgrid_audit_hmac_key or None,
+    )

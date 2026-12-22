@@ -5,8 +5,8 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
-PG_IMAGE="${PG_IMAGE:-postgres:17-alpine}"
-PY_IMAGE="${PY_IMAGE:-python:3.12-slim}"
+PG_IMAGE="${PG_IMAGE:-postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}"
+PY_IMAGE="${PY_IMAGE:-python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}"
 
 NET_NAME="hostgrid-pg-net-$$"
 DB_NAME="hostgrid-pg-db-$$"

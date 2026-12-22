@@ -35,6 +35,14 @@
         "probe",
         "config"
       ]
+    },
+    {
+      "kind": "layers",
+      "root": "relay",
+      "layers": [
+        "cmd",
+        "internal"
+      ]
     }
   ]
 }

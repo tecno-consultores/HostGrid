@@ -32,6 +32,8 @@ class SyslogSiemSink:
         self._dropped_total: int = 0
         self._hostname: str = socket.gethostname()[:64] or "hostgrid"
         self._lock = threading.Lock()
+        self._drain_cond = threading.Condition(self._lock)
+        self._pending_count: int = 0
         self._queue: queue.Queue[tuple[str, str, int, bytes]] = queue.Queue(
             maxsize=_MAX_QUEUE_SIZE
         )
@@ -143,6 +145,10 @@ class SyslogSiemSink:
                 self._transmit(scheme, host, port, payload)
             finally:
                 self._queue.task_done()
+                with self._drain_cond:
+                    self._pending_count = max(0, self._pending_count - 1)
+                    if self._pending_count == 0:
+                        self._drain_cond.notify_all()
 
     def _ensure_worker(self) -> None:
         with self._lock:
@@ -157,11 +163,13 @@ class SyslogSiemSink:
     def flush(self, timeout: float = 2.0) -> bool:
         """Wait up to `timeout` seconds for queued RFC 5424/5425 messages to drain."""
         deadline = time.monotonic() + max(0.0, timeout)
-        while self._queue.unfinished_tasks > 0:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.01)
-        return True
+        with self._drain_cond:
+            while self._pending_count > 0 or self._queue.unfinished_tasks > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._drain_cond.wait(timeout=remaining)
+            return True
 
     def emit(
         self,
@@ -184,7 +192,9 @@ class SyslogSiemSink:
         )
         self._ensure_worker()
         try:
-            self._queue.put_nowait((scheme, host, port, payload))
+            with self._drain_cond:
+                self._queue.put_nowait((scheme, host, port, payload))
+                self._pending_count += 1
             return True
         except queue.Full:
             with self._lock:

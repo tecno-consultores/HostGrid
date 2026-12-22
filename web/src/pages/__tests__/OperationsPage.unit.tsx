@@ -120,7 +120,7 @@ describe("OperationsPage and subcomponents", () => {
   });
 
   it("exercises validation, error paths, Vault MFA guard, webhook edit/delete cancel, and bundle/user error alerts", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     vi.spyOn(hostGridApi, "listEnrollmentTokens").mockResolvedValue({
       items: [
         {

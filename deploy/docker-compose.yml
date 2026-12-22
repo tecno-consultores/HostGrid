@@ -44,6 +44,39 @@ services:
       retries: 5
       start_period: 10s
 
+  db-migrate:
+    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.0}
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    restart: "no"
+    cpus: "${HOSTGRID_MIGRATE_CPUS:-1.0}"
+    mem_limit: "${HOSTGRID_MIGRATE_MEM_LIMIT:-512m}"
+    pids_limit: 128
+    logging: *hostgrid-logging
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - "alembic upgrade head && python3 -m app.db.role_bootstrap"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-hostgrid}:${POSTGRES_PASSWORD:?Definir POSTGRES_PASSWORD en deploy/.env}@db:5432/${POSTGRES_DB:-hostgrid}
+      HOSTGRID_APP_DB_USER: ${HOSTGRID_APP_DB_USER:-hostgrid_app}
+      HOSTGRID_APP_DB_PASSWORD: ${HOSTGRID_APP_DB_PASSWORD:?Definir HOSTGRID_APP_DB_PASSWORD en deploy/.env}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - hostgrid_internal
+
   server:
     image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.0}
     build:
@@ -64,10 +97,11 @@ services:
     environment:
       HOSTGRID_ENV: ${HOSTGRID_ENV:-production}
       HOSTGRID_JWT_SECRET: ${HOSTGRID_JWT_SECRET:?Definir HOSTGRID_JWT_SECRET en deploy/.env}
+      HOSTGRID_AUDIT_HMAC_KEY: ${HOSTGRID_AUDIT_HMAC_KEY:?Definir HOSTGRID_AUDIT_HMAC_KEY en deploy/.env}
       HOSTGRID_JWT_EXPIRE_MINUTES: ${HOSTGRID_JWT_EXPIRE_MINUTES:-15}
       HOSTGRID_VAULT_ACTIVE_KID: ${HOSTGRID_VAULT_ACTIVE_KID:-k1}
       HOSTGRID_VAULT_KEYRING_JSON: ${HOSTGRID_VAULT_KEYRING_JSON:-}
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-hostgrid}:${POSTGRES_PASSWORD:?Definir POSTGRES_PASSWORD en deploy/.env}@db:5432/${POSTGRES_DB:-hostgrid}
+      DATABASE_URL: postgresql+asyncpg://${HOSTGRID_APP_DB_USER:-hostgrid_app}:${HOSTGRID_APP_DB_PASSWORD:?Definir HOSTGRID_APP_DB_PASSWORD en deploy/.env}@db:5432/${POSTGRES_DB:-hostgrid}
       HOSTGRID_CORS_ORIGINS: ${HOSTGRID_CORS_ORIGINS:-http://127.0.0.1:8080}
       HOSTGRID_MAX_BUNDLE_SIZE_MB: ${HOSTGRID_MAX_BUNDLE_SIZE_MB:-25}
       HOSTGRID_MAX_BUNDLE_UNCOMPRESSED_MB: ${HOSTGRID_MAX_BUNDLE_UNCOMPRESSED_MB:-100}
@@ -77,11 +111,12 @@ services:
       HOSTGRID_LOCKOUT_MINUTES: ${HOSTGRID_LOCKOUT_MINUTES:-15}
       HOSTGRID_PASSWORD_HISTORY_DEPTH: ${HOSTGRID_PASSWORD_HISTORY_DEPTH:-5}
       HOSTGRID_AUTH_RATE_LIMIT_PER_MIN: ${HOSTGRID_AUTH_RATE_LIMIT_PER_MIN:-20}
-      HOSTGRID_RATE_LIMIT_BACKEND: ${HOSTGRID_RATE_LIMIT_BACKEND:-memory}
+      HOSTGRID_RATE_LIMIT_BACKEND: ${HOSTGRID_RATE_LIMIT_BACKEND:-postgres}
       HOSTGRID_TRUST_PROXY_HEADERS: ${HOSTGRID_TRUST_PROXY_HEADERS:-false}
+      HOSTGRID_TRUSTED_PROXY_CIDRS: ${HOSTGRID_TRUSTED_PROXY_CIDRS:-}
       HOSTGRID_METRICS_TOKEN: ${HOSTGRID_METRICS_TOKEN:-}
       HOSTGRID_METRICS_MULTIPROC_DIR: ${HOSTGRID_METRICS_MULTIPROC_DIR:-}
-      HOSTGRID_RUN_MIGRATIONS: ${HOSTGRID_RUN_MIGRATIONS:-true}
+      HOSTGRID_RUN_MIGRATIONS: ${HOSTGRID_RUN_MIGRATIONS:-false}
       HOSTGRID_UVICORN_WORKERS: ${HOSTGRID_UVICORN_WORKERS:-1}
       HOSTGRID_SYSLOG_SIEM_URL: ${HOSTGRID_SYSLOG_SIEM_URL:-}
       HOSTGRID_SYSLOG_CA_CERT: ${HOSTGRID_SYSLOG_CA_CERT:-}
@@ -117,6 +152,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
     networks:
       - hostgrid_internal
       - hostgrid_edge
@@ -151,10 +188,12 @@ services:
     environment:
       HOSTGRID_ENV: ${HOSTGRID_ENV:-production}
       HOSTGRID_JWT_SECRET: ${HOSTGRID_JWT_SECRET:?Definir HOSTGRID_JWT_SECRET en deploy/.env}
+      HOSTGRID_AUDIT_HMAC_KEY: ${HOSTGRID_AUDIT_HMAC_KEY:?Definir HOSTGRID_AUDIT_HMAC_KEY en deploy/.env}
       HOSTGRID_VAULT_ACTIVE_KID: ${HOSTGRID_VAULT_ACTIVE_KID:-k1}
       HOSTGRID_VAULT_KEYRING_JSON: ${HOSTGRID_VAULT_KEYRING_JSON:-}
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-hostgrid}:${POSTGRES_PASSWORD:?Definir POSTGRES_PASSWORD en deploy/.env}@db:5432/${POSTGRES_DB:-hostgrid}
+      DATABASE_URL: postgresql+asyncpg://${HOSTGRID_APP_DB_USER:-hostgrid_app}:${HOSTGRID_APP_DB_PASSWORD:?Definir HOSTGRID_APP_DB_PASSWORD en deploy/.env}@db:5432/${POSTGRES_DB:-hostgrid}
       HOSTGRID_CVE_CACHE_DIR: ${HOSTGRID_CVE_CACHE_DIR:-/var/lib/hostgrid/cve-cache}
+      HOSTGRID_METRICS_MULTIPROC_DIR: ${HOSTGRID_METRICS_MULTIPROC_DIR:-}
       HOSTGRID_SYSLOG_SIEM_URL: ${HOSTGRID_SYSLOG_SIEM_URL:-}
       HOSTGRID_SYSLOG_CA_CERT: ${HOSTGRID_SYSLOG_CA_CERT:-}
       HOSTGRID_SNAPSHOT_RETENTION_DAYS: ${HOSTGRID_SNAPSHOT_RETENTION_DAYS:-90}
@@ -170,6 +209,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
     networks:
       - hostgrid_internal
       - hostgrid_edge

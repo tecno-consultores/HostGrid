@@ -56,7 +56,7 @@ import type {
 
 const TOKEN_STORAGE_KEY = "hostgrid_access_token";
 export const DEFAULT_TIMEOUT_MS = 15_000;
-export const UPLOAD_TIMEOUT_MS = 120_000;
+export const UPLOAD_TIMEOUT_MS = 180_000;
 
 let unauthorizedListener: (() => void) | null = null;
 

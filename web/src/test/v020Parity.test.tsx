@@ -103,7 +103,7 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
       return Promise.resolve(mockJson({ items: [], total: 0, limit: 25, offset: 0 }));
     });
 
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <MemoryRouter initialEntries={["/"]}>
         <AuthProvider>
@@ -215,7 +215,7 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
       return Promise.resolve(mockJson({ items: [], total: 0, limit: 25, offset: 0 }));
     });
 
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <MemoryRouter initialEntries={["/import"]}>
         <AuthProvider>
@@ -572,7 +572,7 @@ describe("HostGrid v0.2.0 API-UI Parity, CRUD Lifecycle, and Pagination", () => 
       return Promise.resolve(mockJson({ items: [], total: 0, limit: 25, offset: 0 }));
     });
 
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <MemoryRouter initialEntries={["/hosts/h1"]}>
         <AuthProvider>

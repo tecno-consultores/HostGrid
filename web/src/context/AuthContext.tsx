@@ -18,10 +18,34 @@ import {
 import type { MfaChallengeResponse, TokenResponse, UserProfile } from "../types/api";
 
 export const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+export const PRIVILEGED_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 export const REFRESH_BEFORE_EXPIRY_MS = 3 * 60 * 1000;
 const FALLBACK_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 const MIN_REFRESH_DELAY_MS = 30 * 1000;
 const IDLE_CHECK_INTERVAL_MS = 15 * 1000;
+
+export function resolveIdleTimeoutMs(role: string | undefined): number {
+  return role === "admin" || role === "approver" ? PRIVILEGED_IDLE_TIMEOUT_MS : IDLE_TIMEOUT_MS;
+}
+
+function purgeClientStorage(): void {
+  try {
+    window.sessionStorage.clear();
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+  try {
+    window.localStorage.clear();
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+  if (typeof window !== "undefined" && "caches" in window && window.caches?.keys) {
+    void window.caches
+      .keys()
+      .then((keys) => Promise.all(keys.map((key) => window.caches.delete(key))))
+      .catch(() => undefined);
+  }
+}
 
 interface AuthContextValue {
   readonly user: UserProfile | null;
@@ -60,6 +84,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
 
   const clearSession = useCallback(() => {
     setStoredToken(null);
+    purgeClientStorage();
     setUser(null);
     setExpiresAt(null);
   }, []);
@@ -67,6 +92,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   const logout = useCallback(() => {
     const token = getStoredToken();
     if (token) {
+      // Initiate server-side revocation synchronously before clearing client storage.
       void hostGridApi.logout().catch(() => undefined);
     }
     clearSession();
@@ -143,9 +169,13 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       window.addEventListener(ev, markActive, { passive: true });
     }
 
+    const timeoutMs = resolveIdleTimeoutMs(user.role);
+    const timeoutMin = Math.round(timeoutMs / 60000);
     const idleInterval = window.setInterval(() => {
-      if (Date.now() - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
-        setIdleNotice("Sesión cerrada automáticamente tras 15 minutos de inactividad (DISA STIG).");
+      if (Date.now() - lastActivityRef.current >= timeoutMs) {
+        setIdleNotice(
+          `Sesión cerrada automáticamente tras ${timeoutMin} minutos de inactividad (DISA STIG).`
+        );
         logout();
       }
     }, IDLE_CHECK_INTERVAL_MS);
@@ -164,9 +194,10 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     let cancelled = false;
     const delayMs = computeRefreshDelayMs(expiresAt);
 
+    const timeoutMs = resolveIdleTimeoutMs(user.role);
     const timerId = window.setTimeout(() => {
       if (cancelled) return;
-      if (Date.now() - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
+      if (Date.now() - lastActivityRef.current >= timeoutMs) {
         return;
       }
       void hostGridApi

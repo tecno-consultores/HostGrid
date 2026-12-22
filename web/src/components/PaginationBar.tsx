@@ -38,7 +38,7 @@ export function PaginationBar({
           type="button"
           disabled={disabled || !hasPrev}
           onClick={() => onPageChange(Math.max(0, offset - safeLimit))}
-          className="inline-flex min-h-7 min-w-7 items-center justify-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 min-w-7 pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px] items-center justify-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           Anterior
         </button>
@@ -46,7 +46,7 @@ export function PaginationBar({
           type="button"
           disabled={disabled || !hasNext}
           onClick={() => onPageChange(offset + safeLimit)}
-          className="inline-flex min-h-7 min-w-7 items-center justify-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 min-w-7 pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px] items-center justify-center rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           Siguiente
         </button>

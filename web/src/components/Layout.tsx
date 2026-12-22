@@ -228,7 +228,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
               <ShieldCheck className="h-5 w-5 text-sky-400" aria-hidden="true" />
               <span>HostGrid</span>
               <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
-                v0.2
+                v0.3
               </span>
             </NavLink>
 
@@ -267,7 +267,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
               type="button"
               onClick={() => void handleVerifyWorm()}
               disabled={verifying}
-              className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             >
               <span aria-hidden="true">
                 {wormError ? "!" : wormState === null ? "○" : wormState.valid ? "✓" : "✕"}
@@ -284,7 +284,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
                 <button
                   type="button"
                   onClick={openMfaDialog}
-                  className="inline-flex min-h-7 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                  className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 >
                   <ShieldCheck className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
                   <span>{user.mfa_enabled ? "MFA ON" : "Activar MFA"}</span>
@@ -292,7 +292,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
                 <button
                   type="button"
                   onClick={openChangePassword}
-                  className="inline-flex min-h-7 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                  className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 >
                   <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Cambiar contraseña</span>

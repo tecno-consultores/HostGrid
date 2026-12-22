@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import or_, select
@@ -113,7 +113,7 @@ def to_user_profile(user: User) -> UserProfile:
         id=user.id,
         username=user.username,
         email=user.email,
-        role=user.role,  # type: ignore[arg-type]
+        role=cast(Literal["admin", "approver", "operator", "viewer"], user.role),
         is_active=user.is_active,
         mfa_enabled=user.mfa_enabled,
     )
@@ -387,7 +387,18 @@ async def refresh_user_session(
     actor: ActorContext,
     raw_token: str,
 ) -> TokenResponse:
-    """Rotate active JWT with sliding 15m TTL and revoke the previous JTI."""
+    """Rotate active JWT with sliding TTL, enforcing absolute session max lifetime."""
+    claims = decode_access_token(raw_token, settings.hostgrid_jwt_secret)
+    now_ts = int(utc_now().timestamp())
+    session_started_at = int(claims.get("sat", claims.get("iat", now_ts)))
+    max_lifetime_sec = settings.hostgrid_session_max_lifetime_minutes * 60
+    if now_ts - session_started_at >= max_lifetime_sec:
+        raise DomainError(
+            status_code=401,
+            title="Session Expired",
+            detail="Absolute session lifetime reached; re-authentication required.",
+            error_type="urn:hostgrid:error:auth",
+        )
     previous_jti, _ = await _revoke_token_jti(
         session,
         settings=settings,
@@ -402,6 +413,7 @@ async def refresh_user_session(
         secret=settings.hostgrid_jwt_secret,  # secret-scan-ignore
         expire_minutes=settings.hostgrid_jwt_expire_minutes,
         token_version=user.token_version,
+        session_started_at=session_started_at,
     )
     await append_audit_log(
         session,

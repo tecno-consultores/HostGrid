@@ -10,6 +10,7 @@ import sys
 from sqlalchemy import text
 
 from app.core.config import get_settings
+from app.core.observability import MetricsRegistry
 from app.core.syslog_sink import configure_syslog_sink, flush_syslog_sink
 from app.db.base import create_engine_and_sessionmaker
 from app.services.jobs_service import run_worker_loop
@@ -36,15 +37,22 @@ async def run_standalone_worker() -> None:
         settings.hostgrid_syslog_siem_url,
         ca_cert=settings.hostgrid_syslog_ca_cert,
     )
+    metrics = MetricsRegistry(multiproc_dir=settings.hostgrid_metrics_multiproc_dir)
     engine, session_factory = create_engine_and_sessionmaker(settings.database_url)
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
     try:
-        await run_worker_loop(session_factory, settings=settings, stop_event=stop_event)
+        await run_worker_loop(
+            session_factory,
+            settings=settings,
+            stop_event=stop_event,
+            metrics=metrics,
+        )
     finally:
-        flush_syslog_sink(timeout=2.0)
+        await asyncio.to_thread(flush_syslog_sink, 2.0)
+        metrics.cleanup_worker_file()
         await engine.dispose()
 
 
