@@ -62,7 +62,7 @@ function buildSnapshotPayload(agent, vuIdx, iter) {
     machine_id_hash: agent.machine_id_hash,
     environment: "prod",
     collected_at: new Date().toISOString(),
-    agent_version: "0.3.0",
+    agent_version: "0.3.1",
     connectivity_mode: "lan",
     probe: {
       os_family: "debian",
@@ -178,7 +178,7 @@ export default function (data) {
   const hbRes = http.post(
     `${BASE_URL}/api/v1/agents/${agent.host_id}/heartbeat`,
     JSON.stringify({
-      agent_version: "0.3.0",
+      agent_version: "0.3.1",
       lynis_version: "3.1.4",
       uptime_sec: 3600 + __ITER * 60,
       repo_access_ok: true,

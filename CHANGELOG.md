@@ -2,7 +2,7 @@
 
 Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y versionado semántico.
 
-## [Unreleased]
+## [0.3.1] — 2026-12-22
 
 ### Seguridad
 - **Hardening Ola 0 (`SEG-01`, `SEG-02`, `SEG-03`, `SEG-04`, `SEG-10..14`, `SEG-18`, `ARQ-01`, `ARQ-03`, `ARQ-08`, `ARQ-12`)**:

@@ -332,7 +332,7 @@ def test_contextual_scoring_dedup_and_sarif() -> None:
     assert sarif["version"] == "2.1.0"
     run = sarif["runs"][0]
     assert run["tool"]["driver"]["name"] == "HostGrid"
-    assert run["tool"]["driver"]["version"] == "0.3.0"
+    assert run["tool"]["driver"]["version"] == "0.3.1"
     assert run["tool"]["driver"]["rules"][0] == {
         "id": "cve_engine:CVE-2024-6387",
         "shortDescription": {"text": "CVE-2024-6387"},

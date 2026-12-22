@@ -4,7 +4,7 @@
     {
       "qa-11x": {
         "standard": "QA-11X v3.24",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "project": "HostGrid",
         "tier": "enterprise",
         "owner": "Tecno Consultores"

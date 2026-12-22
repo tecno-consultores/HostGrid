@@ -5,7 +5,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
-VERSION="0.3.0"
+VERSION="0.3.1"
 OUT_DIR="$ROOT_DIR/dist/packages"
 
 require_opt_arg() {

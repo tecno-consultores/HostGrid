@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-VERSION ?= 0.3.0
+VERSION ?= 0.3.1
 GO_IMAGE ?= golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
 GOLANGCI_IMAGE ?= golangci/golangci-lint@sha256:2ba875b990f1d8501ad4ec19be1ea0701e316ec3a4b764f7b129f62f01318bbf
 PY_IMAGE ?= python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016

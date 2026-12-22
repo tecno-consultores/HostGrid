@@ -6,7 +6,7 @@ Operations web console for **HostGrid** (React + TypeScript + Vite + Tailwind CS
 - **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
 - **Runtime user:** non-root `nginx` (`UID 101:101`)
 - **Exposed port:** `8080`
-- **Available tags:** `0.3.0`, `0.2.0`, `latest`
+- **Available tags:** `0.3.1`, `0.3.0`, `0.2.0`, `latest`
 
 ---
 
@@ -37,7 +37,7 @@ Operations web console for **HostGrid** (React + TypeScript + Vite + Tailwind CS
 ```yaml
 services:
   web:
-    image: sinfallas/hostgrid-web:0.3.0
+    image: sinfallas/hostgrid-web:0.3.1
     restart: unless-stopped
     read_only: true
     tmpfs:

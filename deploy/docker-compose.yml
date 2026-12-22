@@ -45,7 +45,7 @@ services:
       start_period: 10s
 
   db-migrate:
-    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.0}
+    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.1}
     build:
       context: ../server
       dockerfile: Dockerfile
@@ -78,7 +78,7 @@ services:
       - hostgrid_internal
 
   server:
-    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.0}
+    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.1}
     build:
       context: ../server
       dockerfile: Dockerfile
@@ -165,7 +165,7 @@ services:
       start_period: 15s
 
   worker:
-    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.0}
+    image: sinfallas/hostgrid-server:${HOSTGRID_IMAGE_TAG:-0.3.1}
     profiles:
       - worker
     build:
@@ -222,7 +222,7 @@ services:
       start_period: 15s
 
   web:
-    image: sinfallas/hostgrid-web:${HOSTGRID_IMAGE_TAG:-0.3.0}
+    image: sinfallas/hostgrid-web:${HOSTGRID_IMAGE_TAG:-0.3.1}
     build:
       context: ../web
       dockerfile: Dockerfile
@@ -263,7 +263,7 @@ services:
       start_period: 10s
 
   relay:
-    image: sinfallas/hostgrid-relay:${HOSTGRID_IMAGE_TAG:-0.3.0}
+    image: sinfallas/hostgrid-relay:${HOSTGRID_IMAGE_TAG:-0.3.1}
     profiles:
       - relay
     build:
