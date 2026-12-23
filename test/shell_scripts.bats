@@ -39,7 +39,7 @@
   done
 }
 
-@test "orphan template files are absent, root .dockerignore exists, and GPL-3.0-only v0.3.1 is unified" {
+@test "orphan template files are absent, root .dockerignore exists, and GPL-3.0-only v0.3.2 is unified" {
   for orphan in \
     web/nginx.conf \
     locustfile.py \
@@ -51,8 +51,8 @@
   [ -f .dockerignore ]
   grep -Fq 'GPL-3.0-only' server/pyproject.toml
   grep -Fq '"license": "GPL-3.0-only"' web/package.json
-  grep -Fq 'version = "0.3.1"' server/pyproject.toml
-  grep -Fq '"version": "0.3.1"' web/package.json
+  grep -Fq 'version = "0.3.2"' server/pyproject.toml
+  grep -Fq '"version": "0.3.2"' web/package.json
 }
 
 @test "scripts/limpieza.sh --dry-run never touches deploy/docker-compose*.yml" {

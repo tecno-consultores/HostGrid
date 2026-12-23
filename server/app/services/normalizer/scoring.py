@@ -186,7 +186,7 @@ def build_sarif_report(
                 "tool": {
                     "driver": {
                         "name": "HostGrid",
-                        "version": "0.3.1",
+                        "version": "0.3.2",
                         "rules": list(rules_map.values()),
                     }
                 },

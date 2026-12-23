@@ -4,6 +4,8 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-23
+
 ### Corregido
 - **CI/CD E2E full-stack (`scripts/integration-e2e.sh` y `deploy/docker-compose.integration.yml`)**: montado explícitamente `-v "$TMP_DIR:$TMP_DIR"` en las invocaciones Docker de `deploy/generate-pki.sh` y `tools-packaging/build_lynis_bundle.sh` tras aislar `TMP_DIR` bajo `/tmp/hostgrid-e2e-$$`, y añadido `HOSTGRID_E2E_AUDIT_HMAC_KEY` → `HOSTGRID_AUDIT_HMAC_KEY` en el stack de integración y `Makefile` (`validate-compose`) para cumplir el guardia fail-closed de producción.
 

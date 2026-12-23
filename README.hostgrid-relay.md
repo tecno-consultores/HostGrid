@@ -6,7 +6,7 @@ Zero-dependency static Go (`CGO_ENABLED=0`) DMZ Relay node for **HostGrid**. Ope
 - **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
 - **Runtime user:** non-root `hostgrid` (`UID 10001:10001`)
 - **Exposed port:** `8443`
-- **Available tags:** `0.3.1`, `0.3.0`, `0.2.0`, `latest`
+- **Available tags:** `0.3.2`, `0.3.1`, `0.3.0`, `0.2.0`, `latest`
 
 ---
 
@@ -25,7 +25,7 @@ Zero-dependency static Go (`CGO_ENABLED=0`) DMZ Relay node for **HostGrid**. Ope
 ```yaml
 services:
   relay:
-    image: sinfallas/hostgrid-relay:0.3.1
+    image: sinfallas/hostgrid-relay:0.3.2
     restart: unless-stopped
     read_only: true
     tmpfs:
