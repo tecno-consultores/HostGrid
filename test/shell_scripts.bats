@@ -715,3 +715,8 @@ EOF
   grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY' deploy/docker-compose.integration.yml
   grep -Fq -- '-v "$TMP_DIR:$TMP_DIR"' scripts/integration-e2e.sh
 }
+
+@test "HostGrid CI keeps PR gate only and forbids GitHub Actions release/package publishing" {
+  [ -f .github/workflows/ci.yml ]
+  [ ! -e .github/workflows/release.yml ]
+}

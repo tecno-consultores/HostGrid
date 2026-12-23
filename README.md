@@ -113,7 +113,7 @@ sudo ./deploy/install-host.sh --role agent --binary ./dist/agent/hostgrid-agent-
 sudo ./deploy/install-host.sh --role relay --binary ./dist/relay/hostgrid-relay-linux-amd64
 ```
 
-La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy; y `.github/workflows/release.yml` construye binarios estáticos, paquetes `.deb`/`.rpm`, SBOM CycloneDX 1.5 y sumas `SHA256SUMS` verificadas para tags `v*`.
+La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy; la compilación de artefactos de release (`make package-linux`, `make sbom`, publicación Docker Hub) se ejecuta localmente y los paquetes `.deb` de Ubuntu se construyen manualmente en Launchpad PPA (`ppa:sinfallas/stuff`).
 
 ---
 

@@ -4,6 +4,9 @@ Todos los cambios relevantes de HostGrid siguen el formato [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Eliminado
+- **Política de publicación estrictamente local + Launchpad PPA:** eliminado `.github/workflows/release.yml` (manteniendo únicamente `.github/workflows/ci.yml` como compuerta de calidad en GitHub Actions), delegando la generación de artefactos a ejecución local (`make package-linux`, `make sbom`) y los paquetes `.deb` independientes a Launchpad PPA (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`), con regresión en `test/shell_scripts.bats`.
+
 ## [0.3.2] — 2026-12-23
 
 ### Corregido
