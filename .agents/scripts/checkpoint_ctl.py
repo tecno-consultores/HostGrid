@@ -95,6 +95,8 @@ _CHECKPOINT_REQUIRED_KEYS = frozenset(
         "last_script_run",
     }
 )
+_CHECKPOINT_OPTIONAL_KEYS = frozenset({"spec_path"})
+MAX_SPEC_PATH_LEN = 256
 _LAST_RUN_REQUIRED_KEYS = frozenset(
     {"cmd", "exit_code", "timestamp", "summary_1line"}
 )
@@ -139,9 +141,10 @@ class CheckpointData:
     forbidden_globs: tuple[str, ...]
     intent_140chars: str
     last_script_run: LastScriptRun | None
+    spec_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "status": self.status,
             "updated_at": self.updated_at,
@@ -159,6 +162,9 @@ class CheckpointData:
                 self.last_script_run.to_dict() if self.last_script_run else None
             ),
         }
+        if self.spec_path is not None:
+            payload["spec_path"] = self.spec_path
+        return payload
 
 
 @dataclass(frozen=True)
@@ -184,6 +190,7 @@ class SetRequest:
     planned: tuple[str, ...] | None
     allowed_globs: tuple[str, ...] | None
     forbidden_globs: tuple[str, ...] | None
+    spec_path: str | None = None
 
 
 def _utc_now_iso() -> str:
@@ -432,6 +439,17 @@ def _resolve_hydrated_status(
     return status, active[:MAX_TASK_ID_LEN]
 
 
+def _extract_spec_path_from_lines(workspace: Path, lines: list[str]) -> str | None:
+    for line in lines:
+        match = re.search(r"\*\*Spec Activa:\*\*\s*`([^`]+)`", line)
+        if match:
+            try:
+                return _validate_optional_spec_path(workspace, match.group(1).strip())
+            except ValueError:
+                return None
+    return None
+
+
 def hydrate_from_active_task(
     workspace: Path, git_snap: LiveGitSnapshot
 ) -> CheckpointData | None:
@@ -448,6 +466,7 @@ def hydrate_from_active_task(
     lines = content.splitlines()
     done, pending, allowed, forbidden = _parse_active_task_sections(lines)
     status, active = _resolve_hydrated_status(content, done, pending)
+    spec_path = _extract_spec_path_from_lines(workspace, lines)
     return CheckpointData(
         schema_version=SCHEMA_VERSION,
         status=status,
@@ -463,6 +482,7 @@ def hydrate_from_active_task(
         forbidden_globs=_dedupe_steps(forbidden),
         intent_140chars=_extract_intent_from_lines(lines),
         last_script_run=None,
+        spec_path=spec_path,
     )
 
 
@@ -530,9 +550,52 @@ def _validate_last_run_schema(raw: Any) -> LastScriptRun | None:
     return _validate_last_run_scalars(raw)
 
 
+def _validate_spec_path_syntax(raw_spec: str) -> str:
+    clean = sanitize_text(raw_spec).replace("\\", "/")
+    if clean.startswith("./"):
+        clean = clean[2:]
+    if (
+        not clean
+        or len(clean) > MAX_SPEC_PATH_LEN
+        or clean.startswith("/")
+        or "\x00" in clean
+        or not clean.lower().endswith(".md")
+    ):
+        raise ValueError(
+            "spec_path inválido: debe ser ruta relativa .md <= 256 caracteres."
+        )
+    parts = clean.split("/")
+    if any(p in ("", ".", "..") or ":" in p for p in parts):
+        raise ValueError("spec_path inválido: traversal o segmento inseguro.")
+    return clean
+
+
+def _ensure_no_symlink_components(workspace: Path, clean: str) -> Path:
+    cur = workspace
+    for part in clean.split("/"):
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink no permitido en spec_path: {clean}")
+    return cur
+
+
+def _validate_optional_spec_path(
+    workspace: Path, raw_spec: str | None
+) -> str | None:
+    if raw_spec is None or not raw_spec.strip():
+        return None
+    clean = _validate_spec_path_syntax(raw_spec)
+    cur = _ensure_no_symlink_components(workspace, clean)
+    try:
+        cur.resolve().relative_to(workspace.resolve())
+    except ValueError as exc:
+        raise ValueError(f"spec_path escapa del workspace: {clean}") from exc
+    return clean
+
+
 def _validate_checkpoint_keys_and_status(raw: dict[str, Any]) -> None:
     keys = set(raw.keys())
-    unknown = sorted(keys - _CHECKPOINT_REQUIRED_KEYS)
+    unknown = sorted(keys - (_CHECKPOINT_REQUIRED_KEYS | _CHECKPOINT_OPTIONAL_KEYS))
     if unknown:
         raise ValueError(
             f"Claves desconocidas en session_checkpoint.json: {unknown}"
@@ -599,6 +662,10 @@ def load_checkpoint(
         raise TypeError("session_checkpoint.json debe contener un objeto JSON.")
     _validate_checkpoint_keys_and_status(raw)
     _validate_checkpoint_scalar_fields(raw)
+    raw_spec = raw.get("spec_path")
+    if raw_spec is not None and not isinstance(raw_spec, str):
+        raise TypeError("'spec_path' debe ser una cadena o null.")
+    validated_spec = _validate_optional_spec_path(workspace, raw_spec)
     return CheckpointData(
         schema_version=str(raw["schema_version"]),
         status=str(raw["status"]),
@@ -614,6 +681,7 @@ def load_checkpoint(
         forbidden_globs=_coerce_str_list(raw["forbidden_globs"], "forbidden_globs"),
         intent_140chars=str(raw["intent_140chars"]),
         last_script_run=_validate_last_run_schema(raw["last_script_run"]),
+        spec_path=validated_spec,
     )
 
 
@@ -679,6 +747,8 @@ def render_active_task_markdown(ckpt: CheckpointData) -> str:
         ),
         f"**Objetivo Activo (`{ckpt.active_step}`):** {ckpt.intent_140chars}",
     ]
+    if ckpt.spec_path:
+        header.append(f"**Spec Activa:** `{ckpt.spec_path}`")
     if ckpt.allowed_globs:
         allowed_json = json.dumps(list(ckpt.allowed_globs), ensure_ascii=False)
         header.append(f"- allowed_globs: {allowed_json}")
@@ -757,6 +827,11 @@ def handle_set(req: SetRequest) -> CheckpointData:
     forbidden = _pick_preserved_tuple(
         req.forbidden_globs, prev, "forbidden_globs", same_branch
     )
+    resolved_spec = (
+        _validate_optional_spec_path(req.workspace, req.spec_path)
+        if req.spec_path is not None
+        else (prev.spec_path if prev and same_branch else None)
+    )
     ckpt = CheckpointData(
         schema_version=SCHEMA_VERSION,
         status=STATUS_IN_PROGRESS,
@@ -772,6 +847,7 @@ def handle_set(req: SetRequest) -> CheckpointData:
         forbidden_globs=forbidden,
         intent_140chars=clean_intent,
         last_script_run=prev.last_script_run if prev and same_branch else None,
+        spec_path=resolved_spec,
     )
     persist_checkpoint(req.workspace, ckpt)
     return ckpt
@@ -824,6 +900,7 @@ def handle_record_cmd(
         forbidden_globs=prev.forbidden_globs,
         intent_140chars=prev.intent_140chars,
         last_script_run=run_entry,
+        spec_path=prev.spec_path,
     )
     persist_checkpoint(workspace, updated)
     return updated
@@ -958,6 +1035,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--planned", default=None)
     p_set.add_argument("--allowed-globs", default=None)
     p_set.add_argument("--forbidden-globs", default=None)
+    p_set.add_argument("--spec-path", default=None)
 
     p_rec = sub.add_parser("record-cmd", help="Registra última telemetría CLI.")
     p_rec.add_argument("--workspace", default=".")
@@ -986,6 +1064,7 @@ def _cmd_set(args: argparse.Namespace, workspace: Path) -> str:
             planned=_parse_csv_arg(args.planned),
             allowed_globs=_parse_optional_glob_list(args.allowed_globs),
             forbidden_globs=_parse_optional_glob_list(args.forbidden_globs),
+            spec_path=args.spec_path,
         )
     )
     return (

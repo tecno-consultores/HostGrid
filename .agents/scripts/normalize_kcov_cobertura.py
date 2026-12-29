@@ -7,12 +7,23 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import os
 import pathlib
 import re
+import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
+
+_SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _bash_lexer import (  # noqa: E402
+    compute_kcov_sq_and_heredoc_continuations,
+    is_heredoc_end,
+    match_cmd_heredoc_start,
+)
+from _common import atomic_write_text  # noqa: E402
 
 _STACKS: tuple[str, ...] = (
     "ai-evals",
@@ -21,6 +32,7 @@ _STACKS: tuple[str, ...] = (
     "fastapi",
     "flutter",
     "go",
+    "iac",
     "java",
     "mobile-appium",
     "node-backend",
@@ -31,17 +43,20 @@ _STACKS: tuple[str, ...] = (
     "vibe-rescue",
     "vue3",
 )
-_SQ = "'"
-_DQ = '"'
 _BS = "\\"
-_HEREDOC_RE = re.compile(r"<<-?\s*" + _SQ + r"([A-Za-z_][A-Za-z0-9_]*)" + _SQ)
 _ARRAY_START_RE = re.compile(
     r"^(?:local\s+-a\s+|declare\s+-a\s+)?[A-Za-z_][A-Za-z0-9_]*=\($"
 )
-_CMD_SUBST_RE = re.compile(r'^(?:local\s+)?[A-Za-z_][A-Za-z0-9_]*="?\$\(')
-_BLOCK_END_RE = re.compile(r"^(?:fi|done|esac|else|elif\b|\}|;;)\b")
+_CMD_SUBST_RE = re.compile(
+    r'^(?:(?:local|readonly|export)\s+)?[A-Za-z_][A-Za-z0-9_]*="?\$\('
+)
+_BLOCK_END_RE = re.compile(r"^(?:fi|done|esac|else|elif\b|\}|;;|\))(?:[\s;]|$|#)")
+_CMD_CLOSE_RE = re.compile(r'^\)"?(?:\s*(?:#.*)?)$')
 _COND_FRAC_RE = re.compile(r"\((\d+)/(\d+)\)")
 _DOCTYPE_RE = re.compile(r"<!DOCTYPE\s+[^[\]<>]+>\s*", re.IGNORECASE)
+_BASH_SHEBANG_RE = re.compile(
+    rb"^#!\s*/(?:usr/bin/env(?:\s+-S)?\s+bash|bin/bash)(?:\s|$)"
+)
 
 
 @dataclass
@@ -61,16 +76,33 @@ class _RepoIndex:
     sq_cache: dict[str, set[int]]
 
 
+def _is_extensionless_bash_script(path: pathlib.Path) -> bool:
+    if "." in path.name or path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.readline(128)
+    except OSError:
+        return False
+    return bool(_BASH_SHEBANG_RE.match(head))
+
+
 def _iter_dir_shell_files(repo: pathlib.Path, rel_dir: str) -> set[str]:
-    pdir = repo / rel_dir
+    pdir = repo if rel_dir == "." else repo / rel_dir
     if not pdir.is_dir():
         return set()
-    return {
+    found = {
         f.relative_to(repo).as_posix()
-        for pattern in ("*.sh", "*.sh.example")
+        for pattern in ("*.sh", "*.bash", "*.sh.example")
         for f in pdir.glob(pattern)
         if f.is_file()
     }
+    found.update(
+        f.relative_to(repo).as_posix()
+        for f in pdir.iterdir()
+        if _is_extensionless_bash_script(f)
+    )
+    return found
 
 
 def _collect_tracked_shell_files(repo: pathlib.Path) -> set[str]:
@@ -79,7 +111,7 @@ def _collect_tracked_shell_files(repo: pathlib.Path) -> set[str]:
         for rel_file in ("instalar-hooks.sh", "mcp-server/example/verify-v2.sh")
         if (repo / rel_file).is_file()
     }
-    for rel_dir in ("scripts", ".agents/scripts", "bash-scripts"):
+    for rel_dir in (".", "src", "bin", "scripts", ".agents/scripts", "bash-scripts"):
         tracked.update(_iter_dir_shell_files(repo, rel_dir))
     tracked.update(
         f"{stack}/limpieza.sh"
@@ -116,73 +148,7 @@ def _get_lines(idx: _RepoIndex, rel: str) -> list[str]:
     return idx.real_cache[rel]
 
 
-_COMMENT_PRECEDERS = frozenset({" ", "\t", ";", "&", "|", "(", "{"})
-
-
-def _is_comment_start(line: str, pos: int) -> bool:
-    return line[pos] == "#" and (pos == 0 or line[pos - 1] in _COMMENT_PRECEDERS)
-
-
-def _step_unquoted(
-    line: str, pos: int, act: list[str]
-) -> tuple[int, str | None, bool]:
-    ch = line[pos]
-    nxt_ok = pos + 1 < len(line)
-    if ch == _BS and nxt_ok:
-        act.extend((ch, line[pos + 1]))
-        return pos + 2, None, False
-    if _is_comment_start(line, pos):
-        return len(line), None, True
-    if ch == "$" and nxt_ok and line[pos + 1] == _SQ:
-        return pos + 2, "$" + _SQ, False
-    if ch == _DQ:
-        return pos + 1, _DQ, False
-    act.append(ch)
-    return pos + 1, (_SQ if ch == _SQ else None), False
-
-
-def _step_quoted(
-    line: str, pos: int, state: str, act: list[str]
-) -> tuple[int, str | None]:
-    ch = line[pos]
-    if state == _SQ:
-        act.append(ch)
-        return pos + 1, (None if ch == _SQ else _SQ)
-    if ch == _BS and pos + 1 < len(line):
-        return pos + 2, state
-    end_ch = _SQ if state == "$" + _SQ else _DQ
-    return pos + 1, (None if ch == end_ch else state)
-
-
-def _scan_shell_line(line: str, state: str | None) -> tuple[str | None, str]:
-    pos = 0
-    act: list[str] = []
-    while pos < len(line):
-        if state is None:
-            pos, state, broke = _step_unquoted(line, pos, act)
-            if broke:
-                break
-        else:
-            pos, state = _step_quoted(line, pos, state, act)
-    return state, "".join(act)
-
-
-def _compute_sq_continuations(lines: list[str]) -> set[int]:
-    state: str | None = None
-    heredoc: str | None = None
-    skipped: set[int] = set()
-    for line_no, line in enumerate(lines, 1):
-        if heredoc is not None:
-            skipped.add(line_no)
-            heredoc = None if line.strip() == heredoc else heredoc
-            continue
-        if state in (_SQ, "$" + _SQ):
-            skipped.add(line_no)
-        state, active_txt = _scan_shell_line(line, state)
-        match = _HEREDOC_RE.search(active_txt) if state is None else None
-        if match:
-            heredoc = match.group(1)
-    return skipped
+_compute_sq_continuations = compute_kcov_sq_and_heredoc_continuations
 
 
 def _sq_continuations(idx: _RepoIndex, rel: str) -> set[int]:
@@ -294,21 +260,94 @@ def _propagate_multiline_array(
     return end + 1
 
 
+def _next_same_block_entry(
+    rl: list[str], fl: dict[int, _LineEntry], start: int
+) -> _LineEntry | None:
+    nxt = start
+    while nxt < len(rl) and (not rl[nxt].strip() or rl[nxt].strip().startswith("#")):
+        nxt += 1
+    if nxt < len(rl) and not _BLOCK_END_RE.match(rl[nxt].strip()):
+        return fl.get(nxt + 1)
+    return None
+
+
 def _propagate_multiline_cmd(
     rl: list[str], fl: dict[int, _LineEntry], start: int
 ) -> int:
     end = start + 1
     while end < len(rl) and rl[end].rstrip().endswith((_BS, "|")):
         end += 1
-    nxt = end + 1
-    while nxt < len(rl) and (not rl[nxt].strip() or rl[nxt].strip().startswith("#")):
-        nxt += 1
-    if nxt < len(rl) and not _BLOCK_END_RE.match(rl[nxt].strip()):
-        head = fl.get(start + 1)
-        tail = fl.get(nxt + 1)
-        if head and head.hits == 0 and tail and tail.hits > 0:
-            head.hits = tail.hits
+    head = fl.get(start + 1)
+    tail = _next_same_block_entry(rl, fl, end + 1)
+    if head and head.hits == 0 and tail and tail.hits > 0:
+        head.hits = tail.hits
     return end + 1
+
+
+def _find_heredoc_close(
+    rl: list[str], start: int, marker: str, strip_tabs: bool
+) -> int | None:
+    for pos in range(start + 1, len(rl)):
+        if is_heredoc_end(rl[pos], marker, strip_tabs):
+            return pos
+    return None
+
+
+def _find_cmd_close_line(rl: list[str], eof_idx: int) -> int | None:
+    pos = eof_idx + 1
+    while pos < len(rl) and not rl[pos].strip():
+        pos += 1
+    if pos < len(rl) and _CMD_CLOSE_RE.match(rl[pos].strip()):
+        return pos
+    return None
+
+
+def _reconcile_heredoc_pair(
+    rl: list[str], fl: dict[int, _LineEntry], start: int, close_idx: int
+) -> None:
+    head = fl.get(start + 1)
+    if not head or head.hits > 0:
+        return
+    close_entry = fl.get(close_idx + 1)
+    source = (
+        close_entry
+        if close_entry is not None
+        else _next_same_block_entry(rl, fl, close_idx + 1)
+    )
+    if source and source.hits > 0:
+        head.hits = source.hits
+
+
+def _collect_heredoc_cmd_pair(
+    rl: list[str], pos: int, hd_pairs: list[tuple[int, int]]
+) -> int:
+    hd_info = match_cmd_heredoc_start(rl[pos])
+    if hd_info is None:
+        return pos + 1
+    eof_idx = _find_heredoc_close(rl, pos, hd_info[0], hd_info[1])
+    if eof_idx is None:
+        return pos + 1
+    close_idx = _find_cmd_close_line(rl, eof_idx)
+    if close_idx is None:
+        return eof_idx + 1
+    hd_pairs.append((pos, close_idx))
+    return close_idx + 1
+
+
+def _step_reconcile_line(
+    rl: list[str],
+    fl: dict[int, _LineEntry],
+    pos: int,
+    hd_pairs: list[tuple[int, int]],
+) -> int:
+    stripped = rl[pos].strip()
+    if _ARRAY_START_RE.match(stripped):
+        return _propagate_multiline_array(rl, fl, pos)
+    if _CMD_SUBST_RE.match(stripped):
+        if rl[pos].rstrip().endswith((_BS, "|")):
+            return _propagate_multiline_cmd(rl, fl, pos)
+        return _collect_heredoc_cmd_pair(rl, pos, hd_pairs)
+    return pos + 1
 
 
 def _reconcile_multiline_hits(
@@ -316,17 +355,12 @@ def _reconcile_multiline_hits(
 ) -> None:
     for rel, fl in merged.items():
         rl = _get_lines(idx, rel)
+        hd_pairs: list[tuple[int, int]] = []
         pos = 0
         while pos < len(rl):
-            stripped = rl[pos].strip()
-            if _ARRAY_START_RE.match(stripped):
-                pos = _propagate_multiline_array(rl, fl, pos)
-            elif _CMD_SUBST_RE.match(stripped) and rl[pos].rstrip().endswith(
-                (_BS, "|")
-            ):
-                pos = _propagate_multiline_cmd(rl, fl, pos)
-            else:
-                pos += 1
+            pos = _step_reconcile_line(rl, fl, pos, hd_pairs)
+        for start, close_idx in reversed(hd_pairs):
+            _reconcile_heredoc_pair(rl, fl, start, close_idx)
 
 
 def _calc_branches(lines_dict: dict[int, _LineEntry]) -> tuple[int, int]:
@@ -454,7 +488,9 @@ def _ingest_cobertura_file(
         fl = merged.setdefault(rel, {})
         skip = _sq_continuations(idx, rel)
         for le in les:
-            if int(le.attrib["number"]) not in skip:
+            ln = int(le.attrib["number"])
+            hits = int(float(le.attrib.get("hits", "0")))
+            if ln not in skip or hits > 0:
                 _merge_line_element(fl, le)
 
 
@@ -474,16 +510,7 @@ def normalize_kcov_reports(
     for xp in target_xmls:
         _ingest_cobertura_file(xp, idx, merged)
     _reconcile_multiline_hits(idx, merged)
-    output_xml.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = output_xml.parent / f".{output_xml.name}.{os.getpid()}.tmp"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(_build_cobertura_xml(merged))
-        os.replace(tmp_path, output_xml)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(output_xml, _build_cobertura_xml(merged), mode=0o600)
     return 0
 
 

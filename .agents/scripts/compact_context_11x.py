@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
-"""Compactador determinista de contexto Zero-LLM en 2 niveles para QA-11X v3.16."""
+"""Compactador determinista de contexto Zero-LLM en 2 niveles para QA-11X v3.30."""
 
 from __future__ import annotations
 
@@ -128,16 +128,22 @@ def _collect_tool_result_slots(
     return slots
 
 
+def _should_skip_masking(content: Any) -> bool:
+    if content == CLEARED_TOOL_MARKER:
+        return True
+    return isinstance(content, str) and len(content) <= len(CLEARED_TOOL_MARKER)
+
+
 def _mask_single_slot(
     messages: list[dict[str, Any]], msg_idx: int, block_idx: int | None
 ) -> int:
     if block_idx is None:
-        if messages[msg_idx].get("content") == CLEARED_TOOL_MARKER:
+        if _should_skip_masking(messages[msg_idx].get("content")):
             return 0
         messages[msg_idx]["content"] = CLEARED_TOOL_MARKER
         return 1
     block = messages[msg_idx]["content"][block_idx]
-    if block.get("content") == CLEARED_TOOL_MARKER:
+    if _should_skip_masking(block.get("content")):
         return 0
     block["content"] = CLEARED_TOOL_MARKER
     return 1
@@ -410,7 +416,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Compactador determinista de contexto Zero-LLM en 2 niveles "
-            "(QA-11X v3.16)."
+            "(QA-11X v3.30)."
         )
     )
     parser.add_argument(

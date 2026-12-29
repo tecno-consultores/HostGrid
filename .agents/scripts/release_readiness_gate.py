@@ -19,6 +19,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _common import atomic_write_text  # noqa: E402
+
 SCOPE_FULL = "full"
 SCOPE_SMOKE = "smoke"
 DECISION_GO = "GO"
@@ -1058,8 +1064,7 @@ def _write_single_artifact(
     if safe_dest is None:
         return
     try:
-        safe_dest.parent.mkdir(parents=True, exist_ok=True)
-        safe_dest.write_text(content, encoding="utf-8")
+        atomic_write_text(safe_dest, content, mode=0o644)
     except OSError as exc:
         errors.append(
             _security_reason(

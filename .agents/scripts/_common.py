@@ -11,6 +11,7 @@ import re
 import stat
 import sys
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -182,3 +183,75 @@ def build_git_command(workspace: Path, *args: str) -> list[str]:
         str(workspace),
         *args,
     ]
+
+
+ANSI_ESCAPE_RE: re.Pattern[str] = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+DEFAULT_TOKEN_ECON_LIMIT: int = 20
+
+
+def strip_ansi(text: str) -> str:
+    """Elimina secuencias de escape ANSI (QA-AI-TOKEN-ECON-01)."""
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def _strip_ansi_recursive(value: Any) -> Any:
+    if isinstance(value, str):
+        return strip_ansi(value)
+    if isinstance(value, dict):
+        return {k: _strip_ansi_recursive(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strip_ansi_recursive(item) for item in value]
+    return value
+
+
+def compact_json_dumps(payload: Any) -> str:
+    """Serializa JSON minificado y libre de códigos ANSI para stdout."""
+    cleaned = _strip_ansi_recursive(payload)
+    return strip_ansi(json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")))
+
+
+def truncate_json_list(
+    items: Sequence[Any],
+    *,
+    limit: int = DEFAULT_TOKEN_ECON_LIMIT,
+    full: bool = False,
+) -> tuple[list[Any], bool, int]:
+    """Acota listas en JSON stdout (Pass-Quiet / Fail-Verbose bounded)."""
+    seq = list(items)
+    if full or limit <= 0 or len(seq) <= limit:
+        return seq, False, 0
+    return seq[:limit], True, len(seq) - limit
+
+
+_AST_FIXTURE_DIRS: frozenset[str] = frozenset({"scenarios", "fixtures"})
+_MODULE_SRC_ROOTS: frozenset[str] = frozenset(
+    {"src", "app", "lib", "packages", "apps", "services"}
+)
+
+
+def is_fixture_subtree(rel_posix: str) -> bool:
+    """Return True for scenario/lab/fixture subtrees excluded from AST (CON-07)."""
+    norm = rel_posix.strip().replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = norm.split("/")
+    if any(seg in _AST_FIXTURE_DIRS for seg in parts):
+        return True
+    return norm == "tests/lab" or norm.startswith("tests/lab/")
+
+
+def resolve_module_bucket(rel_path: str) -> str:
+    """Resolve granular package bucket for <svc>/src/<pkg>/<subpkg> (CON-14)."""
+    cleaned = rel_path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    parts = [p for p in cleaned.strip("/").split("/") if p]
+    if len(parts) <= 1:
+        return "(root)"
+    if parts[0] in _MODULE_SRC_ROOTS and len(parts) > 2:
+        depth = 3 if len(parts) > 3 else 2
+        return "/".join(parts[:depth])
+    if len(parts) > 3 and parts[1] in _MODULE_SRC_ROOTS:
+        depth = 4 if len(parts) > 4 else 3
+        return "/".join(parts[:depth])
+    return "/".join(parts[: min(2, len(parts) - 1)])

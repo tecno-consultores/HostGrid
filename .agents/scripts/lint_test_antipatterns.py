@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import ipaddress
 import json
 import os
 import re
@@ -30,8 +31,6 @@ SCOPE_DIR_PARTS: frozenset[str] = frozenset(
     {"cypress", "e2e", "pages", "playwright", "screenplay", "test", "tests"}
 )
 AUTO_DETECT_DIRS: tuple[str, ...] = (
-    "server",
-    "web",
     "vue3",
     "react-frontend",
     "mobile-appium",
@@ -44,7 +43,6 @@ AUTO_DETECT_DIRS: tuple[str, ...] = (
     "frontend",
     "src",
     "tests",
-    "test",
     "e2e",
     "vibe-rescue",
     ".agents/scripts",
@@ -159,6 +157,28 @@ RE_GATE_FN = re.compile(
 PY_AUDIT_FIELDS: frozenset[str] = frozenset(
     {"actor_username", "resource_display_name"}
 )
+PY_INET_ORM_FIELDS: frozenset[str] = frozenset(
+    {
+        "actor_ip",
+        "client_ip",
+        "source_ip",
+        "remote_ip",
+        "ip_address",
+        "source_cidr",
+        "network_cidr",
+    }
+)
+PY_ORM_MOCK_CTORS: frozenset[str] = frozenset(
+    {"SimpleNamespace", "MagicMock", "Mock", "AsyncMock", "AuditLog"}
+)
+PY_ORM_IMPORT_ROOTS: frozenset[str] = frozenset({"sqlalchemy", "asyncpg"})
+PY_ORM_CONTEXT_NAMES: frozenset[str] = frozenset(
+    {"MockDbSession", "AsyncSession", "AuditLog"}
+)
+PY_ORM_ROW_NAMES: frozenset[str] = frozenset(
+    {"row", "mock_row", "audit_row", "log_row", "record"}
+)
+PY_ORM_ROW_SUFFIXES: tuple[str, ...] = ("_row", "_log", "_orm", "_record")
 PY_MOCK_CTORS: frozenset[str] = frozenset({"AsyncMock", "MagicMock"})
 PY_PATCH_FUNCS: frozenset[str] = frozenset({"patch", "object", "setattr"})
 PY_ANTI_EXEMPT_TAG = "qa-py-anti-ok"
@@ -1035,6 +1055,123 @@ def _check_py_hardcoded_gate_pass(
     return violations
 
 
+def _is_ip_or_cidr_str(node: ast.expr) -> bool:
+    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        return False
+    raw = node.value.strip()
+    if not raw:
+        return False
+    try:
+        ipaddress.ip_network(raw, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_orm_import(node: ast.AST) -> bool:
+    if isinstance(node, ast.Import):
+        return any(a.name.split(".")[0] in PY_ORM_IMPORT_ROOTS for a in node.names)
+    if isinstance(node, ast.ImportFrom) and node.module:
+        return node.module.split(".")[0] in PY_ORM_IMPORT_ROOTS
+    return False
+
+
+def _is_orm_symbol(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in PY_ORM_CONTEXT_NAMES
+    return isinstance(node, ast.ClassDef) and node.name in PY_ORM_CONTEXT_NAMES
+
+
+def _has_py_orm_db_context(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if _is_orm_import(node) or _is_orm_symbol(node):
+            return True
+    return False
+
+
+def _is_orm_row_var_name(name: str) -> bool:
+    low = name.lower()
+    return low in PY_ORM_ROW_NAMES or low.endswith(PY_ORM_ROW_SUFFIXES)
+
+
+def _assigned_simple_names(targets: Sequence[ast.expr]) -> list[str]:
+    return [tgt.id for tgt in targets if isinstance(tgt, ast.Name)]
+
+
+def _collect_orm_mock_var_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        if _call_leaf_name(node.value.func) in PY_ORM_MOCK_CTORS:
+            names.update(_assigned_simple_names(node.targets))
+    return names
+
+
+def _inet_attr_hit(
+    target: ast.expr, value: ast.expr, mock_vars: set[str]
+) -> tuple[int, str] | None:
+    if not isinstance(target, ast.Attribute) or target.attr not in PY_INET_ORM_FIELDS:
+        return None
+    if not isinstance(target.value, ast.Name):
+        return None
+    var_id = target.value.id
+    if var_id not in mock_vars and not _is_orm_row_var_name(var_id):
+        return None
+    return (value.lineno, target.attr) if _is_ip_or_cidr_str(value) else None
+
+
+def _inet_call_hits(node: ast.Call) -> list[tuple[int, str]]:
+    if _call_leaf_name(node.func) not in PY_ORM_MOCK_CTORS:
+        return []
+    return [
+        (kw.value.lineno, kw.arg)
+        for kw in node.keywords
+        if kw.arg in PY_INET_ORM_FIELDS and _is_ip_or_cidr_str(kw.value)
+    ]
+
+
+def _inet_orm_hits_in_node(
+    node: ast.AST, mock_vars: set[str]
+) -> list[tuple[int, str]]:
+    if isinstance(node, ast.Call):
+        return _inet_call_hits(node)
+    if isinstance(node, ast.Assign):
+        hits = [_inet_attr_hit(tgt, node.value, mock_vars) for tgt in node.targets]
+        return [h for h in hits if h is not None]
+    if isinstance(node, ast.AnnAssign) and node.value is not None:
+        hit = _inet_attr_hit(node.target, node.value, mock_vars)
+        return [hit] if hit is not None else []
+    return []
+
+
+def _check_py_orm_inet_string_mocks(
+    tree: ast.Module, rel_file: str, raw_lines: list[str]
+) -> list[Violation]:
+    if not _has_py_orm_db_context(tree):
+        return []
+    mock_vars = _collect_orm_mock_var_names(tree)
+    rem = (
+        "Instanciar ipaddress.IPv4Address/IPv6Address/ip_network nativo "
+        "(paridad asyncpg/PostgreSQL) o anotar # qa-py-anti-ok si es payload HTTP."
+    )
+    violations: list[Violation] = []
+    for node in ast.walk(tree):
+        for line_no, field_name in _inet_orm_hits_in_node(node, mock_vars):
+            if not _has_py_anti_exempt(raw_lines, line_no):
+                violations.append(
+                    Violation(
+                        "QA-PY-ANTI-004",
+                        rel_file,
+                        line_no,
+                        f"Literal str IP/CIDR asignado a campo ORM '{field_name}' "
+                        "(QA-DB-TYPES-01).",
+                        rem,
+                    )
+                )
+    return violations
+
+
 def _check_python_ast_antipatterns(
     rel_file: str, raw_text: str
 ) -> list[Violation]:
@@ -1053,6 +1190,7 @@ def _check_python_ast_antipatterns(
         *_check_py_blind_audit_mock(tree, rel_file, raw_lines),
         *_check_py_uuid_audit_fields(tree, rel_file, raw_lines),
         *_check_py_hardcoded_gate_pass(tree, rel_file, raw_lines),
+        *_check_py_orm_inet_string_mocks(tree, rel_file, raw_lines),
     ]
 
 
@@ -1102,15 +1240,86 @@ def _audit_single_file(
             )
         extractor = _extract_py_page_classes if is_python else _extract_ts_page_classes
         page_records.extend(extractor(rel_file, clean_text))
+        if not is_python and RE_TEST_FILE.search(rel_file):
+            violations.extend(
+                _check_vrt_and_live_clock_antipatterns(rel_file, clean_text)
+            )
     if is_python:
         violations.extend(_check_python_ast_antipatterns(rel_file, raw_text))
     return violations
 
 
+RE_VRT_SCREENSHOT = re.compile(r"\btoHaveScreenshot\s*\(")
+RE_VRT_ANIMATIONS_DISABLED = re.compile(r"""animations\s*:\s*['"]disabled['"]""")
+RE_LIVE_DATE_CALL = re.compile(r"\b(?:new\s+Date\s*\(\s*\)|Date\.now\s*\(\s*\))")
+RE_FAKE_CLOCK_GUARD = re.compile(
+    r"\b(?:page\.clock|useFakeTimers|setSystemTime|freeze|freezegun|QA11X_REFERENCE_DATE)\b"
+)
+RE_TEMPORAL_SPEC_HINT = re.compile(
+    r"\b(?:starts_at|ends_at|timezoneId|dst|spring_forward|fall_back|expires_at|ttl)\b",
+    re.IGNORECASE,
+)
+
+
+def _first_matching_line(clean_text: str, pattern: re.Pattern[str]) -> int | None:
+    for idx, line in enumerate(clean_text.splitlines(), start=1):
+        if pattern.search(line):
+            return idx
+    return None
+
+
+def _check_vrt_and_live_clock_antipatterns(
+    rel_file: str, clean_text: str
+) -> list[Violation]:
+    """Detecta QA-UI-ANTI-006 (VRT sin animations) y QA-UI-ANTI-007 (reloj vivo)."""
+    found: list[Violation] = []
+    if RE_VRT_SCREENSHOT.search(clean_text) and not RE_VRT_ANIMATIONS_DISABLED.search(
+        clean_text
+    ):
+        line_no = _first_matching_line(clean_text, RE_VRT_SCREENSHOT) or 1
+        found.append(
+            Violation(
+                rule_id="QA-UI-ANTI-006",
+                file=rel_file,
+                line=line_no,
+                message=(
+                    "toHaveScreenshot() sin animations: 'disabled' provoca "
+                    "flakiness visual en CI."
+                ),
+                remediation=(
+                    "Pasa { animations: 'disabled', caret: 'hide' } a "
+                    "toHaveScreenshot() o fíjalo en playwright.config.ts."
+                ),
+            )
+        )
+    if (
+        RE_TEMPORAL_SPEC_HINT.search(clean_text)
+        and RE_LIVE_DATE_CALL.search(clean_text)
+        and not RE_FAKE_CLOCK_GUARD.search(clean_text)
+    ):
+        line_no = _first_matching_line(clean_text, RE_LIVE_DATE_CALL) or 1
+        found.append(
+            Violation(
+                rule_id="QA-UI-ANTI-007",
+                file=rel_file,
+                line=line_no,
+                message=(
+                    "Uso de new Date()/Date.now() vivo en spec temporal/DST "
+                    "sin reloj congelado."
+                ),
+                remediation=(
+                    "Inyecta reloj determinista con page.clock.install() / "
+                    "vi.useFakeTimers() / QA11X_REFERENCE_DATE."
+                ),
+            )
+        )
+    return found
+
+
 def audit_paths(
     target_paths: Sequence[str], base_dir: Path | None = None
 ) -> tuple[list[Violation], list[str], int]:
-    """Ejecuta las reglas QA-UI-ANTI-001..005 y QA-PY-ANTI-001..003."""
+    """Ejecuta las reglas QA-UI-ANTI-001..005 y QA-PY-ANTI-001..004."""
     root = (base_dir or Path.cwd()).resolve()
     files, missing = collect_target_files(target_paths, root)
     violations: list[Violation] = []
@@ -1128,7 +1337,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Linter estático QA-11X de antipatrones UI/Python "
-            "(QA-UI-ANTI-001..005 / QA-PY-ANTI-001..003)."
+            "(QA-UI-ANTI-001..005 / QA-PY-ANTI-001..004)."
         )
     )
     parser.add_argument(

@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-CALM_DOCKER_IMAGE="${QA_NODE_IMAGE:-sinfallas/base-node-ionic:26@sha256:6f47c02a88b79e8123ee461b2098fedc553ab253df81e13f9bb9a21e5a6b2a77}"
+CALM_DOCKER_IMAGE="${QA_NODE_IMAGE:-sinfallas/base-node-ionic:26@sha256:3349056a95914ff0d8ea2373ef21f9519d2350c5fbf14cbc99b5b87b1904ccf9}"
 ARCH_ARG=""
 ARCH_EXPLICIT=0
 PROFILE_ARG="auto"
@@ -86,8 +86,14 @@ fi
 detect_declared_tier() {
   local cfg="${REPO_ROOT}/.qa-11x.json"
   if [ -f "${cfg}" ]; then
-    local matched
-    matched="$(sed -n 's/.*"tier"[[:space:]]*:[[:space:]]*"\([a-zA-Z]*\)".*/\1/p' "${cfg}" | head -n 1 | tr '[:upper:]' '[:lower:]')"
+    local matched=""
+    if command -v jq >/dev/null 2>&1; then
+      matched="$(jq -r 'if type=="object" and (.tier|type)=="string" then (.tier|ascii_downcase) else "" end' "${cfg}" 2>/dev/null || true)"
+    elif { [ -f /.dockerenv ] || [ "${QA_IN_CONTAINER:-0}" = "1" ]; } && command -v python3 >/dev/null 2>&1; then
+      matched="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); t=d.get("tier") if isinstance(d,dict) else None; print(t.lower() if isinstance(t,str) else "")' "${cfg}" 2>/dev/null || true)"
+    else
+      matched="$(docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -v "${cfg}:/cfg.json:ro" "${PY_IMG:-sinfallas/base-python-uv:3.15@sha256:b7b2fe03853e3e26229d3f61bb0a92ccfae3251b450eb402cd5f9c57e0e530f7}" python3 -c 'import json; d=json.load(open("/cfg.json",encoding="utf-8")); t=d.get("tier") if isinstance(d,dict) else None; print(t.lower() if isinstance(t,str) else "")' 2>/dev/null || true)"
+    fi
     case "${matched}" in
       starter | standard | enterprise)
         printf '%s' "${matched}"
@@ -96,6 +102,18 @@ detect_declared_tier() {
     esac
   fi
   printf 'standard'
+}
+
+is_calm_declined_in_config() {
+  local cfg="${REPO_ROOT}/.qa-11x.json"
+  [ -f "${cfg}" ] || return 1
+  local val=""
+  if command -v jq >/dev/null 2>&1; then
+    val="$(jq -r 'if type=="object" and (.governanceDocs|type)=="object" then (.governanceDocs["architecture/calm.json"] // "") else "" end' "${cfg}" 2>/dev/null || true)"
+  elif { [ -f /.dockerenv ] || [ "${QA_IN_CONTAINER:-0}" = "1" ]; } && command -v python3 >/dev/null 2>&1; then
+    val="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); g=d.get("governanceDocs") if isinstance(d,dict) else None; print(g.get("architecture/calm.json","") if isinstance(g,dict) else "")' "${cfg}" 2>/dev/null || true)"
+  fi
+  [ "${val}" = "declined" ]
 }
 
 resolve_default_calm_arch() {
@@ -117,6 +135,10 @@ resolve_default_calm_arch() {
   local is_upstream=0
   if [ "${PROFILE_ARG}" = "qa-11x-self" ] || { [ -f "${REPO_ROOT}/scripts/generar-manifiesto.py" ] && [ -f "${REPO_ROOT}/manifest.json" ]; }; then
     is_upstream=1
+  fi
+  if [ "${is_upstream}" -eq 0 ] && is_calm_declined_in_config; then
+    printf '⚠️ [SKIPPED] architecture/calm.json marcado como declined en .qa-11x.json.\n'
+    exit 0
   fi
   local effective_tier
   effective_tier="$(detect_declared_tier)"
@@ -414,6 +436,25 @@ const collectControlTargetRefs = (entry) => {
   return refs;
 };
 
+const BUNDLED_CALM_REQUIREMENT_URL_RE =
+  /^https:\/\/calm\.finos\.org\/(?:release\/[0-9.]+|draft\/[0-9-]+|schemas)\/meta\/[A-Za-z0-9._/-]+\.json$/;
+
+const isAllowedRequirementUrl = (rawUrl) => {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("\0")) return false;
+  if (/^https?:\/\//i.test(trimmed)) {
+    return !trimmed.includes("..") && BUNDLED_CALM_REQUIREMENT_URL_RE.test(trimmed);
+  }
+  if (path.isAbsolute(trimmed)) return false;
+  const resolved = path.resolve(root, trimmed);
+  const rel = path.relative(root, resolved);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return false;
+  const realRelSchema = path.relative(root, fs.realpathSync(resolved));
+  return !(realRelSchema === ".." || realRelSchema.startsWith(`..${path.sep}`) || path.isAbsolute(realRelSchema));
+};
+
 const controls = doc.controls && typeof doc.controls === "object" && !Array.isArray(doc.controls) ? doc.controls : null;
 if (!controls) {
   if (isUpstream) {
@@ -434,6 +475,16 @@ if (!controls) {
     if (entry && (entry.enabled === false || !entry.description || !Array.isArray(entry.requirements) || entry.requirements.length === 0)) {
       if (!isUpstream || !REQUIRED_CONTROLS.includes(ctrlId)) {
         errors.push(`[INACTIVE_CONTROL] Control inactivo o incompleto: ${ctrlId}`);
+      }
+    }
+    if (entry && Array.isArray(entry.requirements)) {
+      for (const req of entry.requirements) {
+        if (req && typeof req === "object" && typeof req["requirement-url"] === "string" && req["requirement-url"].trim()) {
+          const reqUrl = req["requirement-url"].trim();
+          if (!isAllowedRequirementUrl(reqUrl)) {
+            errors.push(`[UNBUNDLED_REQUIREMENT_URL] Control ${ctrlId} usa requirement-url externo o inexistente (${reqUrl}); usa https://calm.finos.org/release/1.2/meta/control-requirement.json o un JSON Schema local.`);
+          }
+        }
       }
     }
     const targetRefs = collectControlTargetRefs(entry);

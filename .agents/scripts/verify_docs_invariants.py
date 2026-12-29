@@ -134,6 +134,9 @@ from _docs_invariants_counts import (  # noqa: E402
     check_active_docs as check_active_docs,
 )
 from _docs_invariants_counts import (  # noqa: E402
+    check_active_security_standard_parity as check_active_security_standard_parity,
+)
+from _docs_invariants_counts import (  # noqa: E402
     check_cognitive_budgets as check_cognitive_budgets,
 )
 from _docs_invariants_counts import (  # noqa: E402
@@ -163,6 +166,7 @@ def validate_repository_docs(root: Path) -> list[str]:
         *check_cognitive_budgets(root, upstream=True),
         *check_security_section_numbering(root),
         *check_active_docs(root),
+        *check_active_security_standard_parity(root),
         *check_stale_surface_counts(root, counts),
         *check_dual_consumer_parity(root),
         *check_bilingual_readme_parity(root),

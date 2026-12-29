@@ -23,6 +23,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import cosign_sidecar  # noqa: E402
 import release_readiness_gate as rrg  # noqa: E402
 import track_findings_state as tfs  # noqa: E402
 import verify_diff_coverage as vdc  # noqa: E402
@@ -31,14 +32,25 @@ from _budgets import (  # noqa: E402
     STRUCTURAL_AST_RELATIONS,
     is_manifest_tracked_doc,
 )
-from _common import atomic_write_text, build_git_command  # noqa: E402
+from _common import (  # noqa: E402
+    atomic_write_text,
+    build_git_command,
+    reject_duplicate_json_keys,
+)
 
 EXIT_OK = 0
 EXIT_BLOCKED = 30
 EXIT_EVIDENCE_OR_DIVERGENCE = 30
 ATTESTATION_KEY_ENV = "QA11X_ATTESTATION_KEY"
+COSIGN_KEY_ENV = "QA11X_COSIGN_KEY"
 QA_EVIDENCE_REL = ".agents/.qa-evidence.json"
 CERTIFY_STATE_REL = ".agents/.cache/certify_state.json"
+MUTATION_SUMMARY_REL = ".agents/.cache/mutation_summary.json"
+MUTATION_SUMMARY_SCHEMA_VERSION = "1.0"
+VALID_MUTATION_MODES: frozenset[str] = frozenset({"full", "incremental"})
+VALID_MUTATION_STATUSES: frozenset[str] = frozenset(
+    {"PASSED", "FAILED", "SKIPPED", "PLANNED"}
+)
 MANIFEST_REL = "manifest.json"
 DEFAULT_REPORTS_DIR = ".agents/.cache/coverage"
 DEFAULT_OUTPUT_MD = ".agents/artifacts/PR_VERDICT.md"
@@ -102,6 +114,7 @@ class VerdictInputs:
     expected_tree_sha: str | None
     timestamp: str | None
     report_only: bool = False
+    cosign_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -579,7 +592,8 @@ def _has_coverage_reports(workspace_real: Path, reports_dir: str) -> bool:
     if not rep_path.is_dir():
         return False
     return any(
-        p.is_file() and p.suffix in {".xml", ".info"} for p in rep_path.iterdir()
+        p.is_file() and p.suffix in {".xml", ".info", ".out"}
+        for p in rep_path.iterdir()
     )
 
 
@@ -679,8 +693,20 @@ def _render_module_rows(
     return [f"| `{mod}` | {cnt} | {cov} |" for mod, cnt, cov in mod_rows]
 
 
+def _format_mutation_row(
+    mutation_summary: tuple[str, float | None, str] | None,
+) -> list[str]:
+    if mutation_summary is None:
+        return []
+    mode, msi_pct, status = mutation_summary
+    msi_label = f"`{msi_pct}%`" if msi_pct is not None else "`N/A`"
+    return [f"| Mutación AST | `{mode}` (`{status}`, MSI {msi_label}) |"]
+
+
 def _render_pr_verdict_markdown(
-    attestation: dict[str, Any], diff_cov: vdc.DiffCoverageReport
+    attestation: dict[str, Any],
+    diff_cov: vdc.DiffCoverageReport,
+    mutation_summary: tuple[str, float | None, str] | None = None,
 ) -> str:
     verdict = attestation["verdict"]
     icon = "✅" if verdict == VERDICT_MERGE_OK else "⛔"
@@ -724,6 +750,7 @@ def _render_pr_verdict_markdown(
                 f"ramas `{dc['branch_coverage_pct']}%`) |"
             ),
             f"| Sellos `.qa-evidence.json` | `{stages_lbl}` |",
+            *_format_mutation_row(mutation_summary),
             (
                 f"| Cortacircuitos BREAKER-42 | `blocked={br['blocked']}`, "
                 f"`max_streak={br['max_streak']}`, "
@@ -802,6 +829,70 @@ def _evaluate_gate_signals(
     return rrg_report, diff_cov
 
 
+def _load_optional_mutation_summary(
+    workspace_real: Path,
+) -> tuple[str, float | None, str] | None:
+    safe_path = resolve_contained_path(
+        workspace_real, MUTATION_SUMMARY_REL, must_exist=False
+    )
+    if not safe_path.exists():
+        return None
+    try:
+        raw = safe_path.read_text(encoding="utf-8")
+        doc = json.loads(raw, object_pairs_hook=reject_duplicate_json_keys)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise VerdictDivergenceError(f"mutation_summary.json inválido: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise VerdictDivergenceError("mutation_summary.json debe tener un objeto raíz.")
+    return _validate_mutation_summary_fields(doc)
+
+
+def _require_mutation_enum(value: Any, allowed: frozenset[str], label: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise VerdictDivergenceError(f"{label} inválido: {value!r}")
+    return value
+
+
+def _parse_finite_mutation_msi(raw_msi: Any) -> float:
+    if isinstance(raw_msi, bool) or not isinstance(raw_msi, (int, float)):
+        raise VerdictDivergenceError(
+            "mutation_summary.json requiere mutation_msi_pct numérico finito."
+        )
+    msi_val = float(raw_msi)
+    if not (math.isfinite(msi_val) and 0.0 <= msi_val <= 100.0):
+        raise VerdictDivergenceError(
+            f"mutation_msi_pct fuera de rango [0, 100]: {msi_val}"
+        )
+    return round(msi_val, 2)
+
+
+def _validate_mutation_msi(raw_msi: Any, status: str) -> float | None:
+    if raw_msi is None:
+        if status in {"SKIPPED", "PLANNED"}:
+            return None
+        raise VerdictDivergenceError(
+            f"mutation_msi_pct obligatorio cuando status={status!r}."
+        )
+    return _parse_finite_mutation_msi(raw_msi)
+
+
+def _validate_mutation_summary_fields(
+    doc: dict[str, Any],
+) -> tuple[str, float | None, str]:
+    if doc.get("schema_version") != MUTATION_SUMMARY_SCHEMA_VERSION:
+        raise VerdictDivergenceError(
+            "mutation_summary.json requiere "
+            f"schema_version={MUTATION_SUMMARY_SCHEMA_VERSION!r}."
+        )
+    mode = _require_mutation_enum(
+        doc.get("mutation_mode"), VALID_MUTATION_MODES, "mutation_mode"
+    )
+    status = _require_mutation_enum(
+        doc.get("status"), VALID_MUTATION_STATUSES, "mutation status"
+    )
+    return mode, _validate_mutation_msi(doc.get("mutation_msi_pct"), status), status
+
+
 def _build_attestation_payload(
     inputs: VerdictInputs,
     workspace_real: Path,
@@ -869,6 +960,7 @@ def generate_pr_verdict(
     breaker = _load_breaker_snapshot(workspace_real, base_ref=inputs.base_ref)
     _validate_minimum_evidence(inputs, workspace_real, evidence_stages, breaker)
     rrg_report, diff_cov = _evaluate_gate_signals(inputs, workspace_real)
+    mutation_summary = _load_optional_mutation_summary(workspace_real)
 
     attestation = _build_attestation_payload(
         inputs,
@@ -881,7 +973,9 @@ def generate_pr_verdict(
             diff_cov=diff_cov,
         ),
     )
-    md_text = _render_pr_verdict_markdown(attestation, diff_cov)
+    md_text = _render_pr_verdict_markdown(
+        attestation, diff_cov, mutation_summary=mutation_summary
+    )
     try:
         atomic_write_text(safe_md, md_text)
         _write_private_json(safe_json, attestation)
@@ -889,6 +983,16 @@ def generate_pr_verdict(
         raise VerdictDivergenceError(
             f"Error escribiendo artefactos PR_VERDICT: {exc}"
         ) from exc
+    resolved_cosign_key = inputs.cosign_key or os.environ.get(COSIGN_KEY_ENV) or None
+    if resolved_cosign_key:
+        try:
+            cosign_sidecar.sign_artifact_detached(
+                safe_json, Path(resolved_cosign_key), workspace=workspace_real
+            )
+        except (cosign_sidecar.CosignSidecarError, OSError, ValueError) as exc:
+            raise VerdictDivergenceError(
+                f"Error firmando sidecar Cosign offline: {exc}"
+            ) from exc
     exit_code = (
         EXIT_OK
         if (attestation["verdict"] != VERDICT_BLOCKED or inputs.report_only)
@@ -922,6 +1026,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Retorna 0 incluso cuando el veredicto es BLOQUEADO (modo informativo).",
     )
+    parser.add_argument(
+        "--cosign-key",
+        default=None,
+        help=(
+            "Ruta externa a clave privada PEM Cosign para emitir sidecar "
+            ".cosign.bundle offline (I1)."
+        ),
+    )
     return parser
 
 
@@ -939,6 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_tree_sha=args.expected_tree_sha,
         timestamp=args.timestamp,
         report_only=bool(args.report_only),
+        cosign_key=args.cosign_key,
     )
     try:
         code, attestation, _ = generate_pr_verdict(

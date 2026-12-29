@@ -40,9 +40,13 @@ _UNIT_SUFFIXES = (
     ".test.vue",
     ".test.svelte",
     ".spec.svelte",
+    ".test.astro",
+    ".spec.astro",
 )
-_UI_EXTENSIONS = frozenset({".vue", ".tsx", ".jsx", ".svelte"})
-_CODE_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte"})
+_UI_EXTENSIONS = frozenset({".vue", ".tsx", ".jsx", ".svelte", ".astro"})
+_CODE_EXTENSIONS = frozenset(
+    {".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".astro"}
+)
 _COMPOUND_TEST_EXTS = frozenset({".unit", ".spec", ".test"})
 _NON_COMPONENT_FILES = frozenset(
     {
@@ -78,6 +82,16 @@ _NON_COMPONENT_FILES = frozenset(
         "+error.svelte",
         "app.vue",
         "error.vue",
+        "root.tsx",
+        "root.jsx",
+        "__root.tsx",
+        "__root.jsx",
+        "entry.client.tsx",
+        "entry.client.jsx",
+        "entry.server.tsx",
+        "entry.server.jsx",
+        "404.astro",
+        "500.astro",
     }
 )
 _ROUTE_PAGE_BASENAMES = frozenset({"page.tsx", "page.jsx", "+page.svelte"})
@@ -90,6 +104,13 @@ _FRAMEWORK_UI_CONFIGS = (
     "next.config.js",
     "next.config.ts",
     "next.config.mjs",
+    "astro.config.mjs",
+    "astro.config.ts",
+    "astro.config.js",
+    "astro.config.cjs",
+    "react-router.config.ts",
+    "react-router.config.js",
+    "react-router.config.mjs",
     *_NUXT_CONFIG_FILES,
 )
 _SRC_UI_SUBDIRS = ("components", "views", "pages", "routes", "lib", "app")
@@ -138,7 +159,7 @@ def _is_ui_component(filename: str) -> bool:
 
 
 def _is_nuxt_layout_vue(path: Path) -> bool:
-    return path.suffix == ".vue" and "layouts" in path.parent.parts
+    return path.suffix in (".vue", ".astro") and "layouts" in path.parent.parts
 
 
 def _scan_frontend_files(frontend_dirs: list[Path]) -> tuple[list[str], set[str]]:
@@ -195,7 +216,7 @@ def _resolve_stack_ui_dirs(stack_dir: Path) -> list[Path]:
 
 def _collect_stack_roots(repo_root: Path) -> list[tuple[Path, Path | None]]:
     roots: list[tuple[Path, Path | None]] = []
-    for stack_name in ("web", "vue3", "react-frontend", "frontend"):
+    for stack_name in ("vue3", "react-frontend", "frontend"):
         stack_dir = repo_root / stack_name
         for ui_dir in _resolve_stack_ui_dirs(stack_dir):
             roots.append((ui_dir, stack_dir))
@@ -508,10 +529,70 @@ def _validate_flutter_widgets_if_present(repo_root: Path) -> int | None:
     return 0
 
 
+_EXEMPT_RAZOR_BASENAMES = frozenset(
+    {
+        "_imports.razor",
+        "app.razor",
+        "routes.razor",
+        "mainlayout.razor",
+        "navmenu.razor",
+        "error.razor",
+        "redirecttologin.razor",
+        "_host.cshtml",
+        "_layout.cshtml",
+        "_viewimports.cshtml",
+        "_viewstart.cshtml",
+    }
+)
+
+
+def _is_blazor_component_tested(
+    stem: str, test_files: list[Path], test_contents: list[str]
+) -> bool:
+    low = stem.lower()
+    if any(tf.name.lower() in (f"{low}test.cs", f"{low}tests.cs") for tf in test_files):
+        return True
+    return any(
+        f"RenderComponent<{stem}>" in body or f"Render<{stem}>" in body
+        for body in test_contents
+    )
+
+
+def _validate_blazor_components_if_present(repo_root: Path) -> int | None:
+    razor_files = [
+        p
+        for p in _iter_files([repo_root])
+        if p.suffix == ".razor" and p.name.lower() not in _EXEMPT_RAZOR_BASENAMES
+    ]
+    if not razor_files:
+        return None
+    cs_tests = [
+        p
+        for p in _iter_files([repo_root])
+        if re.search(r"Tests?\.cs$", p.name, re.IGNORECASE)
+    ]
+    test_contents = [_read_unit_safe(str(tf)) or "" for tf in cs_tests]
+    orphans = [
+        os.path.relpath(str(rf), repo_root)
+        for rf in razor_files
+        if not _is_blazor_component_tested(rf.stem, cs_tests, test_contents)
+    ]
+    if orphans:
+        return _report_orphans(orphans, len(razor_files), len(cs_tests))
+    print(
+        f"✔ [UI Orphans] {len(razor_files)} componentes Blazor/Razor / "
+        f"{len(cs_tests)} suites bUnit (0 huérfanos)."
+    )
+    return 0
+
+
 def _handle_no_js_frontend(repo_root: Path, exit_skipped_code: int) -> int:
     flutter_rc = _validate_flutter_widgets_if_present(repo_root)
     if flutter_rc is not None:
         return flutter_rc
+    blazor_rc = _validate_blazor_components_if_present(repo_root)
+    if blazor_rc is not None:
+        return blazor_rc
     print("⚠️ SKIPPED [UI Orphans]: Sin directorio frontend activo.")
     return exit_skipped_code
 

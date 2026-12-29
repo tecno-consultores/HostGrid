@@ -47,6 +47,18 @@ _USES_RE = re.compile(r"^\s*(?:-\s+)?uses\s*:\s*([^\s#]+)")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _CI_ESCAPE_RE = re.compile(re.escape(_DOL + _DOL) + r"[({][A-Za-z_]")
 _MAKE_PWD_RE = re.compile(re.escape(_DOL) + r"(?:\(PWD\)|\{PWD\})")
+_UNTRUSTED_GHA_RE = re.compile(
+    re.escape(_DOL + "{{")
+    + r"\s*(?:github\.head_ref|github\.event\."
+    + r"(?:pull_request|issue|comment|discussion|commits|head_commit|pages|review)"
+    + r"\.[A-Za-z0-9_.\[\]]{1,80})\s*\}\}"
+)
+_RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run\s*:(.*)$")
+_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*$")
+_PR_HEAD_REF_RE = re.compile(r"github\.(?:event\.pull_request\.head|head_ref)\b")
+_PERSIST_CREDS_FALSE_RE = re.compile(
+    r"persist-credentials\s*:\s*false\b", re.IGNORECASE
+)
 _IGNORED_MAKE_DIRS = CANONICAL_IGNORED_DIRS | {"tests", "test", "__tests__"}
 
 
@@ -114,6 +126,199 @@ def _check_uses(src_path: Path, src_txt: str, errors: list[str]) -> None:
             )
 
 
+def _leading_spaces(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _is_exempt_line(line: str, prev: str, marker: str) -> bool:
+    stripped = line.lstrip()
+    return (
+        not stripped
+        or stripped.startswith("#")
+        or marker in line
+        or marker in prev
+    )
+
+
+def _record_run_inject_error(
+    src_path: Path, line_ctx: tuple[int, str, str], target: str, errors: list[str]
+) -> None:
+    line_no, line, prev = line_ctx
+    if not _is_exempt_line(line, prev, "sec-ci-inject-ok") and _UNTRUSTED_GHA_RE.search(
+        target
+    ):
+        errors.append(
+            f"{src_path}:{line_no}: [SEC-CI-INJECT-01] template-injection "
+            "en bloque run:; pase la expresión por env:"
+        )
+
+
+def _check_run_template_injection(
+    src_path: Path, lines: list[str], errors: list[str]
+) -> None:
+    if any("sec-ci-inject-ok" in ln for ln in lines[:5]):
+        return
+    in_run, run_indent, prev = False, -1, ""
+    for line_no, line in enumerate(lines, 1):
+        if in_run and line.strip() and _leading_spaces(line) <= run_indent:
+            in_run = False
+        if in_run:
+            _record_run_inject_error(src_path, (line_no, line, prev), line, errors)
+        else:
+            in_run, run_indent = _inspect_single_run_line(
+                src_path, (line_no, line, prev), errors
+            )
+        prev = line
+
+
+def _inspect_single_run_line(
+    src_path: Path,
+    line_ctx: tuple[int, str, str],
+    errors: list[str],
+) -> tuple[bool, int]:
+    _, line, _ = line_ctx
+    match = _RUN_KEY_RE.match(line)
+    if not match:
+        return False, -1
+    after = match.group(2).strip()
+    if _BLOCK_SCALAR_RE.match(after):
+        return True, len(match.group(1))
+    _record_run_inject_error(src_path, line_ctx, after, errors)
+    return False, -1
+
+
+def _effective_key_indent(line: str) -> tuple[int, int, str, bool]:
+    item_indent = _leading_spaces(line)
+    sliced = line[item_indent:]
+    is_dash = sliced.startswith("- ")
+    rest = sliced[2:].lstrip(" ") if is_dash else sliced
+    key_indent = item_indent + (len(sliced) - len(rest)) if is_dash else item_indent
+    return item_indent, key_indent, rest, is_dash
+
+
+def _find_step_start(lines: list[str], uses_idx: int, key_indent: int) -> int:
+    start = uses_idx
+    for idx in range(uses_idx - 1, -1, -1):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _leading_spaces(lines[idx]) < key_indent:
+            return idx if stripped.startswith("- ") else start
+        start = idx
+    return start
+
+
+def _find_step_end(lines: list[str], uses_idx: int, key_indent: int) -> int:
+    end = uses_idx
+    for idx in range(uses_idx + 1, len(lines)):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _leading_spaces(lines[idx]) < key_indent:
+            break
+        end = idx
+    return end
+
+
+def _collect_step_with_lines(lines: list[str], uses_idx: int) -> list[str]:
+    _, key_indent, _, is_dash = _effective_key_indent(lines[uses_idx])
+    start = uses_idx if is_dash else _find_step_start(lines, uses_idx, key_indent)
+    end = _find_step_end(lines, uses_idx, key_indent)
+    collected: list[str] = []
+    with_indent = -1
+    for cur in lines[start : end + 1]:
+        stripped = cur.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        with_indent = _accumulate_with_line(
+            cur, stripped, (key_indent, with_indent), collected
+        )
+    return collected
+
+
+def _accumulate_with_line(
+    cur: str,
+    stripped: str,
+    indents: tuple[int, int],
+    collected: list[str],
+) -> int:
+    key_indent, with_indent = indents
+    item_indent, cur_key_indent, rest, _ = _effective_key_indent(cur)
+    if with_indent >= 0 and item_indent > with_indent:
+        collected.append(stripped)
+        return with_indent
+    if cur_key_indent == key_indent and rest.startswith("with:"):
+        return cur_key_indent
+    return -1
+
+
+def _is_checkout_step(line: str) -> bool:
+    match = _USES_RE.match(line)
+    if not match:
+        return False
+    target = match.group(1).strip(_DQ + _SQ).lower()
+    return target.startswith("actions/checkout")
+
+
+def _check_checkout_zizmor(
+    src_path: Path, lines: list[str], errors: list[str]
+) -> None:
+    has_pr_target = any(
+        "pull_request_target" in ln and not ln.lstrip().startswith("#") for ln in lines
+    )
+    skip_pr = any("sec-ci-pr-target-ok" in ln for ln in lines[:5])
+    skip_arti = any("sec-ci-artipacked-ok" in ln for ln in lines[:5])
+    for idx, line in enumerate(lines):
+        if not _is_checkout_step(line):
+            continue
+        prev = lines[idx - 1] if idx > 0 else ""
+        with_lines = _collect_step_with_lines(lines, idx)
+        _check_checkout_step_rules(
+            src_path,
+            (idx + 1, line, prev),
+            (has_pr_target, skip_pr, skip_arti),
+            with_lines,
+            errors,
+        )
+
+
+def _check_checkout_step_rules(
+    src_path: Path,
+    line_ctx: tuple[int, str, str],
+    flags: tuple[bool, bool, bool],
+    with_lines: list[str],
+    errors: list[str],
+) -> None:
+    line_no, line, prev = line_ctx
+    has_pr_target, skip_pr, skip_arti = flags
+    unsafe_ref = any(
+        wl.startswith("ref:") and _PR_HEAD_REF_RE.search(wl) for wl in with_lines
+    )
+    pr_exempt = (
+        skip_pr
+        or _is_exempt_line(line, prev, "sec-ci-pr-target-ok")
+        or any("sec-ci-pr-target-ok" in wl.lower() for wl in with_lines)
+    )
+    if has_pr_target and not pr_exempt and unsafe_ref:
+        errors.append(
+            f"{src_path}:{line_no}: [SEC-CI-PR-TARGET-01] pull_request_target "
+            "con checkout inseguro de github.event.pull_request.head.*"
+        )
+    has_persist_false = any(_PERSIST_CREDS_FALSE_RE.search(wl) for wl in with_lines)
+    arti_exempt = skip_arti or _is_exempt_line(line, prev, "sec-ci-artipacked-ok")
+    if not arti_exempt and not has_persist_false:
+        errors.append(
+            f"{src_path}:{line_no}: [SEC-CI-ARTIPACKED-01] actions/checkout "
+            "sin with.persist-credentials: false"
+        )
+
+
+def _check_zizmor_security(src_path: Path, src_txt: str, errors: list[str]) -> None:
+    lines = src_txt.splitlines()
+    _check_run_template_injection(src_path, lines, errors)
+    _check_checkout_zizmor(src_path, lines, errors)
+
+
 def _check_ci_escape(src_path: Path, src_txt: str, errors: list[str]) -> None:
     for line_no, line in _iter_active_lines(src_txt.splitlines(), "qa-ci-escape-ok"):
         if _CI_ESCAPE_RE.search(line):
@@ -144,6 +349,13 @@ def _load_yaml_doc(path: Path, txt: str, errors: list[str]) -> dict[str, Any] | 
     return doc
 
 
+def _has_valid_job_timeout(job_cfg: Any) -> bool:
+    if isinstance(job_cfg, dict) and job_cfg.get("uses"):
+        return True
+    timeout = job_cfg.get("timeout-minutes") if isinstance(job_cfg, dict) else None
+    return isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0
+
+
 def _validate_workflow_jobs(
     wf_path: Path, doc: dict[str, Any], errors: list[str]
 ) -> None:
@@ -154,8 +366,7 @@ def _validate_workflow_jobs(
         errors.append(f"{wf_path}: falta jobs:")
         return
     for job_name, job_cfg in jobs.items():
-        timeout = job_cfg.get("timeout-minutes") if isinstance(job_cfg, dict) else None
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+        if not _has_valid_job_timeout(job_cfg):
             errors.append(f"{wf_path}: job {job_name!r} sin timeout-minutes > 0")
 
 
@@ -178,6 +389,7 @@ def _validate_workflows(root: Path, errors: list[str]) -> int:
         _check_plaintext_secrets(rel, txt, errors)
         _check_uses(rel, txt, errors)
         _check_ci_escape(rel, txt, errors)
+        _check_zizmor_security(rel, txt, errors)
     return len(files)
 
 
@@ -199,6 +411,7 @@ def _validate_actions(root: Path, errors: list[str]) -> int:
         _check_plaintext_secrets(rel, txt, errors)
         _check_uses(rel, txt, errors)
         _check_ci_escape(rel, txt, errors)
+        _check_zizmor_security(rel, txt, errors)
     return len(files)
 
 

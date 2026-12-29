@@ -36,7 +36,11 @@ from _budgets import (  # noqa: E402
     SECURITY_BLAST_KEYWORDS,
     STRUCTURAL_AST_RELATIONS,
 )
-from _common import build_git_command  # noqa: E402
+from _common import (  # noqa: E402
+    build_git_command,
+    is_fixture_subtree,
+    resolve_module_bucket,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 IGNORED_DIRS: frozenset[str] = CANONICAL_IGNORED_DIRS - {"graphify-out"}
@@ -136,13 +140,22 @@ def _record_unique_graph(seen: dict[Path, Path], candidate: Path) -> None:
 
 
 def find_graph_files(workspace: Path | None = None) -> list[Path]:
-    """Busca graphify-out/graph.json podando directorios ignorados."""
+    """Busca graphify-out/graph.json podando dirs ignorados y fixtures."""
     root = workspace.resolve() if workspace is not None else REPO_ROOT
     seen: dict[Path, Path] = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
-        if Path(dirpath).name == "graphify-out" and "graph.json" in filenames:
-            _record_unique_graph(seen, Path(dirpath) / "graph.json")
+        current_dir = Path(dirpath)
+        rel_dir = (
+            current_dir.relative_to(root).as_posix() if current_dir != root else ""
+        )
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _IGNORED_DIRS
+            and not is_fixture_subtree(f"{rel_dir}/{d}" if rel_dir else d)
+        )
+        if current_dir.name == "graphify-out" and "graph.json" in filenames:
+            _record_unique_graph(seen, current_dir / "graph.json")
     return sorted(
         seen.values(), key=lambda p: (p.parent.parent != root, p.as_posix())
     )
@@ -546,14 +559,7 @@ def _normalize_numstat_path(raw_path: str) -> str:
 
 
 def _module_key_from_path(rel_path: str) -> str:
-    parts = [p for p in _norm_rel_path(rel_path).split("/") if p]
-    if len(parts) <= 1:
-        return "(root)"
-    if parts[0] in _SRC_ROOT_NAMES and len(parts) > 2:
-        return "/".join(parts[: min(3, len(parts) - 1)])
-    if len(parts) > 3 and parts[1] in _SRC_ROOT_NAMES:
-        return "/".join(parts[:3])
-    return "/".join(parts[: min(2, len(parts) - 1)])
+    return resolve_module_bucket(rel_path)
 
 
 def _parse_numstat_lines(lines: list[str]) -> tuple[list[str], dict[str, int]]:

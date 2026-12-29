@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
-PY_DOCKER_IMAGE="${QA_PYTHON_IMAGE:-sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d}"
+PY_DOCKER_IMAGE="${QA_PYTHON_IMAGE:-sinfallas/base-python-uv:3.15@sha256:b7b2fe03853e3e26229d3f61bb0a92ccfae3251b450eb402cd5f9c57e0e530f7}"
 QA_DOCKERENV_FILE="${QA11X_DOCKERENV_PATH:-/.dockerenv}"
 
 STRICT_MODE=false
@@ -69,7 +69,13 @@ detect_effective_qa_tier() {
   fi
   if [ -f "${REPO_ROOT}/.qa-11x.json" ]; then
     local parsed_tier=""
-    parsed_tier="$(sed -nE 's/.*"tier"[[:space:]]*:[[:space:]]*"(starter|standard|enterprise)".*/\1/p' "${REPO_ROOT}/.qa-11x.json" | head -n 1 || true)"
+    if command -v jq >/dev/null 2>&1; then
+      parsed_tier="$(jq -r 'if type=="object" and (.tier=="starter" or .tier=="standard" or .tier=="enterprise") then .tier else "" end' "${REPO_ROOT}/.qa-11x.json" 2>/dev/null || true)"
+    elif { [ -f /.dockerenv ] || [ "${QA_IN_CONTAINER:-0}" = "1" ]; } && command -v python3 >/dev/null 2>&1; then
+      parsed_tier="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); t=d.get("tier") if isinstance(d,dict) else None; print(t if t in {"starter","standard","enterprise"} else "")' "${REPO_ROOT}/.qa-11x.json" 2>/dev/null || true)"
+    else
+      parsed_tier="$(docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -v "${REPO_ROOT}/.qa-11x.json:/cfg.json:ro" "${PY_DOCKER_IMAGE}" python3 -c 'import json; d=json.load(open("/cfg.json",encoding="utf-8")); t=d.get("tier") if isinstance(d,dict) else None; print(t if t in {"starter","standard","enterprise"} else "")' 2>/dev/null || true)"
+    fi
     if [ -n "${parsed_tier}" ]; then
       printf '%s' "${parsed_tier}"
       return 0
@@ -89,14 +95,23 @@ ensure_py_session() {
   fi
   PY_SESSION_TRIED=1
   local -a session_mounts=(-v "${REPO_ROOT}:/app:ro")
+  if [ ! -d "${REPO_ROOT}/.agents/.cache" ] && [ -w "${REPO_ROOT}" ]; then
+    mkdir -p "${REPO_ROOT}/.agents/.cache" 2>/dev/null || true
+  fi
   if [ -d "${REPO_ROOT}/.agents" ] && [ -w "${REPO_ROOT}/.agents" ]; then
+    # Keep .agents rw for atomic ACTIVE_TASK.md os.replace + .cache, while pinning governance assets :ro ([ARQ-07a])
     session_mounts+=(-v "${REPO_ROOT}/.agents:/app/.agents:rw")
-    if [ -d "${REPO_ROOT}/.agents/scripts" ]; then
-      session_mounts+=(-v "${REPO_ROOT}/.agents/scripts:/app/.agents/scripts:ro")
+    for ro_dir in scripts rules skills schemas; do
+      if [ -d "${REPO_ROOT}/.agents/${ro_dir}" ]; then
+        session_mounts+=(-v "${REPO_ROOT}/.agents/${ro_dir}:/app/.agents/${ro_dir}:ro")
+      fi
+    done
+    if [ -f "${REPO_ROOT}/.agents/boundaries.json" ]; then
+      session_mounts+=(-v "${REPO_ROOT}/.agents/boundaries.json:/app/.agents/boundaries.json:ro")
     fi
   fi
   local cid
-  cid="$(docker run --rm --network none --security-opt=no-new-privileges:true -d \
+  cid="$(docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges:true -d \
     --restart=no --cpus=2 --memory=2g --pids-limit=256 \
     -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
     "${session_mounts[@]}" -w /app "${PY_DOCKER_IMAGE}" sleep 600 2>/dev/null | head -n 1 || true)"
@@ -210,9 +225,7 @@ cleanup_certify_tmp() {
     mapfile -t session_cids <"${PY_SESSION_CIDS_LOG}"
     local scid
     for scid in "${session_cids[@]}"; do
-      if [ -n "${scid}" ]; then
-        docker rm -f "${scid}" >/dev/null 2>&1 || true
-      fi
+      [ -n "${scid}" ] && docker rm -f "${scid}" >/dev/null 2>&1 || true
     done
     PY_SESSION_CID=""
   fi
@@ -268,9 +281,7 @@ diag_has_symlink_segment() {
   local -a parts=()
   IFS='/' read -r -a parts <<<"${rel}"
   for part in "${parts[@]}"; do
-    if [ -z "${part}" ] || [ "${part}" = "." ]; then
-      continue
-    fi
+    [ -n "${part}" ] && [ "${part}" != "." ] || continue
     cursor="${cursor}/${part}"
     if [ -L "${cursor}" ]; then
       return 0
@@ -398,7 +409,7 @@ payload = {
     "attachments": [],
     "labels": [
         {"name": "agent", "value": os.environ.get("QA_AGENT_NAME", "qa-11x-certifier")},
-        {"name": "agent_version", "value": os.environ.get("QA_AGENT_VERSION", "3.16.0")},
+        {"name": "agent_version", "value": os.environ.get("QA_AGENT_VERSION", "3.30.0")},
         {"name": "environment", "value": os.environ.get("QA_ENVIRONMENT", "docker-ephemeral")},
     ],
 }
@@ -544,6 +555,9 @@ run_gate() {
   if [ "${tracker_rc}" -eq 42 ]; then
     printf '\n%s\n' "${tracker_out}" >>"${gate_log}"
     rc=42
+  elif [ "${tracker_rc}" -ne 0 ]; then
+    printf '⚠️ [BREAKER-42] track_findings_state.py falló (rc=%s): %s\n' \
+      "${tracker_rc}" "$(sanitize_shell_text "${tracker_out}")" >&2
   fi
 
   LAST_SUMMARY_LINE="[Gate ${gate_num}/10] ${gate_name} failed (rc=${rc})"
@@ -554,14 +568,20 @@ run_gate() {
 }
 
 gate_01_secrets() {
+  local sec_rc=0
   if [ -f "${REPO_ROOT}/scripts/verificar-secretos.sh" ]; then
     bash "${REPO_ROOT}/scripts/verificar-secretos.sh" || return $?
   elif [ -f "${REPO_ROOT}/verificar-secretos.sh" ]; then
     bash "${REPO_ROOT}/verificar-secretos.sh" || return $?
   else
     printf '⚠️ [SKIPPED] Script verificar-secretos.sh no encontrado.\n'
-    return 20
+    sec_rc=20
   fi
+  if [ -f "${SCRIPT_DIR}/sarif_baseline.py" ] && { [ -e "${REPO_ROOT}/.agents/sarif-baseline.json" ] || [ -L "${REPO_ROOT}/.agents/sarif-baseline.json" ]; }; then
+    run_py_rule_zero "${SCRIPT_DIR}/sarif_baseline.py" --workspace "${REPO_ROOT}" || return $?
+    return 0
+  fi
+  return "${sec_rc}"
 }
 
 audit_ci_and_submakefiles_fallback() {
@@ -813,9 +833,7 @@ check_gitignored_tests_parity() {
   local pattern=""
   local prev_line=""
   while IFS=$'\t' read -r meta matched_path; do
-    if [ -z "${meta}" ] || [ -z "${matched_path}" ]; then
-      continue
-    fi
+    [ -n "${meta}" ] && [ -n "${matched_path}" ] || continue
     src_file="${meta%%:*}"
     rest="${meta#*:}"
     line_num="${rest%%:*}"
@@ -844,8 +862,97 @@ check_gitignored_tests_parity() {
   return 0
 }
 
+check_executable_scripts_mode_parity() {
+  if ! command -v git >/dev/null 2>&1 || ! git -c "safe.directory=${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local excluded_dir_re='(^|/)(node_modules|\.git|dist|build|coverage|\.nyc_output|\.turbo|\.cache|\.pnpm-store|\.venv|venv|\.tox|\.nox|\.hypothesis|\.schemathesis|mutants|\.mutmut-cache|vendor|target|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|htmlcov|graphify-out|\.stryker-tmp|\.trivycache|test-results|\.next|\.output|\.svelte-kit|\.angular|\.dart_tool|\.pub-cache|\.gradle|obj|TestResults|StrykerOutput|mutants\.out|tests|test|__tests__|e2e|fixtures|fixture|example|examples|propuestas|reports|playwright-report|coverage_report|\.bats-battery|cypress)(/|$)'
+  local non_op_re='(\.(example|bak|orig|rej|swp|swo|swn|tmp|log|11x-backup|11x-incoming)|~)$'
+  local -a violations=()
+  local record=""
+  local meta=""
+  local rel_path=""
+  local git_mode=""
+  local base_name=""
+  local abs_path=""
+  local first_bytes=""
+  local is_entrypoint=0
+  local bad_git=0
+  local bad_disk=0
+  local stage_tmp="${GATE_TMP_DIR}/ls_stage.z"
+  git -c "safe.directory=${REPO_ROOT}" -c core.quotepath=false ls-files -z --stage >"${stage_tmp}" 2>/dev/null || true
+  local -a stage_records=()
+  mapfile -d '' -t stage_records <"${stage_tmp}"
+
+  for record in "${stage_records[@]}"; do
+    meta="${record%%$'\t'*}"
+    rel_path="${record#*$'\t'}"
+    git_mode="${meta%% *}"
+    if [ "${git_mode}" != "100644" ] && [ "${git_mode}" != "100755" ]; then
+      continue
+    fi
+    if printf '%s\n' "${rel_path}" | grep -qE "${excluded_dir_re}" ||
+      printf '%s\n' "${rel_path}" | grep -qE "${non_op_re}"; then
+      continue
+    fi
+    if [[ "${rel_path}" == .agents/* ]] && [[ "${rel_path}" != .agents/scripts/* ]]; then
+      continue
+    fi
+
+    base_name="${rel_path##*/}"
+    is_entrypoint=0
+    if [[ "${base_name}" == *docker-entrypoint* ]]; then
+      is_entrypoint=1
+    elif [[ "${rel_path}" == *.sh ]]; then
+      :
+    elif [[ "${rel_path}" == .agents/scripts/*.py || "${rel_path}" == scripts/*.py ]] && [[ "${base_name}" != _* ]]; then
+      :
+    else
+      continue
+    fi
+
+    abs_path="${REPO_ROOT}/${rel_path}"
+    if [ ! -f "${abs_path}" ] || [ -L "${abs_path}" ]; then
+      continue
+    fi
+
+    if [ "${is_entrypoint}" -eq 0 ]; then
+      IFS= read -r -n 2 first_bytes <"${abs_path}" || true
+      if [ "${first_bytes}" != "#!" ]; then
+        continue
+      fi
+    fi
+
+    bad_git=0
+    bad_disk=0
+    [ "${git_mode}" != "100755" ] && bad_git=1
+    [ ! -x "${abs_path}" ] && bad_disk=1
+
+    if [ "${bad_git}" -eq 1 ] && [ "${bad_disk}" -eq 1 ]; then
+      violations+=("${rel_path} (git=${git_mode}, sin +x en disco)")
+    elif [ "${bad_git}" -eq 1 ]; then
+      violations+=("${rel_path} (git=${git_mode} != 100755)")
+    elif [ "${bad_disk}" -eq 1 ]; then
+      violations+=("${rel_path} (sin +x en disco)")
+    fi
+  done
+
+  if [ "${#violations[@]}" -gt 0 ]; then
+    printf '❌ [QA-GIT-MODE-01] Scripts ejecutables sin modo 100755 en Git o sin permiso +x en disco (%s):\n' "${#violations[@]}"
+    local v=""
+    for v in "${violations[@]}"; do
+      printf '  - %s\n' "${v}"
+    done
+    printf '  💡 Remediación: chmod +x <ruta> && git update-index --chmod=+x <ruta>\n'
+    return 1
+  fi
+  return 0
+}
+
 gate_10_doc_and_test_sync() {
   check_gitignored_tests_parity || return 1
+  check_executable_scripts_mode_parity || return 1
 
   local all_changed
   local raw_code_candidates
@@ -902,10 +1009,10 @@ gate_10_doc_and_test_sync() {
     fi
   fi
 
-  local test_file_re='(\.(unit|spec|test|e2e)\.(py|ts|tsx|js|jsx)|(^|/)test_[^/]+\.py|[^/]+_test\.(py|go)|[^/]+Test\.php|\.feature(\.example)?|\.bats)$'
-  raw_code_candidates=$(printf '%s\n' "${all_changed}" | grep -E '^((server|web|agent|relay|agentless|deploy|tools-packaging|fastapi|vue3|node-backend|python|react-frontend|bash-scripts|php|mcp-server|mobile-appium|ai-evals|vibe-rescue|catalogs|architecture|backend|frontend|scripts|src|app|apps|packages|lib)/|\.agents/(scripts|schemas|skills|rules)/|\.claude-plugin/|((.*/)?Makefile(\.example)?)$|\.github/(workflows|actions)/|(manifest\.json|llms\.txt|server\.json|docker-compose\.qa\.yml|pytest\.ini|\.trivy\.yaml|\.gitignore|\.dockerignore|\.env\.example|lefthook\.yml|instalar-hooks\.sh)$)' | grep -vE '(^|/)graphify-out/' || true)
+  local test_file_re='(\.(unit|spec|test|e2e)\.(py|ts|tsx|js|jsx)|(^|/)test_[^/]+\.py|[^/]+_test\.(py|go|dart)|[^/]+Test\.(php|java)|[^/]+Tests?\.cs|(^|/)tests?/[^/]+\.rs|\.feature(\.example)?|\.bats)$'
+  raw_code_candidates=$(printf '%s\n' "${all_changed}" | grep -E '^((fastapi|vue3|node-backend|python|react-frontend|bash-scripts|php|mcp-server|mobile-appium|ai-evals|vibe-rescue|dotnet|java|go|flutter|rust|hooks|catalogs|architecture|backend|frontend|scripts|src|app|apps|packages|lib|server)/|\.agents/(scripts|schemas|skills|rules)/|\.claude-plugin/|((.*/)?Makefile(\.example)?)$|\.github/(workflows|actions)/|(manifest\.json|llms\.txt|server\.json|docker-compose\.qa\.yml|pytest\.ini|\.trivy\.yaml|\.gitignore|\.env\.example|lefthook\.yml|instalar-hooks\.sh)$)' | grep -vE '(^|/)graphify-out/' || true)
   code_changes=$(printf '%s\n' "${raw_code_candidates}" | grep -vE "${test_file_re}" | awk '/^$/ {next} /^\.agents\/(skills|rules)\// {print; next} /\.md$/ {next} {print}' || true)
-  exec_src_changes=$(printf '%s\n' "${code_changes}" | grep -E '^((server|web|agent|relay|agentless|deploy|tools-packaging|fastapi|vue3|node-backend|python|react-frontend|php|mcp-server|mobile-appium|backend|frontend)/(src|app|cmd|internal)/|server/app/|web/src/|agent/|relay/|agentless/|src/|app/|apps/|packages/|lib/|bash-scripts/|vibe-rescue/|ai-evals/|scripts/|\.agents/scripts/|instalar-hooks\.sh$)' || true)
+  exec_src_changes=$(printf '%s\n' "${code_changes}" | grep -E '^((fastapi|vue3|node-backend|python|react-frontend|php|mcp-server|mobile-appium|dotnet|java|go|flutter|rust|backend|frontend)/src/|dotnet/|java/|go/|flutter/lib/|rust/src/|hooks/|src/|app/|apps/|packages/|lib/|server/|bash-scripts/|vibe-rescue/|ai-evals/|scripts/|\.agents/scripts/|instalar-hooks\.sh$)' || true)
   test_sync_changes=$(printf '%s\n' "${code_changes}" | grep -E '^(\.agents/(schemas|skills|rules)/|\.claude-plugin/|\.github/(workflows|actions)/|(catalogs|architecture)/|(manifest\.json|llms\.txt|server\.json|Makefile|lefthook\.yml)$)' || true)
   doc_changes=$(printf '%s\n' "${all_changed}" | grep -E '(\.md$|^docs/)' | grep -vE '^\.agents/(skills|rules)/' || true)
 
@@ -949,7 +1056,7 @@ gate_10_doc_and_test_sync() {
       if [ -n "${exec_src_changes}" ]; then
         has_cov_reports=""
         if [ -d ".agents/.cache/coverage" ]; then
-          has_cov_reports=$(find ".agents/.cache/coverage" -maxdepth 1 -type f \( -name '*.xml' -o -name '*.info' \) 2>/dev/null | head -n 1 || true)
+          has_cov_reports=$(find ".agents/.cache/coverage" -maxdepth 1 -type f \( -name '*.xml' -o -name '*.info' -o -name '*.out' \) 2>/dev/null | head -n 1 || true)
         fi
         if [ ! -f "${SCRIPT_DIR}/verify_diff_coverage.py" ] || [ -z "${has_cov_reports}" ]; then
           printf '⚠️ [SKIPPED] verify_diff_coverage omitido (sin reportes de cobertura en .agents/.cache/coverage).\n'
@@ -985,7 +1092,44 @@ gate_10_doc_and_test_sync() {
   fi
 }
 
-printf '[QA-11X | Tier: %s | Path: FULL_11X]\n' "${QA11X_EFFECTIVE_TIER}"
+detect_effective_qa_path() {
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    printf 'FULL_11X'
+    return 0
+  fi
+  local changed_files=""
+  changed_files="$(git status --porcelain 2>/dev/null | sed -E 's/^...//; s/.* -> //' || true)"
+  if [ -z "${changed_files}" ]; then
+    printf 'FULL_11X'
+    return 0
+  fi
+  local non_doc_count=0
+  local total_count=0
+  local item=""
+  while IFS= read -r item; do
+    [ -n "${item}" ] || continue
+    total_count=$((total_count + 1))
+    case "${item}" in
+      .agents/* | catalogs/* | AGENTS.md | AI_MASTER_PROMPT.md | AI_MASTER_PROMPT.es.md | SECURITY.md | SECURITY.es.md | llms.txt)
+        non_doc_count=$((non_doc_count + 1))
+        ;;
+      *.md | docs/*)
+        :
+        ;;
+      *)
+        non_doc_count=$((non_doc_count + 1))
+        ;;
+    esac
+  done <<<"${changed_files}"
+  if [ "${total_count}" -gt 0 ] && [ "${non_doc_count}" -eq 0 ]; then
+    printf 'DOCS_ONLY'
+  else
+    printf 'FULL_11X'
+  fi
+}
+
+QA11X_EFFECTIVE_PATH="$(detect_effective_qa_path)"
+printf '[QA-11X | Tier: %s | Path: %s]\n' "${QA11X_EFFECTIVE_TIER}" "${QA11X_EFFECTIVE_PATH}"
 printf '🛡️ [QA 11X Gate] Ejecutando 10 validaciones de certificación...\n'
 
 run_gate 1 "Secret Audit" \
@@ -1018,10 +1162,34 @@ run_gate 6 "AST Topological Health" \
   "python3 .agents/scripts/verify_topological_health.py" \
   gate_06_ast_topology
 
+gate_07_orm_and_migrations() {
+  if [ "${QA11X_EFFECTIVE_TIER}" = "starter" ]; then
+    printf '⚠️ [SKIPPED] Gate 7 (ORM & PG17 Migrations) omitido en tier starter.\n'
+    return 20
+  fi
+  local orm_rc=0
+  run_validator_gate "${SCRIPT_DIR}/verify_alembic_orm_parity.py" || orm_rc=$?
+  if [ "${orm_rc}" -ne 0 ] && [ "${orm_rc}" -ne 20 ]; then
+    return "${orm_rc}"
+  fi
+  local mig_rc=20
+  if [ -f "${SCRIPT_DIR}/verify_pg_migration_safety.py" ]; then
+    mig_rc=0
+    run_validator_gate "${SCRIPT_DIR}/verify_pg_migration_safety.py" || mig_rc=$?
+    if [ "${mig_rc}" -ne 0 ] && [ "${mig_rc}" -ne 20 ]; then
+      return "${mig_rc}"
+    fi
+  fi
+  if [ "${orm_rc}" -eq 0 ] || [ "${mig_rc}" -eq 0 ]; then
+    return 0
+  fi
+  return 20
+}
+
 run_gate 7 "ORM & Migration Parity" \
-  "Genera la migración de base de datos pendiente (revision <= 32 chars) y re-ejecuta verify_alembic_orm_parity.py." \
-  "python3 .agents/scripts/verify_alembic_orm_parity.py" \
-  run_tier_validator_gate "standard" "${SCRIPT_DIR}/verify_alembic_orm_parity.py"
+  "Genera la migración de base de datos pendiente (revision <= 32 chars) y corrige hallazgos PG17 zero-downtime con verify_alembic_orm_parity.py / verify_pg_migration_safety.py." \
+  "python3 .agents/scripts/verify_alembic_orm_parity.py && python3 .agents/scripts/verify_pg_migration_safety.py" \
+  gate_07_orm_and_migrations
 
 run_gate 8 "Manifest SHA-256 Sync" \
   "Sincroniza manifest.json ejecutando make sync-governance (o python3 .agents/scripts/sync_governance.py)." \
@@ -1029,7 +1197,25 @@ run_gate 8 "Manifest SHA-256 Sync" \
   gate_08_manifest
 
 gate_09_roadmap() {
-  run_validator_gate "${SCRIPT_DIR}/verify_roadmap_consistency.py"
+  local roadmap_rc=0
+  run_validator_gate "${SCRIPT_DIR}/verify_roadmap_consistency.py" || roadmap_rc=$?
+  if [ "${roadmap_rc}" -ne 0 ] && [ "${roadmap_rc}" -ne 20 ]; then
+    return "${roadmap_rc}"
+  fi
+  if [ -f "${SCRIPT_DIR}/verify_spec_conformance.py" ]; then
+    local spec_rc=0
+    run_validator_gate "${SCRIPT_DIR}/verify_spec_conformance.py" || spec_rc=$?
+    if [ "${spec_rc}" -ne 0 ] && [ "${spec_rc}" -ne 20 ]; then
+      return "${spec_rc}"
+    fi
+    if [ "${roadmap_rc}" -eq 20 ] && [ "${spec_rc}" -eq 0 ]; then
+      return 0
+    fi
+    if [ "${roadmap_rc}" -eq 0 ] && [ "${spec_rc}" -eq 20 ]; then
+      echo "✔ [Gate 9] Roadmap verificado (sin spec de feature activa que bloquear)."
+    fi
+  fi
+  return "${roadmap_rc}"
 }
 
 run_gate 9 "Roadmap & ActiveTask Sync" \

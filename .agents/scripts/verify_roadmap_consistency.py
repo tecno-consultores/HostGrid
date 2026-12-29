@@ -31,6 +31,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _common import atomic_write_text  # noqa: E402
+
 _ROW_PATTERN = re.compile(
     r"\|\s*\*{0,2}(?:Hito|Milestone)\s+([0-9]+(?:\.[0-9]+)?)\*{0,2}"
     r"\s*\|([^|]+)\|([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|",
@@ -179,8 +185,18 @@ def _analyze_section_tasks(
 
 
 def _check_all_completed_hito(
-    num: str, t_hito: dict[str, Any], sec: dict[str, Any]
+    num: str,
+    t_hito: dict[str, Any],
+    sec: dict[str, Any],
+    *,
+    require_living: bool = False,
 ) -> list[str]:
+    if require_living:
+        return [
+            f"[ROADMAP-GRADUATE-01] Hito/Milestone {num} está al 100% en ROADMAP.md; "
+            "gradúe el resumen en CHANGELOG.md (## [Unreleased]) y retírelo con "
+            f"--graduate {num} --apply."
+        ]
     errors: list[str] = []
     done = sec["completed_tasks"]
     total = sec["total_tasks"]
@@ -256,20 +272,28 @@ def _check_partial_hito(
 
 
 def _dispatch_hito_checks(
-    num: str, t_hito: dict[str, Any], sec: dict[str, Any]
+    num: str,
+    t_hito: dict[str, Any],
+    sec: dict[str, Any],
+    *,
+    require_living: bool = False,
 ) -> list[str]:
-    for key, checker in (
-        ("is_all_completed", _check_all_completed_hito),
-        ("is_all_pending", _check_all_pending_hito),
-        ("is_partial", _check_partial_hito),
-    ):
-        if sec[key]:
-            return checker(num, t_hito, sec)
+    if sec["is_all_completed"]:
+        return _check_all_completed_hito(
+            num, t_hito, sec, require_living=require_living
+        )
+    if sec["is_all_pending"]:
+        return _check_all_pending_hito(num, t_hito, sec)
+    if sec["is_partial"]:
+        return _check_partial_hito(num, t_hito, sec)
     return []
 
 
 def _validate_single_hito(
-    t_hito: dict[str, Any], sections: dict[str, dict[str, Any]]
+    t_hito: dict[str, Any],
+    sections: dict[str, dict[str, Any]],
+    *,
+    require_living: bool = False,
 ) -> list[str]:
     num = t_hito["hito_num"]
     if num not in sections:
@@ -279,11 +303,19 @@ def _validate_single_hito(
         ]
     sec = sections[num]
     if sec["total_tasks"] == 0:
+        if require_living and t_hito["is_completed"] and t_hito["progreso_pct"] == 100:
+            return [
+                f"[ROADMAP-GRADUATE-01] Hito/Milestone {num} está al 100% en "
+                "ROADMAP.md; gradúe el resumen en CHANGELOG.md (## [Unreleased]) "
+                f"y retírelo con --graduate {num} --apply."
+            ]
         return []
-    return _dispatch_hito_checks(num, t_hito, sec)
+    return _dispatch_hito_checks(num, t_hito, sec, require_living=require_living)
 
 
-def validate_roadmap_consistency(roadmap_path: Path) -> list[str]:
+def validate_roadmap_consistency(
+    roadmap_path: Path, *, require_living: bool = False
+) -> list[str]:
     """Comprueba consistencia entre la tabla de resumen y secciones de ROADMAP.md."""
     if not roadmap_path.is_file():
         return [f"Archivo no encontrado: {roadmap_path}"]
@@ -302,13 +334,41 @@ def validate_roadmap_consistency(roadmap_path: Path) -> list[str]:
     errors: list[str] = []
     table_nums = {row["hito_num"] for row in table_hitos}
     for t_hito in table_hitos:
-        errors.extend(_validate_single_hito(t_hito, sections))
+        errors.extend(
+            _validate_single_hito(t_hito, sections, require_living=require_living)
+        )
     for orphan_num in sorted(set(sections) - table_nums):
         errors.append(
             f"Hito huérfano {orphan_num}: existe sección '## Hito {orphan_num}:' "
             "sin fila correspondiente en la tabla de resumen."
         )
     return errors
+
+
+def collect_roadmap_graduation_warnings(roadmap_path: Path) -> list[str]:
+    """Emite avisos no bloqueantes cuando existen hitos al 100% en modo cumulative."""
+    if not roadmap_path.is_file():
+        return []
+    content = roadmap_path.read_text(encoding="utf-8")
+    sections = parse_roadmap_sections(content)
+    warnings: list[str] = []
+    for row in parse_roadmap_table(content):
+        num = row["hito_num"]
+        sec = sections.get(num)
+        is_done = bool(
+            sec
+            and (
+                sec["is_all_completed"]
+                or (row["is_completed"] and row["progreso_pct"] == 100)
+            )
+        )
+        if is_done:
+            warnings.append(
+                f"[ROADMAP-GRADUATE-01] {roadmap_path.name}: Hito/Milestone {num} "
+                "al 100% pendiente de graduarse a CHANGELOG.md (--graduate "
+                f"{num} --apply)."
+            )
+    return warnings
 
 
 def _extract_active_task_state(lines: list[str]) -> str | None:
@@ -491,16 +551,21 @@ def validate_bilingual_roadmap_parity(
     return errors
 
 
-def _is_roadmap_legacy_preserved(repo_root: Path) -> bool:
-    """Devuelve True si .qa-11x.json marca ROADMAP.md como legacy_preserved."""
+def _read_qa11x_config_dict(repo_root: Path) -> dict[str, Any] | None:
     cfg_path = repo_root / ".qa-11x.json"
-    if not cfg_path.is_file():
-        return False
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return None
     try:
         parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(parsed, dict):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _is_roadmap_legacy_preserved(repo_root: Path) -> bool:
+    """Devuelve True si .qa-11x.json marca ROADMAP.md como legacy_preserved."""
+    parsed = _read_qa11x_config_dict(repo_root)
+    if parsed is None:
         return False
     gov = parsed.get("governanceDocs")
     if not isinstance(gov, dict):
@@ -508,7 +573,226 @@ def _is_roadmap_legacy_preserved(repo_root: Path) -> bool:
     return gov.get("ROADMAP.md") == "legacy_preserved"
 
 
-def _collect_all_consistency_errors(repo_root: Path) -> list[str]:
+def _is_living_roadmap_policy(
+    repo_root: Path, *, require_living_flag: bool = False
+) -> bool:
+    if require_living_flag:
+        return True
+    parsed = _read_qa11x_config_dict(repo_root)
+    policy = parsed.get("roadmapPolicy") if parsed else None
+    if isinstance(policy, str) and policy.strip().lower() in ("living", "cumulative"):
+        return policy.strip().lower() == "living"
+    return (
+        (repo_root / "manifest.json").is_file()
+        and (repo_root / "scripts" / "generar-manifiesto.py").is_file()
+        and (repo_root / "mcp-server" / "package.json").is_file()
+    )
+
+
+def _extract_unreleased_lines(lines: list[str]) -> list[str]:
+    captured: list[str] = []
+    in_unreleased = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## [Unreleased]"):
+            in_unreleased = True
+            continue
+        if in_unreleased and stripped.startswith("## ["):
+            break
+        if in_unreleased:
+            captured.append(stripped)
+    return captured
+
+
+def has_unreleased_changelog_entries(changelog_path: Path) -> bool:
+    """Verifica fail-closed que CHANGELOG.md tenga entradas bajo ## [Unreleased]."""
+    if not changelog_path.is_file() or changelog_path.is_symlink():
+        return False
+    lines = changelog_path.read_text(encoding="utf-8").splitlines()
+    return any(
+        re.match(r"^[-*]\s+\S", stripped)
+        for stripped in _extract_unreleased_lines(lines)
+    )
+
+
+def _next_section_skip_state(
+    stripped: str, hito_num: str, skipping: bool
+) -> tuple[bool, bool]:
+    header_match = _SECTION_HEADER_PATTERN.match(stripped)
+    if header_match:
+        is_target = header_match.group(2).strip() == hito_num
+        return is_target, is_target
+    if skipping and stripped.startswith("## ") and not stripped.startswith("## ---"):
+        return False, False
+    return skipping, False
+
+
+def _strip_milestone_section_lines(
+    lines: list[str], hito_num: str
+) -> tuple[list[str], bool]:
+    out: list[str] = []
+    skipping = False
+    removed = False
+    for line in lines:
+        skipping, matched = _next_section_skip_state(line.strip(), hito_num, skipping)
+        removed = removed or matched
+        if not skipping:
+            out.append(line)
+    return out, removed
+
+
+def _collapse_excess_separators(lines: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for line in lines:
+        is_sep = line.strip() == "---"
+        prev_sep = bool(cleaned) and cleaned[-1].strip() == "---"
+        if is_sep and prev_sep:
+            continue
+        cleaned.append(line)
+    while cleaned and cleaned[-1].strip() in ("", "---"):
+        cleaned.pop()
+    return cleaned
+
+
+def _strip_milestone_table_rows(
+    lines: list[str], hito_num: str
+) -> tuple[list[str], bool]:
+    filtered: list[str] = []
+    removed = False
+    for line in lines:
+        stripped = line.strip()
+        match = _ROW_PATTERN.search(stripped) if stripped.startswith("|") else None
+        if match and match.group(1).strip() == hito_num:
+            removed = True
+            continue
+        filtered.append(line)
+    return filtered, removed
+
+
+def _append_empty_roadmap_note(rendered: str, lang: str) -> str:
+    if parse_roadmap_table(rendered) or parse_roadmap_sections(rendered):
+        return rendered
+    empty_note = (
+        "> ✅ *Sin hitos activos ni pendientes por ahora. "
+        "Para el historial de entregas, consulta [`CHANGELOG.es.md`](CHANGELOG.es.md).*"
+        if lang == "es"
+        else "> ✅ *No active or planned milestones right now. "
+        "For delivered history, see [`CHANGELOG.md`](CHANGELOG.md).*"
+    )
+    return rendered if empty_note in rendered else f"{rendered}\n{empty_note}\n"
+
+
+def remove_milestone_from_roadmap_text(
+    content: str, hito_num: str, *, lang: str = "en"
+) -> tuple[str, bool]:
+    """Retira la fila y sección del hito graduado preservando formato limpio."""
+    filtered_rows, removed_row = _strip_milestone_table_rows(
+        content.splitlines(), hito_num
+    )
+    no_sec_lines, removed_sec = _strip_milestone_section_lines(filtered_rows, hito_num)
+    if not (removed_row or removed_sec):
+        return content, False
+    cleaned = _collapse_excess_separators(no_sec_lines)
+    rendered = _append_empty_roadmap_note("\n".join(cleaned) + "\n", lang)
+    return rendered, True
+
+
+def _atomic_write_utf8(target: Path, text: str) -> None:
+    atomic_write_text(target, text, fsync=True)
+
+
+def _is_milestone_row_done(
+    row: dict[str, Any] | None, sec: dict[str, Any] | None
+) -> bool:
+    if sec is None:
+        return False
+    if sec["total_tasks"] > 0:
+        return bool(sec["is_all_completed"])
+    return bool(row and row["is_completed"] and row["progreso_pct"] == 100)
+
+
+def _check_milestone_ready_to_graduate(
+    roadmap_path: Path, hito_num: str
+) -> list[str]:
+    if not roadmap_path.is_file():
+        return [f"No se encontró {roadmap_path.name} para graduar Hito {hito_num}."]
+    content = roadmap_path.read_text(encoding="utf-8")
+    table_map = {r["hito_num"]: r for r in parse_roadmap_table(content)}
+    sections = parse_roadmap_sections(content)
+    if hito_num not in table_map and hito_num not in sections:
+        return [f"Hito/Milestone {hito_num} no encontrado en {roadmap_path.name}."]
+    if not _is_milestone_row_done(table_map.get(hito_num), sections.get(hito_num)):
+        return [
+            f"Hito/Milestone {hito_num} aún no está al 100% completado en "
+            f"{roadmap_path.name}; no puede graduarse."
+        ]
+    return []
+
+
+def _collect_graduation_precheck_errors(
+    repo_root: Path, hito_num: str
+) -> list[str]:
+    roadmap_en = repo_root / "ROADMAP.md"
+    roadmap_es = repo_root / "ROADMAP.es.md"
+    changelog_en = repo_root / "CHANGELOG.md"
+    changelog_es = repo_root / "CHANGELOG.es.md"
+
+    errors = _check_milestone_ready_to_graduate(roadmap_en, hito_num)
+    if roadmap_es.is_file():
+        errors.extend(_check_milestone_ready_to_graduate(roadmap_es, hito_num))
+    if not has_unreleased_changelog_entries(changelog_en):
+        errors.append(
+            "CHANGELOG.md no tiene entradas registradas bajo '## [Unreleased]'; "
+            "documente primero el resumen de cambios antes de graduar el hito."
+        )
+    if changelog_es.is_file() and not has_unreleased_changelog_entries(changelog_es):
+        errors.append(
+            "CHANGELOG.es.md no tiene entradas registradas bajo '## [Unreleased]'; "
+            "sincronice el espejo español antes de graduar el hito."
+        )
+    return errors
+
+
+def _graduate_single_roadmap(
+    path: Path, lang: str, hito_num: str, apply_changes: bool
+) -> str | None:
+    if not path.is_file():
+        return None
+    updated, changed = remove_milestone_from_roadmap_text(
+        path.read_text(encoding="utf-8"), hito_num, lang=lang
+    )
+    if not changed:
+        return None
+    if apply_changes:
+        _atomic_write_utf8(path, updated)
+        return f"✔ Graduado Hito/Milestone {hito_num} de {path.name}."
+    return (
+        f"[DRY-RUN] Retiraría Hito/Milestone {hito_num} de {path.name} "
+        "(use --apply para persistir)."
+    )
+
+
+def graduate_milestone(
+    repo_root: Path, hito_num: str, *, apply_changes: bool = False
+) -> tuple[int, list[str]]:
+    """Gradúa fail-closed un hito 100% completado fuera de ROADMAP.{md,es.md}."""
+    errors = _collect_graduation_precheck_errors(repo_root, hito_num)
+    if errors:
+        return 1, errors
+
+    messages: list[str] = []
+    for rel_name, lang in (("ROADMAP.md", "en"), ("ROADMAP.es.md", "es")):
+        msg = _graduate_single_roadmap(
+            repo_root / rel_name, lang, hito_num, apply_changes
+        )
+        if msg:
+            messages.append(msg)
+    return 0, messages
+
+
+def _collect_all_consistency_errors(
+    repo_root: Path, *, require_living: bool = False
+) -> list[str]:
     roadmap_path = repo_root / "ROADMAP.md"
     roadmap_es_path = repo_root / "ROADMAP.es.md"
     active_task_path = repo_root / ".agents" / "ACTIVE_TASK.md"
@@ -517,9 +801,17 @@ def _collect_all_consistency_errors(repo_root: Path) -> list[str]:
     errors: list[str] = []
     if not _is_roadmap_legacy_preserved(repo_root):
         if roadmap_path.is_file():
-            errors.extend(validate_roadmap_consistency(roadmap_path))
+            errors.extend(
+                validate_roadmap_consistency(
+                    roadmap_path, require_living=require_living
+                )
+            )
         if roadmap_es_path.is_file():
-            errors.extend(validate_roadmap_consistency(roadmap_es_path))
+            errors.extend(
+                validate_roadmap_consistency(
+                    roadmap_es_path, require_living=require_living
+                )
+            )
         errors.extend(
             validate_bilingual_roadmap_parity(roadmap_path, roadmap_es_path)
         )
@@ -549,7 +841,20 @@ def _has_governance_docs(repo_root: Path) -> bool:
     )
 
 
-def main(target_root: Path | None = None, exit_skipped_code: int = 20) -> int:
+def _emit_graduation_warnings(repo_root: Path, require_living: bool) -> None:
+    if require_living or _is_roadmap_legacy_preserved(repo_root):
+        return
+    for rel_name in ("ROADMAP.md", "ROADMAP.es.md"):
+        for warn in collect_roadmap_graduation_warnings(repo_root / rel_name):
+            print(f"⚠️ {warn}")
+
+
+def main(
+    target_root: Path | None = None,
+    exit_skipped_code: int = 20,
+    *,
+    require_living_roadmap: bool = False,
+) -> int:
     repo_root = (
         target_root.resolve()
         if target_root is not None
@@ -561,7 +866,12 @@ def main(target_root: Path | None = None, exit_skipped_code: int = 20) -> int:
             "en el workspace."
         )
         return exit_skipped_code
-    all_errors = _collect_all_consistency_errors(repo_root)
+    require_living = _is_living_roadmap_policy(
+        repo_root, require_living_flag=require_living_roadmap
+    )
+    all_errors = _collect_all_consistency_errors(
+        repo_root, require_living=require_living
+    )
 
     if all_errors:
         print(
@@ -572,10 +882,11 @@ def main(target_root: Path | None = None, exit_skipped_code: int = 20) -> int:
             print(f"   - {err}")
         print(
             "💡 Directiva: Mantén sincronizadas las tablas de resumen con el "
-            "desglose granular."
+            "desglose granular y gradúa hitos al 100% hacia CHANGELOG.md."
         )
         return 1
 
+    _emit_graduation_warnings(repo_root, require_living)
     print(
         "✔ [Governance Sync] ROADMAP.{md,es.md} y ACTIVE_TASK.md verificados "
         "en perfecta coherencia y sincronía."
@@ -590,15 +901,38 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("target_root", nargs="?", type=Path, default=None)
     parser.add_argument("--workspace", type=Path, default=None)
     parser.add_argument("--exit-skipped-code", type=int, default=20)
+    parser.add_argument("--require-living-roadmap", action="store_true")
+    parser.add_argument(
+        "--graduate",
+        default=None,
+        help="Hito al 100% a retirar de ROADMAP.{md,es.md} tras actualizar CHANGELOG.",
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--apply", action="store_true")
     return parser.parse_args(argv)
 
 
 def cli_main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     target = args.workspace if args.workspace is not None else args.target_root
+    if args.graduate:
+        repo_root = (
+            target.resolve()
+            if target is not None
+            else Path(__file__).resolve().parent.parent.parent
+        )
+        rc, msgs = graduate_milestone(
+            repo_root,
+            args.graduate.strip(),
+            apply_changes=bool(args.apply and not args.dry_run),
+        )
+        for msg in msgs:
+            print(msg)
+        return rc
     return main(
         target_root=target,
         exit_skipped_code=args.exit_skipped_code,
+        require_living_roadmap=bool(args.require_living_roadmap),
     )
 
 

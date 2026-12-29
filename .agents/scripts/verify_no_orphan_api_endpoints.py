@@ -46,9 +46,13 @@ from _api_parity_frameworks import (  # noqa: E402
     extract_rust_routes_from_scope,
 )
 from _api_parity_web_frameworks import (  # noqa: E402
+    extract_fastify_routes_with_handled,
     extract_koa_hono_routes_from_scope,
+    extract_litestar_routes_from_scope,
     extract_nestjs_routes_from_scope,
     extract_nuxt_nitro_routes_from_scope,
+    is_fastify_code,
+    is_koa_or_hono_code,
 )
 from _common import CANONICAL_IGNORED_DIRS  # noqa: E402
 
@@ -81,14 +85,8 @@ _FRONT_REQUEST_HEAD_RE = re.compile(
 )
 _FETCH_CALL_HEAD_RE = re.compile(
     r"(?<![.\w$])(?:(?:(?:window|globalThis|event|ctx)\.)?fetch"
-    r"|\$fetch|useFetch|useLazyFetch|apiRequest|apiTextRequest|apiBlobRequest)\b"
+    r"|\$fetch|useFetch|useLazyFetch)\b"
 )
-_GO_CLIENT_CALL_RE = re.compile(
-    r"http\.Method(Get|Post|Put|Patch|Delete)\s*,\s*([^,\n]+)"
-)
-_GO_PATH_ASSIGN_RE = re.compile(r"\bpath\s*:=\s*([^\n]+)")
-_GO_STRING_LIT_RE = re.compile(r'"([^"]*)"')
-_GO_PRINTF_TOKEN_RE = re.compile(r"%[svdq]")
 _FIRST_STRING_ARG_RE = re.compile(r"\s*\(\s*([`'\"])(.*?)\1", re.DOTALL)
 _TWO_STRING_ARGS_RE = re.compile(
     r"\s*\(\s*(['\"`])([A-Za-z]+)\1\s*,\s*(['\"`])(.*?)\3",
@@ -189,7 +187,6 @@ def _has_fastapi_markers(candidate: Path) -> bool:
 
 def _find_fastapi_src(repo_root: Path) -> Path | None:
     candidates = (
-        repo_root / "server" / "app",
         repo_root / "fastapi" / "src",
         repo_root / "backend" / "src",
         repo_root / "src",
@@ -980,23 +977,13 @@ def _join_node_prefix(prefix: str, child_path: str) -> str:
     return f"{clean_p}{clean_c}" if clean_p else clean_c
 
 
-_KOA_HONO_SKIP_TOKENS = (
-    "new Router(",
-    "new KoaRouter(",
-    ".prefix(",
-    ".basePath(",
-    ".route(",
-    ".openapi(",
-)
-
-
 def _extract_node_file_records(
     fpath: Path, repo_root: Path
 ) -> tuple[str, list[_NodeRouteRec]]:
     rel_file = str(fpath.relative_to(repo_root))
     raw_text = fpath.read_text(encoding="utf-8", errors="ignore")
     text = _strip_js_comments(raw_text)
-    if any(tok in text for tok in _KOA_HONO_SKIP_TOKENS):
+    if is_koa_or_hono_code(text) or is_fastify_code(text):
         return text, []
     recs: list[_NodeRouteRec] = []
     for match in _NODE_ROUTE_HEAD_RE.finditer(text):
@@ -1086,16 +1073,19 @@ def _expand_node_mount(
 
 
 def _extract_node_routes_from_dirs(
-    candidates: list[Path], repo_root: Path
+    candidates: list[Path],
+    repo_root: Path,
+    skip_rel_files: set[str] | None = None,
 ) -> list[_BackendRoute]:
     src_files = list(_iter_source_files(candidates, (".ts", ".js")))
     known_files = {f.resolve(): str(f.relative_to(repo_root)) for f in src_files}
-    texts: dict[str, tuple[Path, str, list[_NodeRouteRec]]] = {}
+    skip = skip_rel_files or set()
+    active_files = [f for f in src_files if known_files[f.resolve()] not in skip]
+    texts: dict[str, tuple[Path, str, list[_NodeRouteRec]]] = {
+        known_files[f.resolve()]: (f, *_extract_node_file_records(f, repo_root))
+        for f in active_files
+    }
     parsed: dict[str, _NodeParsedRec] = {}
-    for fpath in src_files:
-        text, recs = _extract_node_file_records(fpath, repo_root)
-        rel_file = known_files[fpath.resolve()]
-        texts[rel_file] = (fpath, text, recs)
     for rel_file, (fpath, text, recs) in texts.items():
         imports = _extract_node_imports(text, fpath, known_files)
         local_recvs = {r[0] for r in recs if r[0]}
@@ -1164,6 +1154,10 @@ def _collect_root_fe_dirs(repo_root: Path) -> list[Path]:
         found.append(root_src)
     if has_pkg and (repo_root / "app").is_dir():
         found.append(repo_root / "app")
+    for razor_dir in ("Pages", "Components", "Client", "Shared"):
+        cand = repo_root / razor_dir
+        if cand.is_dir():
+            found.append(cand)
     _append_nuxt_fe_dirs(repo_root, found)
     return found
 
@@ -1172,7 +1166,6 @@ def _detect_frontend_dirs(repo_root: Path) -> list[Path]:
     frontend_dirs = [
         d
         for d in (
-            repo_root / "web" / "src",
             repo_root / "vue3" / "src",
             repo_root / "react-frontend" / "src",
             repo_root / "react-frontend" / "app",
@@ -1188,9 +1181,38 @@ def _detect_frontend_dirs(repo_root: Path) -> list[Path]:
     return _collect_root_fe_dirs(repo_root)
 
 
+_NODE_BACKEND_PKG_TOKENS = (
+    '"express"',
+    '"fastify"',
+    '"@nestjs/core"',
+    '"koa"',
+    '"hono"',
+)
+
+
+def _has_root_node_backend(repo_root: Path) -> bool:
+    pkg = repo_root / "package.json"
+    if not pkg.is_file() or not (repo_root / "src").is_dir():
+        return False
+    raw = pkg.read_text(encoding="utf-8", errors="ignore")
+    return any(tok in raw for tok in _NODE_BACKEND_PKG_TOKENS)
+
+
+def _has_polyglot_backend_marker(repo_root: Path) -> bool:
+    markers = (
+        repo_root / "pom.xml",
+        repo_root / "build.gradle",
+        repo_root / "build.gradle.kts",
+        repo_root / "go.mod",
+        repo_root / "Cargo.toml",
+    )
+    if any(m.is_file() for m in markers):
+        return True
+    return any(repo_root.glob("*.csproj")) or any(repo_root.glob("*.sln"))
+
+
 def _has_backend_dir(repo_root: Path) -> bool:
     candidates = (
-        repo_root / "server" / "app",
         repo_root / "fastapi",
         repo_root / "node-backend",
         repo_root / "backend",
@@ -1203,7 +1225,11 @@ def _has_backend_dir(repo_root: Path) -> bool:
         repo_root / "python" / "manage.py",
         repo_root / "src" / "main.py",
     )
-    return any(d.exists() for d in candidates)
+    return (
+        any(d.exists() for d in candidates)
+        or _has_root_node_backend(repo_root)
+        or _has_polyglot_backend_marker(repo_root)
+    )
 
 
 def _is_api_consumer_target(compact: str) -> bool:
@@ -1373,9 +1399,49 @@ def _collect_request_method_calls(
     return calls
 
 
+_BLAZOR_HTTP_HEAD_RE = re.compile(
+    r"\b[A-Za-z_]\w*\.(GetFromJsonAsync|PostAsJsonAsync|PutAsJsonAsync|"
+    r"PatchAsJsonAsync|GetAsync|GetStringAsync|PostAsync|PutAsync|PatchAsync|DeleteAsync)\b",
+    re.IGNORECASE,
+)
+
+
+def _blazor_method_to_verb(method_name: str) -> str:
+    low = method_name.lower()
+    for prefix, verb in (
+        ("post", "POST"),
+        ("put", "PUT"),
+        ("patch", "PATCH"),
+        ("delete", "DELETE"),
+    ):
+        if low.startswith(prefix):
+            return verb
+    return "GET"
+
+
+def _collect_blazor_http_calls(full_text: str, rel_file: str) -> list[_FrontendCall]:
+    calls: list[_FrontendCall] = []
+    for match in _BLAZOR_HTTP_HEAD_RE.finditer(full_text):
+        after_gen = _skip_balanced_generics(full_text, match.end())
+        if after_gen is None:
+            continue
+        arg_m = _FIRST_STRING_ARG_RE.match(full_text, after_gen)
+        if arg_m is None:
+            continue
+        ln = full_text[: match.start()].count("\n") + 1
+        call = _normalize_frontend_call(
+            _blazor_method_to_verb(match.group(1)), arg_m.group(2), rel_file, ln, ln
+        )
+        if call is not None:
+            calls.append(call)
+    return calls
+
+
 def _extract_file_frontend_calls(fpath: Path, repo_root: Path) -> list[_FrontendCall]:
     rel_file = str(fpath.relative_to(repo_root))
     full_text = _strip_js_comments(fpath.read_text(encoding="utf-8", errors="ignore"))
+    if fpath.suffix in (".razor", ".cshtml") or fpath.name.endswith(".razor.cs"):
+        return _collect_blazor_http_calls(full_text, rel_file)
     return [
         *_collect_client_calls(full_text, rel_file),
         *_collect_request_method_calls(full_text, rel_file),
@@ -1387,9 +1453,20 @@ def _extract_frontend_calls_from_dirs(
     frontend_dirs: list[Path], repo_root: Path
 ) -> list[_FrontendCall]:
     calls: list[_FrontendCall] = []
-    exts = (".ts", ".tsx", ".vue", ".svelte", ".js", ".jsx")
+    exts = (
+        ".ts",
+        ".tsx",
+        ".vue",
+        ".svelte",
+        ".astro",
+        ".js",
+        ".jsx",
+        ".razor",
+        ".cshtml",
+    )
     for fpath in _iter_source_files(frontend_dirs, exts):
-        if fpath.name in _SERVER_ROUTE_FILENAMES:
+        is_astro_api = "/src/pages/api/" in fpath.as_posix()
+        if fpath.name in _SERVER_ROUTE_FILENAMES or is_astro_api:
             continue
         calls.extend(_extract_file_frontend_calls(fpath, repo_root))
     return calls
@@ -1557,11 +1634,7 @@ def _collect_react_fe_dirs(repo_root: Path) -> list[Path]:
 def _collect_generic_fe_dirs(repo_root: Path) -> list[Path]:
     fe_dirs = [
         d
-        for d in (
-            repo_root / "web" / "src",
-            repo_root / "frontend" / "src",
-            repo_root / "frontend" / "app",
-        )
+        for d in (repo_root / "frontend" / "src", repo_root / "frontend" / "app")
         if d.exists()
     ]
     _append_nuxt_fe_dirs(repo_root / "frontend", fe_dirs)
@@ -1616,75 +1689,35 @@ def _collect_generic_framework_routes(repo_root: Path) -> list[_BackendRoute]:
     routes.extend(
         _to_backend_routes(extract_koa_hono_routes_from_scope(node_scopes, repo_root))
     )
+    py_scopes = [
+        d
+        for d in (
+            repo_root / "fastapi" / "src",
+            repo_root / "backend" / "src",
+            repo_root / "python" / "src",
+            repo_root / "src",
+            repo_root / "backend",
+        )
+        if d.is_dir()
+    ]
+    if py_scopes:
+        routes.extend(
+            _to_backend_routes(extract_litestar_routes_from_scope(py_scopes, repo_root))
+        )
+    fastify_routes, _ = extract_fastify_routes_with_handled(node_scopes, repo_root)
+    routes.extend(_to_backend_routes(fastify_routes))
     routes.extend(_collect_polyglot_backend_routes(repo_root))
     return routes
 
 
 def _find_generic_python_src(repo_root: Path) -> Path | None:
     candidates = (
-        repo_root / "server" / "app",
         repo_root / "backend" / "src",
         repo_root / "python" / "src",
         repo_root / "src",
         repo_root / "backend",
     )
     return next((c for c in candidates if _has_fastapi_markers(c)), None)
-
-
-def _resolve_go_path_expr(expr: str) -> str | None:
-    cleaned = expr.strip()
-    if cleaned.startswith("fmt.Sprintf"):
-        first_lit = _GO_STRING_LIT_RE.search(cleaned)
-        if not first_lit or not first_lit.group(1).startswith("/"):
-            return None
-        return _GO_PRINTF_TOKEN_RE.sub("{param}", first_lit.group(1))
-    parts = [p.strip() for p in cleaned.split("+")]
-    if not parts or not parts[0].startswith('"'):
-        return None
-    segments: list[str] = []
-    for part in parts:
-        lit = _GO_STRING_LIT_RE.fullmatch(part)
-        if lit:
-            segments.append(lit.group(1))
-        else:
-            segments.append("{param}")
-    joined = "".join(segments)
-    return joined if joined.startswith("/") else None
-
-
-def _collect_go_client_calls(repo_root: Path) -> list[_FrontendCall]:
-    calls: list[_FrontendCall] = []
-    for sub in ("agent", "relay"):
-        base = repo_root / sub
-        if not base.is_dir():
-            continue
-        for fpath in sorted(base.rglob("*.go")):
-            if fpath.name.endswith("_test.go"):
-                continue
-            rel_file = fpath.relative_to(repo_root).as_posix()
-            text = fpath.read_text(encoding="utf-8", errors="ignore")
-            lines = text.splitlines()
-            last_path_expr: str | None = None
-            for idx, line in enumerate(lines, start=1):
-                assign_m = _GO_PATH_ASSIGN_RE.search(line)
-                if assign_m:
-                    last_path_expr = assign_m.group(1).strip()
-                call_m = _GO_CLIENT_CALL_RE.search(line)
-                if not call_m:
-                    continue
-                verb = call_m.group(1).upper()
-                arg_expr = call_m.group(2).strip()
-                raw_expr = last_path_expr if arg_expr == "path" and last_path_expr else arg_expr
-                resolved = _resolve_go_path_expr(raw_expr)
-                if not resolved:
-                    continue
-                call = _normalize_frontend_call(verb, resolved, rel_file, idx, idx)
-                if call is not None:
-                    calls.append(call)
-    healthcheck_py = repo_root / "server" / "app" / "healthcheck.py"
-    if healthcheck_py.is_file() and "/healthz" in healthcheck_py.read_text(encoding="utf-8", errors="ignore"):
-        calls.append(_FrontendCall("GET", "/healthz", "server/app/healthcheck.py", 1, 1))
-    return calls
 
 
 def _collect_generic_pair(
@@ -1695,12 +1728,20 @@ def _collect_generic_pair(
     py_src = _find_generic_python_src(repo_root)
     if py_src is not None:
         be_routes.extend(_extract_fastapi_routes_from_src(py_src, repo_root))
-    backend_src = repo_root / "backend" / "src"
-    if backend_src.exists():
-        be_routes.extend(_extract_node_routes_from_dirs([backend_src], repo_root))
+    node_src_dirs = [
+        d for d in (repo_root / "backend" / "src", repo_root / "src") if d.exists()
+    ]
+    if node_src_dirs:
+        _, fastify_handled = extract_fastify_routes_with_handled(
+            node_src_dirs, repo_root
+        )
+        be_routes.extend(
+            _extract_node_routes_from_dirs(
+                node_src_dirs, repo_root, skip_rel_files=fastify_handled
+            )
+        )
     be_routes.extend(_collect_generic_framework_routes(repo_root))
     fe_calls = _extract_frontend_calls_from_dirs(fe_dirs, repo_root) if fe_dirs else []
-    fe_calls.extend(_collect_go_client_calls(repo_root))
     return _dedupe_backend_routes(be_routes), fe_calls
 
 
@@ -1733,15 +1774,23 @@ def _collect_stack_pairs(
     react_fs = _to_backend_routes(
         extract_fullstack_js_routes(repo_root / "react-frontend", repo_root)
     )
+    fastify_node_routes, fastify_node_handled = (
+        extract_fastify_routes_with_handled([node_dir], repo_root)
+        if node_dir.exists()
+        else ([], set())
+    )
     node_routes = (
         [
-            *_extract_node_routes_from_dirs([node_dir], repo_root),
+            *_extract_node_routes_from_dirs(
+                [node_dir], repo_root, skip_rel_files=fastify_node_handled
+            ),
             *_to_backend_routes(
                 extract_nestjs_routes_from_scope([node_dir], repo_root)
             ),
             *_to_backend_routes(
                 extract_koa_hono_routes_from_scope([node_dir], repo_root)
             ),
+            *_to_backend_routes(fastify_node_routes),
         ]
         if node_dir.exists()
         else []
