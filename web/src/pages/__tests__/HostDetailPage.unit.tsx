@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -324,5 +324,297 @@ describe("HostDetailPage and subcomponents", () => {
     expect(await screen.findByText(/Error cargando paquetes SBOM/i)).toBeInTheDocument();
     expect(await screen.findByText(/Error cargando hallazgos del snapshot/i)).toBeInTheDocument();
     unmount();
+  });
+
+  it("covers HostDetailPage non-ApiError fallbacks, SARIF/HTML export, successful pagination/revocation, null snapshot/host fallback, and HostHeaderCard null hardening_index", async () => {
+    setStoredToken("jwt-op");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u1",
+      username: "op",
+      email: "op@hostgrid.local",
+      role: "operator",
+      is_active: true,
+    });
+    vi.spyOn(hostGridApi, "getHost")
+      .mockRejectedValueOnce(new Error("raw host err"))
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({
+        id: "h2",
+        hostname: "srv-edge",
+        machine_id_hash: "c".repeat(64),
+        os_family: "debian",
+        os_name: "Debian",
+        os_version: "12",
+        kernel_version: "6.1.0",
+        arch: "amd64",
+        init_system: "systemd",
+        connectivity_mode: "lan",
+        environment: "prod",
+        eol_status: "supported",
+        eol_date: null,
+        repo_access_ok: true,
+        gpg_verified: true,
+        last_hardening_index: null,
+        last_hardening_delta: null,
+        last_lynis_version: null,
+        critical_cves_count: 0,
+        high_cves_count: 0,
+        last_seen_at: null,
+        capabilities: {},
+        latest_snapshot_id: "s-sarif",
+        latest_snapshot_at: null,
+        total_snapshots: 60,
+        has_active_credential: true,
+      });
+    vi.spyOn(hostGridApi, "listHostSnapshots")
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 50, offset: 0 })
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 50, offset: 0 })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: "s-sarif",
+            host_id: "h2",
+            previous_snapshot_id: null,
+            ingestion_source: "agent_pull",
+            agent_version: "0.2.0",
+            collected_at: "2026-12-04T20:00:00.000Z",
+            ingested_at: "2026-12-04T20:00:01.000Z",
+            hardening_index: null,
+            lynis_version: null,
+            tests_executed: 0,
+            tests_skipped: 0,
+            warnings_count: 0,
+            suggestions_count: 0,
+            critical_cves_count: 0,
+            high_cves_count: 0,
+            bundle_sha256: null,
+          },
+        ],
+        total: 60,
+        limit: 50,
+        offset: 0,
+      })
+      .mockResolvedValueOnce({
+        items: [],
+        total: 60,
+        limit: 50,
+        offset: 50,
+      })
+      .mockRejectedValueOnce(new Error("raw snap page err"));
+    vi.spyOn(hostGridApi, "listSnapshotFindings").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 25,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "getSnapshotDrift").mockResolvedValue({
+      snapshot_id: "s-sarif",
+      previous_snapshot_id: null,
+      hardening_index_current: null,
+      hardening_index_previous: null,
+      hardening_index_delta: null,
+      summary: { new: 0, resolved: 0, persisted: 0 },
+      items: [],
+    });
+    vi.spyOn(hostGridApi, "listHostPackages").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+    });
+
+    const user = userEvent.setup();
+    const rErr = render(
+      <MemoryRouter initialEntries={["/hosts/h-raw"]}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/hosts/:hostId" element={<HostDetailPage />} />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText(/Error cargando detalle del servidor/i)).toBeInTheDocument();
+    rErr.unmount();
+
+    const rNull = render(
+      <MemoryRouter initialEntries={["/hosts/h-null"]}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/hosts/:hostId" element={<HostDetailPage />} />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText(/Servidor no encontrado/i)).toBeInTheDocument();
+    rNull.unmount();
+
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn(() => "blob:ok") });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    vi.spyOn(hostGridApi, "exportHostReport")
+      .mockResolvedValueOnce({ version: "2.1.0" })
+      .mockRejectedValueOnce(new Error("raw json err"));
+    vi.spyOn(hostGridApi, "exportHostTextReport").mockRejectedValueOnce(new Error("raw html err"));
+    vi.spyOn(hostGridApi, "revokeHostCredential")
+      .mockRejectedValueOnce(new Error("raw revoke err"))
+      .mockResolvedValueOnce({
+        host_id: "h2",
+        hostname: "srv-edge",
+        credential_revoked: true,
+        revoked_at: "2026-12-04T21:00:00.000Z",
+      });
+
+    try {
+      render(
+        <MemoryRouter initialEntries={["/hosts/h2"]}>
+          <AuthProvider>
+            <Routes>
+              <Route path="/hosts/:hostId" element={<HostDetailPage />} />
+            </Routes>
+          </AuthProvider>
+        </MemoryRouter>
+      );
+
+      expect(await screen.findByText("srv-edge")).toBeInTheDocument();
+      expect(screen.getByText(/Lynis N\/D/i)).toBeInTheDocument();
+
+      // Snapshot pagination success then non-ApiError failure
+      await user.click(screen.getByRole("button", { name: "Siguiente" }));
+      const prevBtn = screen.getByRole("button", { name: "Anterior" });
+      await waitFor(() => expect(prevBtn).not.toBeDisabled());
+      await user.click(prevBtn);
+      expect(await screen.findByText(/Error paginando snapshots/i)).toBeInTheDocument();
+
+      // Export SARIF success + JSON non-ApiError + HTML non-ApiError
+      await user.click(screen.getByRole("button", { name: /Exportar SARIF/i }));
+      await user.click(screen.getByRole("button", { name: /Exportar JSON/i }));
+      expect(await screen.findByText(/Error exportando reporte JSON/i)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /Reporte Ejecutivo HTML/i }));
+      expect(await screen.findByText(/Error exportando reporte HTML/i)).toBeInTheDocument();
+
+      // Revoke credential non-ApiError then success
+      await user.click(screen.getByRole("button", { name: /Revocar credencial/i }));
+      await user.click(screen.getByRole("button", { name: /Confirmar revocación/i }));
+      expect(await screen.findByText(/Error revocando credencial/i)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /Confirmar revocación/i }));
+      expect(await screen.findByText(/Credencial del agente en srv-edge revocada/i)).toBeInTheDocument();
+
+      // PackagesTab empty hostId + AbortError path
+      vi.spyOn(hostGridApi, "listHostPackages").mockRejectedValueOnce(
+        new DOMException("Aborted", "AbortError")
+      );
+      render(
+        <>
+          <PackagesTab hostId="" hostname="empty" latestSnapshotAt={null} />
+          <PackagesTab hostId="h-abort" hostname="aborted" latestSnapshotAt={null} />
+        </>
+      );
+      fireEvent.change(screen.getAllByLabelText(/Filtrar paquetes instalados/i)[0]!, {
+        target: { value: "ssl" },
+      });
+    } finally {
+      Object.defineProperty(URL, "createObjectURL", { configurable: true, value: origCreate });
+      Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: origRevoke });
+    }
+  });
+
+  it("falls back to first snapshot item when host latest_snapshot_id is null", async () => {
+    setStoredToken("jwt-op");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u1",
+      username: "op",
+      email: "op@hostgrid.local",
+      role: "operator",
+      is_active: true,
+    });
+    vi.spyOn(hostGridApi, "getHost").mockResolvedValueOnce({
+      id: "h-fallback",
+      hostname: "srv-fallback",
+      machine_id_hash: "d".repeat(64),
+      os_family: "debian",
+      os_name: "Debian",
+      os_version: "12",
+      kernel_version: "6.1.0",
+      arch: "amd64",
+      init_system: "systemd",
+      connectivity_mode: "lan",
+      environment: "prod",
+      eol_status: "supported",
+      eol_date: null,
+      repo_access_ok: true,
+      gpg_verified: true,
+      last_hardening_index: 70,
+      last_hardening_delta: 0,
+      last_lynis_version: "3.1.4",
+      critical_cves_count: 0,
+      high_cves_count: 0,
+      last_seen_at: "2026-12-04T20:00:00.000Z",
+      capabilities: {},
+      latest_snapshot_id: null,
+      latest_snapshot_at: null,
+      total_snapshots: 1,
+      has_active_credential: true,
+    });
+    vi.spyOn(hostGridApi, "listHostSnapshots").mockResolvedValueOnce({
+      items: [
+        {
+          id: "s-fallback-1",
+          host_id: "h-fallback",
+          previous_snapshot_id: null,
+          ingestion_source: "agent_pull",
+          agent_version: "0.3.2",
+          collected_at: "2026-12-04T20:00:00.000Z",
+          ingested_at: "2026-12-04T20:00:01.000Z",
+          hardening_index: 70,
+          lynis_version: "3.1.4",
+          tests_executed: 50,
+          tests_skipped: 0,
+          warnings_count: 0,
+          suggestions_count: 0,
+          critical_cves_count: 0,
+          high_cves_count: 0,
+          bundle_sha256: null,
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "listSnapshotFindings").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 25,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "getSnapshotDrift").mockResolvedValue({
+      snapshot_id: "s-fallback-1",
+      previous_snapshot_id: null,
+      hardening_index_current: 70,
+      hardening_index_previous: null,
+      hardening_index_delta: null,
+      summary: { new: 0, resolved: 0, persisted: 0 },
+      items: [],
+    });
+    vi.spyOn(hostGridApi, "listHostPackages").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/hosts/h-fallback"]}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/hosts/:hostId" element={<HostDetailPage />} />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("srv-fallback")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Snapshot:/i)).toHaveValue("s-fallback-1");
   });
 });

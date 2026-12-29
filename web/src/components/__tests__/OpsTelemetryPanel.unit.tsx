@@ -202,4 +202,44 @@ describe("OpsTelemetryPanel", () => {
       screen.getByText(/No se han registrado entregas de webhooks todavía/i)
     ).toBeInTheDocument();
   });
+
+  it("handles showDeliveries=false, missing total fallback, and non-ApiError network failures", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new Error("metrics network down"))
+      .mockRejectedValueOnce(new Error("deliveries network down"))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+
+    const { unmount } = render(<OpsTelemetryPanel webhooks={[]} showDeliveries={true} />);
+    expect(await screen.findByText(/Error consultando métricas operativas/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Error consultando entregas de webhooks/i)).toBeInTheDocument();
+    unmount();
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ items: SAMPLE_DELIVERIES }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    const rNoDel = render(<OpsTelemetryPanel webhooks={[]} showDeliveries={false} />);
+    expect(await screen.findByText("12")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Refrescar telemetría/i }));
+    expect(fetchSpy).not.toHaveBeenCalledWith(expect.stringContaining("/alerts/deliveries"), expect.anything());
+    rNoDel.unmount();
+
+    render(<OpsTelemetryPanel webhooks={[]} showDeliveries={true} />);
+    expect(await screen.findByText("Total: 4")).toBeInTheDocument();
+  });
 });

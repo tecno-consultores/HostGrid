@@ -1,6 +1,7 @@
 #!/bin/sh
-# Runs non-Docker GNU Make targets inside an ephemeral socketless non-root container (Rule Zero).
-# Mounting /var/run/docker.sock is strictly forbidden (SEC-03 / QA-DOCKER-SOCK-01);
+# Runs GNU Make targets via host `make`, or pure non-Docker read-only targets (`help`)
+# inside an ephemeral socketless non-root container (Rule Zero / D-04 OPT-A).
+# Mounting the host Docker socket is strictly forbidden (REQ-001 / SEC-03 / QA-DOCKER-SOCK-01);
 # run Docker-orchestrating targets directly via host `make` or `docker compose -f docker-compose.qa.yml`.
 
 set -eu
@@ -11,6 +12,20 @@ MAKE_IMAGE="${MAKE_IMAGE:-hostgrid-make:local}"
 
 if command -v make >/dev/null 2>&1; then
     exec make -C "$ROOT_DIR" "$@"
+fi
+
+if [ "$#" -gt 0 ]; then
+    for arg in "$@"; do
+        case "$arg" in
+            help)
+                :
+                ;;
+            *)
+                printf "Error: host 'make' is required for Docker-orchestrating target '%s' (REQ-001 forbids mounting docker.sock).\n" "$arg" >&2
+                exit 2
+                ;;
+        esac
+    done
 fi
 
 if ! docker image inspect "$MAKE_IMAGE" >/dev/null 2>&1; then

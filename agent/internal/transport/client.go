@@ -150,18 +150,27 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		Credential:   opts.Credential,
 		AgentVersion: opts.AgentVersion,
 		HTTPClient: &http.Client{
-			Timeout:   timeout,
-			Transport: tr,
+			Timeout:       timeout,
+			Transport:     tr,
+			CheckRedirect: blockRedirects,
 		},
 		DownloadClient: &http.Client{
-			Timeout:   0, // Bounded by caller ctx; never truncates large streaming downloads at 30s
-			Transport: tr,
+			Timeout:       0, // Bounded by caller ctx; never truncates large streaming downloads at 30s
+			Transport:     tr,
+			CheckRedirect: blockRedirects,
 		},
 	}, nil
 }
 
+func blockRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func isPermittedServerScheme(parsed *url.URL) bool {
-	return parsed.Scheme == "https" || isLoopbackHost(parsed.Hostname())
+	if parsed.Scheme == "https" {
+		return true
+	}
+	return parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname())
 }
 
 func validateServerURL(raw string) error {
@@ -450,10 +459,30 @@ func (c *Client) streamingClient() *http.Client {
 	return c.HTTPClient
 }
 
+var disallowedBundlePathSubstrings = []string{
+	"..",
+	"://",
+	"\\",
+	"%2e",
+	"%2f",
+	"%5c",
+}
+
+func hasDisallowedBundlePathSequence(downloadPath string) bool {
+	lower := strings.ToLower(downloadPath)
+	for _, seq := range disallowedBundlePathSubstrings {
+		if strings.Contains(lower, seq) {
+			return true
+		}
+	}
+	return false
+}
+
 func isAllowedBundleDownloadPath(downloadPath string) bool {
-	return strings.HasPrefix(downloadPath, "/api/v1/bundles/") &&
-		!strings.Contains(downloadPath, "..") &&
-		!strings.Contains(downloadPath, "://")
+	if !strings.HasPrefix(downloadPath, "/api/v1/bundles/") {
+		return false
+	}
+	return !hasASCIIControlChar(downloadPath) && !hasDisallowedBundlePathSequence(downloadPath)
 }
 
 // DownloadToolStream opens an authenticated stream for downloading a tool tarball without a 30s cutoff.

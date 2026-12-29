@@ -14,7 +14,7 @@ Diseñado específicamente para operar en entornos de producción reales: servid
 4. **Herramientas Aisladas y Versionadas**: Prohibido instalar paquetes en el host (`apt`/`yum`); herramientas como Lynis portable se descargan firmadas (Ed25519 + SHA-256) y viven aisladas en `/opt/hostgrid/tools/`.
 5. **Análisis de CVEs Distro-Aware**: El agente extrae el inventario SBOM (`/var/lib/dpkg/status`, base RPM o `apk`) y el servidor lo cruza contra feeds conscientes de *backports* (OSV/OVAL/Trivy offline) y tablas EOL.
 6. **Degradación Controlada (*Capability Probe*)**: Detecta kernel, distro, sistema `init` y binarios presentes; si una comprobación no aplica (ej. `systemd` en `SysVinit`), registra `not_supported_on_os` y usa el recolector clásico equivalente.
-7. **Gobernanza desde el Diseño**: Pre-verificación de repositorios, `Dry-Run` obligatorio, aprobación `Maker-Checker`, despliegue canario, `Safe Mode` con *rollback* y bitácora de auditoría inmutable tipo WORM (encadenada por SHA-256).
+7. **Gobernanza desde el Diseño**: Pre-verificación de repositorios, `Dry-Run` obligatorio, aprobación `Maker-Checker`, despliegue canario, `Safe Mode` con *rollback* y bitácora de auditoría inmutable tipo WORM (encadenada por **HMAC-SHA256** con `HOSTGRID_AUDIT_HMAC_KEY`, trigger PostgreSQL `trg_audit_logs_worm_immutable` y rol runtime `hostgrid_app` sin privilegios `UPDATE`/`DELETE`/`TRUNCATE`).
 
 ---
 
@@ -37,7 +37,13 @@ HostGrid/
 
 Documentación de referencia:
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Topologías LAN / Relay / Air-Gapped, pipeline de ingesta, STRIDE y gobernanza.
-- [SPEC.md](./SPEC.md) — Esquema de base de datos, esquema SARIF unificado, protocolo agente-servidor, formato `.bundle` y contratos OpenAPI.
+- [SPEC.md](./SPEC.md) — Esquema de base de datos (`22/22` tablas), esquema SARIF unificado, protocolo agente-servidor, formato `.bundle` y contratos OpenAPI (`73/73` endpoints).
+- [SECURITY.md](./SECURITY.md) — Versiones soportadas, controles DISA STIG V6R5 / Ola 0 / OWASP y política de reporte responsable.
+- [TESTING.md](./TESTING.md) — Matriz QA-11X de 14 capas en Docker efímero sin root (Regla Cero).
+- [ROADMAP.md](./ROADMAP.md) — Hoja de ruta verificada por hitos y progreso acumulado.
+- [CHANGELOG.md](./CHANGELOG.md) — Historial completo de cambios por versión (`Keep a Changelog`).
+- Guías de imágenes Docker Hub: [README.hostgrid-server.md](./README.hostgrid-server.md) · [README.hostgrid-web.md](./README.hostgrid-web.md) · [README.hostgrid-relay.md](./README.hostgrid-relay.md).
+- Decisiones de arquitectura y especificaciones EARS: [docs/adr/](./docs/adr/) ([ADR-0001](./docs/adr/0001-record-architecture-decisions.md), [ADR-0002](./docs/adr/0002-offline-first-static-agent-and-worm-governance.md)) y [docs/specs/](./docs/specs/) ([SPEC-HG-031](./docs/specs/features/v031-ola0-hardening-and-ha.spec.md)).
 
 ---
 
@@ -45,54 +51,60 @@ Documentación de referencia:
 
 ### Prerrequisitos
 
-- Docker Engine y Docker Compose v2 (`docker compose`).
-- No requiere `make`, `openssl`, Go, Python ni Node en el host: usa `./scripts/make-in-docker.sh <target>` (o `make <target>` si GNU `make` está disponible).
+- Docker Engine, Docker Compose v2 (`docker compose`) y GNU `make` en el host (sin montar `/var/run/docker.sock` en contenedores; `./scripts/make-in-docker.sh` solo envuelve targets puros sin Docker y falla cerrado si falta `make` en el host para targets Docker).
+- No requiere Go, Python ni Node instalados en el host: todas las compilaciones, linters y suites corren dentro de contenedores Docker efímeros sin root.
 
 ### 1. Configurar variables de entorno (despliegue)
 
-Copia la plantilla y genera secretos criptográficos únicos (nunca hagas commit de `deploy/.env`):
+Copia la plantilla y genera secretos criptográficos únicos en `deploy/.env` con permisos estrictos `0600` (nunca hagas commit de `deploy/.env`):
 
 ```bash
 cp deploy/.env.example deploy/.env
-# Generar contraseñas/claves aleatorias de 32 bytes:
-openssl rand -hex 32   # Usar para POSTGRES_PASSWORD
+chmod 600 deploy/.env
+# Generar contraseñas y claves aleatorias (>= 32 bytes) requeridas por `db-migrate` y `HOSTGRID_ENV=production`:
+openssl rand -hex 32   # Usar para POSTGRES_PASSWORD (admin de BD y `db-migrate`)
+openssl rand -hex 32   # Usar para HOSTGRID_APP_DB_PASSWORD (rol runtime `hostgrid_app` NOSUPERUSER NOBYPASSRLS)
 openssl rand -hex 32   # Usar para HOSTGRID_JWT_SECRET
+openssl rand -hex 32   # Usar para HOSTGRID_AUDIT_HMAC_KEY (cadena WORM HMAC-SHA256 obligatoria en producción)
+printf '{"k1":"%s"}\n' "$(openssl rand -base64 32)"  # Usar para HOSTGRID_VAULT_KEYRING_JSON (AES-256-GCM)
 ```
 
 ### 2. Comandos disponibles (`Makefile` ejecutado en Docker)
 
-Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores Docker efímeros (incluido GNU `make` vía `./scripts/make-in-docker.sh`):
+Todas las tareas de compilación, linting y pruebas se invocan con `make <target>` y se ejecutan en contenedores Docker efímeros sin root:
 
 ```bash
-./scripts/make-in-docker.sh help               # Lista todos los targets disponibles
-./scripts/make-in-docker.sh validate-compose   # Valida docker-compose.yml, overlay syslog, integration y qa
-./scripts/make-in-docker.sh generate-pki       # Genera CA interna, certificados TLS 1.3/mTLS y par Ed25519 en deploy/certs/
-./scripts/make-in-docker.sh build-agent        # Compila hostgrid-agent estático Go 1.27 (CGO_ENABLED=0) para amd64, arm64 y 386
-./scripts/make-in-docker.sh build-relay        # Compila hostgrid-relay estático Go 1.27 (CGO_ENABLED=0) para amd64 y arm64
-./scripts/make-in-docker.sh qa-lint            # Compuerta L01-L02: gofmt/vet/golangci-lint (CC<=5), ruff, mypy --strict, tsc/eslint, shellcheck, compose y secretos
-./scripts/make-in-docker.sh qa-unit            # Compuerta L03: pytest (>=95%), go test, vitest (>=95% líneas/stmts/funcs, >=90% ramas) y BATS
-./scripts/make-in-docker.sh qa-parity          # Compuerta L04: integración real PostgreSQL 17, migraciones 0001-0006 y trigger WORM
-./scripts/make-in-docker.sh qa-contracts       # Compuerta L05: salud topológica AST, cero vistas UI huérfanas, paridad ORM y API <-> UI
-./scripts/make-in-docker.sh qa-bdd             # Compuerta L06: contratos API caja negra con Karate Labs
-./scripts/make-in-docker.sh qa-e2e-browser     # Compuerta L07: Playwright Chromium real + @axe-core/playwright WCAG 2.2 AA
-./scripts/make-in-docker.sh qa-mutation        # Compuerta L08: mutación real Mutmut (server/) + Stryker (web/) con MSI >= 80%
-./scripts/make-in-docker.sh test-e2e-stack     # Compuerta L09: E2E full-stack mTLS + Relay + PG17 + parcheo en vivo + Syslog RFC 5424
-./scripts/make-in-docker.sh qa-perf            # Compuerta L10: prueba de carga autenticada k6
-./scripts/make-in-docker.sh qa-dast            # Compuerta L11: escaneo DAST OWASP ZAP sobre OpenAPI
-./scripts/make-in-docker.sh scan-trivy         # Compuerta L11: Trivy config + fs (0 hallazgos HIGH/CRITICAL)
-./scripts/make-in-docker.sh qa-chaos           # Compuerta L12: observabilidad Prometheus + caos de red Pumba + verificación WORM
-./scripts/make-in-docker.sh qa-calm            # Valida modelo arquitectónico FINOS CALM
-./scripts/make-in-docker.sh qa-ast             # Regenera grafo AST Graphify en Docker efímero
-./scripts/make-in-docker.sh certify            # Ejecuta certificación QA-11X local
-./scripts/make-in-docker.sh clean-cache        # Limpia cachés técnicas de Nivel 1 conservando reportes e imágenes
-./scripts/make-in-docker.sh package-linux      # Construye paquetes .deb y .rpm en Docker para agent y relay
-./scripts/make-in-docker.sh sbom               # Genera SBOM CycloneDX 1.5 exacto (lockfiles) y firma Ed25519 en dist/sbom/
-./scripts/make-in-docker.sh backup-pg          # Respalda PostgreSQL 17 (.dump + SHA-256) en contenedor Docker
-./scripts/make-in-docker.sh restore-pg         # Restaura dump PostgreSQL 17 verificando SHA-256 y WORM
-./scripts/make-in-docker.sh publish-images     # Compila multi-arch (amd64/arm64), escanea Trivy y publica en Docker Hub
-./scripts/make-in-docker.sh bundle-lynis LYNIS_SOURCE_DIR=/ruta/lynis LYNIS_VERSION=3.1.4  # Empaqueta y firma Lynis portable
-./scripts/make-in-docker.sh up                 # Levanta PostgreSQL + Control Plane + Frontend Web
-./scripts/make-in-docker.sh down               # Detiene el stack
+make help               # Lista todos los targets disponibles
+make validate-compose   # Valida docker-compose.yml, overlay syslog, integration y qa
+make generate-pki       # Genera CA interna, certificados TLS 1.3/mTLS y par Ed25519 en deploy/certs/
+make build-agent        # Compila hostgrid-agent estático Go 1.27 (CGO_ENABLED=0) para amd64, arm64 y 386
+make build-relay        # Compila hostgrid-relay estático Go 1.27 (CGO_ENABLED=0) para amd64 y arm64
+make qa-lint            # Compuerta L01-L02: gofmt/vet/golangci-lint (CC<=5), ruff, mypy --strict, tsc/eslint, shellcheck, lint_workflows, compose y secretos
+make qa-unit            # Compuerta L03: pytest (>=95%), go test, vitest (>=95% líneas/stmts/funcs/ramas) y BATS
+make qa-parity          # Compuerta L04: integración real PostgreSQL 17, migraciones 0001-0008, rol hostgrid_app y trigger WORM HMAC-SHA256
+make qa-contracts       # Compuerta L05: salud topológica AST, cero vistas UI huérfanas, paridad ORM (22/22), API <-> UI (73/73), PG17 migration safety y spec conformance
+make qa-bdd             # Compuerta L06: contratos API caja negra con Karate Labs
+make qa-e2e-browser     # Compuerta L07: Playwright Chromium real + @axe-core/playwright + web/e2e/accessibility.e2e.ts (WCAG 2.2 AA)
+make qa-mutation        # Compuerta L08: mutación real Mutmut (11 módulos críticos en server/) + Stryker (web/) con MSI >= 80%
+make test-e2e-stack     # Compuerta L09: E2E full-stack mTLS + Relay + PG17 + parcheo en vivo + Syslog RFC 5424
+make test-patching-real # Compuerta L09: parcheo y rollback real apt-get/dpkg (2.0.0 -> 1.0.0) en Debian efímero offline
+make qa-perf            # Compuerta L10: prueba de carga smoke autenticada k6
+make qa-perf-fleet      # Compuerta L10: carga concurrente de flota (20 agentes x 250 paquetes, 2 workers Uvicorn + PG17 UNLOGGED rate-limit)
+make qa-dast            # Compuerta L11: escaneo DAST OWASP ZAP sobre OpenAPI
+make scan-trivy         # Compuerta L11: Trivy config + fs (0 hallazgos HIGH/CRITICAL)
+make qa-chaos           # Compuerta L12: observabilidad Prometheus + caos socketless chaos-proxy (0 docker.sock) + verificación WORM
+make qa-calm            # Compuerta L13: valida modelo arquitectónico FINOS CALM
+make qa-ast             # Compuerta L13: regenera grafo AST Graphify en Docker efímero
+make certify            # Compuerta L13: ejecuta certificación QA-11X local estricta
+make clean-cache        # Limpia cachés técnicas de Nivel 1 conservando reportes e imágenes
+make package-linux      # Construye paquetes .deb y .rpm en Docker para agent y relay
+make sbom               # Genera SBOM CycloneDX 1.5 exacto (lockfiles) y firma Ed25519 en dist/sbom/
+make backup-pg          # Respalda PostgreSQL 17 (.dump + SHA-256) en contenedor Docker
+make restore-pg         # Restaura dump PostgreSQL 17 verificando SHA-256 y WORM
+make publish-images     # Compila multi-arch (amd64/arm64), escanea Trivy y publica en Docker Hub
+make bundle-lynis LYNIS_SOURCE_DIR=/ruta/lynis LYNIS_VERSION=3.1.4  # Empaqueta y firma Lynis portable
+make up                 # Levanta PostgreSQL + db-migrate + Control Plane + Frontend Web
+make down               # Detiene el stack
 ```
 
 ### 3. Generación de PKI TLS 1.3/mTLS e instalación en servidores Linux
@@ -100,7 +112,7 @@ Todas las tareas de compilación, linting y pruebas se ejecutan en contenedores 
 Para generar una CA interna, certificados mTLS (`server`, `web`, `relay`, `agent`) y el par Ed25519 en `deploy/certs/` (excluido en `.gitignore`) dentro de Docker:
 
 ```bash
-./scripts/make-in-docker.sh generate-pki PKI_ARGS="--server-san DNS:controlplane.internal --relay-san DNS:relay.dmz"
+make generate-pki PKI_ARGS="--server-san DNS:controlplane.internal --relay-san DNS:relay.dmz"
 ```
 
 Para instalar los binarios estáticos y sus servicios `systemd` o `SysVinit` en los nodos monitoreados o Relay DMZ:
@@ -113,7 +125,7 @@ sudo ./deploy/install-host.sh --role agent --binary ./dist/agent/hostgrid-agent-
 sudo ./deploy/install-host.sh --role relay --binary ./dist/relay/hostgrid-relay-linux-amd64
 ```
 
-La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy; la compilación de artefactos de release (`make package-linux`, `make sbom`, publicación Docker Hub) se ejecuta localmente y los paquetes `.deb` de Ubuntu se construyen manualmente en Launchpad PPA (`ppa:sinfallas/stuff`).
+La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy; la publicación de artefactos de release es **estrictamente local** (`make package-linux`, `make sbom`, `make publish-images` hacia Docker Hub, sin `release.yml` en GitHub Actions) y los paquetes `.deb` independientes para Ubuntu/Debian se publican vía **Launchpad PPA** (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`).
 
 ---
 
@@ -295,8 +307,8 @@ curl -fsS -X POST http://127.0.0.1:8000/api/v1/cves/rescan-fleet \
   - Consulta filtrable (`GET /api/v1/eol?os_family=debian`), importación masiva offline (`POST /api/v1/eol/import`) y re-evaluación inmediata de hallazgos `eol_engine` + drift en toda la flota (`POST /api/v1/eol/reevaluate-fleet`).
 - **Servidor MCP (`POST /api/v1/mcp` y `python -m app.mcp --stdio`)**:
   - Expone 9 herramientas de solo lectura (`list_hosts`, `get_host_detail`, `get_snapshot_drift`, `list_snapshot_findings`, `search_cves`, `export_host_report`, `list_eol_catalog`, `verify_worm_audit`, `list_patch_plans`) y la compuerta gobernada `propose_patch_plan` (`operator`/`admin`, requiriendo siempre `dry-run` y firma humana `Maker-Checker`).
-- **Paquetes nativos `.deb` y `.rpm`**:
-  - `./scripts/make-in-docker.sh package-linux` construye dentro de `alpine:3.21` los `.deb` (`amd64`, `arm64`, `i386`) y `.rpm` (`x86_64`, `aarch64`, `i686`) para `hostgrid-agent` y `hostgrid-relay` en `dist/packages/` con `SHA256SUMS`.
+- **Paquetes nativos `.deb` y `.rpm` y Launchpad PPA**:
+  - `make package-linux` construye localmente dentro de Docker (`alpine:3.21`) los paquetes `.deb` (`amd64`, `arm64`, `i386`) y `.rpm` (`x86_64`, `aarch64`, `i686`) para `hostgrid-agent` y `hostgrid-relay` en `dist/packages/` con `SHA256SUMS`; los paquetes `.deb` independientes para Ubuntu/Debian se distribuyen adicionalmente en Launchpad PPA (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`).
 
 ### Exportación de Reportes por Servidor (JSON / SARIF / Markdown / HTML)
 
@@ -317,7 +329,7 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
   - **Telemetría (`/telemetry`)**: acceso `viewer+` al visor de métricas Prometheus 0.0.4 (`/api/v1/ops/metrics`), con historial de entregas para `operator+`.
   - **Gobernanza de Parcheo (`/governance`)**: creación de `PatchPlan` con buscador paginado de hosts (>100 nodos), diálogo nativo de detalle (`showModal()`), cancelación auditable (`POST /cancel`), aprobación `Maker-Checker` con Step-Up MFA (TOTP 6 dígitos o código de recuperación de 19 caracteres), oleadas canario, rollback Safe Mode y verificación WORM SHA-256.
   - **Operaciones y Administración RBAC (`/operations`)**: ciclo completo de tokens de enrolamiento (`listar`/`emitir`/`revocar`), catálogo paginado de bundles portables (`listar`/`registrar`/`descargar`/`activar-desactivar`), administración RBAC de usuarios, rotación Vault AES-256-GCM y CRUD completo de webhooks HMAC-SHA256 (`crear`/`editar`/`probar`/`eliminar`).
-  - **Seguridad de sesión (DISA STIG V6R5)**: contraseña mínima de 15 caracteres, bloqueo tras 3 intentos fallidos (`423 Locked`), JWT de 15 minutos con renovación deslizante (`/api/v1/auth/refresh`), cierre por inactividad de 15 minutos, QR SVG offline ISO/IEC 18004 y regeneración de códigos de recuperación.
+  - **Seguridad de sesión (DISA STIG V6R5 / Ola 0)**: contraseña mínima de 15 caracteres, bloqueo tras 3 intentos fallidos (`423 Locked`), JWT de 15 minutos con renovación deslizante (`/api/v1/auth/refresh`) acotada por tiempo absoluto de sesión (`sat` / `HOSTGRID_SESSION_MAX_LIFETIME_MINUTES=480`), cierre por inactividad de **10 minutos** para roles privilegiados (`admin`/`approver`) y 15 minutos para `operator`/`viewer`, purga total de almacenamiento del navegador (`sessionStorage`, `localStorage`, Cache API) al cerrar sesión (`logout()`), QR SVG offline ISO/IEC 18004 y regeneración de códigos de recuperación.
 
 ---
 
@@ -349,6 +361,10 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
   - Coherencia `0.2.0` + `GPL-3.0-only`, dual logging (`json-file` + `deploy/docker-compose.syslog.yml` + `HOSTGRID_SYSLOG_SIEM_URL`), controles DISA STIG V6R5 completos (migración `0006` + trigger PostgreSQL WORM inmutable + fail-fast producción), parcheo gobernado ampliado (`zypper`, `gpg_verified`, caché offline de rollback, contexto desacoplado), Relay DMZ fail-closed TLS 1.3 con caché streaming LRU y `singleflight`, paridad 100% API ↔ UI con CRUD completo y paginación real, cobertura `>= 95%` + mutación `Mutmut`/`Stryker` (`MSI >= 80%`) y E2E real Chromium Playwright + `@axe-core/playwright` WCAG 2.2 AA + colector Syslog RFC 5424 y parcheo en vivo.
 - **Hitos 8–9 — Release `v0.3.0` (Estabilidad Día 2, Parcheo Real Debian y Escala Multi-Worker/HA — Completada)**:
   - Migraciones Alembic `0007`–`0008` (`background_jobs`, `webhook_outbox` con `FOR UPDATE SKIP LOCKED`, `rate_limit_hits` PostgreSQL `UNLOGGED` con `pg_advisory_xact_lock`, índice `ix_snapshots_host_ingested_at`), serialización multi-worker de migraciones (`pg_advisory_lock`) y bootstrap inicial, Syslog SIEM post-commit con soporte TLS 1.3 RFC 5425, retención automática por lotes con modo `dry_run`, rescan CVE asíncrono (`202 Accepted` + `/api/v1/ops/jobs*`), métricas Prometheus multi-worker (`HOSTGRID_METRICS_MULTIPROC_DIR`), servicio dedicado `worker` (`--profile worker`), prefetch offline de rollback + suite real `make test-patching-real` en Debian sin wrappers sintéticos y prueba de carga concurrente de flota `make qa-perf-fleet` (`20` agentes × `250` paquetes sobre 2 workers + PG17).
+- **Release `v0.3.1` (Hardening Ola 0, HA Fail-Closed y QA Socketless — Completada)**:
+  - Eliminación total de montajes `/var/run/docker.sock` (`chaos-proxy` no-root `UID 10001` reemplazando a `Pumba`), servicio one-shot `db-migrate` + rol PostgreSQL runtime `hostgrid_app` (`NOSUPERUSER NOBYPASSRLS`, `REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs`), cadena WORM `HMAC-SHA256` (`HOSTGRID_AUDIT_HMAC_KEY`), resolución *rightmost untrusted hop* de `X-Forwarded-For` (`HOSTGRID_TRUSTED_PROXY_CIDRS`), fail-fast multi-worker si `rate_limit_backend=memory`, Ed25519 fail-closed + anti-tar-bomb en streaming (`MAX_TAR_MEMBERS=2000`) + timeout de subida sincronizado `180s`, SSRF endurecido (`not addr.is_global` + `ipv4_mapped`), cierre por inactividad `10m` para roles privilegiados + purga total de almacenamiento + TTL absoluto `sat`, `SyslogSiemSink` con `threading.Condition`, compuerta Mode 1 (`$0` offline) anti-tool-poisoning MCP, expansión `mutmut` a 11 módulos e imágenes Docker base sin CVEs (`0 HIGH/CRITICAL`).
+- **Release `v0.3.2` (E2E CI/CD y Política Local Release + Launchpad PPA — Completada)**:
+  - Montaje explícito de `TMP_DIR` PKI y `HOSTGRID_AUDIT_HMAC_KEY` en `scripts/integration-e2e.sh` y `deploy/docker-compose.integration.yml`, política estrictamente local de releases (`make package-linux`, `make sbom`, `make publish-images`) + Launchpad PPA (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`), y convergencia QA-11X v3.30.0.
 
 ---
 

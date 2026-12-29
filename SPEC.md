@@ -23,7 +23,7 @@ Este documento define los contratos normativos de datos, protocolos de comunicac
 | Consultar flota, hosts, snapshots, hallazgos, drift y CVEs | Sí | Sí | Sí | Sí |
 | Exportar reportes (JSON / SARIF / Markdown / HTML) | Sí | Sí | Sí | Sí |
 | Importar `.bundle` air-gapped o reporte *agentless* | No | Sí | No | Sí |
-| Generar tokens de enrolamiento y registrar bundles de herramientas | No | Sí | No | Sí |
+| Generar tokens de enrolamiento y registrar nuevos bundles de herramientas (sobrescribir/reactivar bundles existentes exige `admin`) | No | Sí | No | Sí |
 | Crear `PatchPlan` y ejecutar `Dry-Run` (Fase 3) | No | Sí | No | Sí |
 | Aprobar / rechazar `PatchPlan` (`Maker-Checker`: `approver != creator`) | No | No | Sí | Sí |
 | Verificar cadena de auditoría WORM (`/audit/verify`) | Sí | Sí | Sí | Sí |
@@ -45,6 +45,7 @@ erDiagram
     users ||--o{ audit_logs : "origina"
     users ||--o{ patch_plans : "solicita"
     users ||--o{ patch_approvals : "decide"
+    users ||--o{ background_jobs : "encola"
     hosts ||--o{ snapshots : "reporta"
     hosts ||--o{ host_cve_matches : "afectado_por"
     snapshots ||--o{ snapshot_packages : "contiene"
@@ -52,9 +53,11 @@ erDiagram
     snapshots ||--o{ snapshot_drift_items : "compara"
     cve_advisories ||--o{ host_cve_matches : "referencia"
     patch_plans ||--o{ patch_approvals : "requiere"
+    alert_webhooks ||--o{ alert_deliveries : "registra"
+    alert_webhooks ||--o{ webhook_outbox : "encola"
 ```
 
-### 2.2. Especificación de Tablas
+### 2.2. Especificación de Tablas (`22/22`)
 
 1. **`users`**:
    - `id` (UUID PK), `username` (VARCHAR 64 UNIQUE), `email` (VARCHAR 255 UNIQUE), `password_hash` (TEXT, Argon2id), `role` (`admin|approver|operator|viewer`), `is_active` (BOOLEAN), `token_version` (INT DEFAULT 1), `mfa_enabled` (BOOLEAN DEFAULT FALSE), `mfa_secret_encrypted` (TEXT NULL, AES-256-GCM Vault), `mfa_pending_secret_encrypted` (TEXT NULL), `mfa_recovery_hashes_json` (JSON), `mfa_last_totp_step` (BIGINT NULL), `password_history_json` (JSON, historial de últimos N hashes Argon2id), `failed_attempts` (INT), `locked_until` (TIMESTAMP NULL), `created_at`, `updated_at`.
@@ -84,7 +87,7 @@ erDiagram
     - Restricción `UNIQUE (tool_name, version, arch)`.
 12. **`audit_logs` (WORM Inmutable)**:
     - `seq_num` (BIGINT PK / secuencia monotónica), `id` (UUID UNIQUE), `occurred_at` (TIMESTAMP), `actor_id` (UUID NULL), `actor_username` (VARCHAR 64), `action` (VARCHAR 128), `resource_type` (VARCHAR 64), `resource_id` (VARCHAR 128), `details_json` (JSON), `prev_record_hash` (CHAR 64), `record_hash` (CHAR 64 UNIQUE).
-    - **Regla de serialización e inmutabilidad**: En PostgreSQL se adquiere `SELECT pg_advisory_xact_lock(hashtext('hostgrid_worm_audit'))` antes de leer el último `seq_num` y `record_hash`, calculando `record_hash = SHA256(canonical_json(seq_num, prev_record_hash, occurred_at_iso, actor_username, action, resource_type, resource_id, details_json))`. Para el primer registro (`seq_num = 1`), `prev_record_hash = "0" * 64`. La migración `0006` crea además el trigger `trg_audit_logs_worm_immutable` (`BEFORE UPDATE OR DELETE ON audit_logs`) que impide cualquier mutación retroactiva a nivel de motor PostgreSQL.
+    - **Regla de serialización e inmutabilidad**: En PostgreSQL se adquiere `SELECT pg_advisory_xact_lock(hashtext('hostgrid_worm_audit'))` antes de leer el último `seq_num` y `record_hash`, calculando `record_hash = HMAC_SHA256(HOSTGRID_AUDIT_HMAC_KEY, canonical_json(seq_num, prev_record_hash, occurred_at_iso, actor_username, action, resource_type, resource_id, details_json))` (`HOSTGRID_AUDIT_HMAC_KEY >= 32` caracteres obligatorio en `HOSTGRID_ENV=production`, con *fallback* a `SHA256(...)` únicamente en dev/test cuando la clave no está definida). Para el primer registro (`seq_num = 1`), `prev_record_hash = "0" * 64`. La migración `0006` crea el trigger `trg_audit_logs_worm_immutable` (`BEFORE UPDATE OR DELETE ON audit_logs`) y el init-container `db-migrate` (`server/app/db/role_bootstrap.py`) revoca `UPDATE, DELETE, TRUNCATE ON TABLE audit_logs` al rol runtime `hostgrid_app` (`NOSUPERUSER NOBYPASSRLS`).
 13. **`patch_plans` (Fase 3)**:
     - `id` (UUID PK), `title` (VARCHAR 255), `target_host_ids_json` (JSON), `packages_json` (JSON), `canary_percent` (INT), `status` (`DRAFT|REPO_PRECHECK|FAILED_PRECHECK|DRY_RUN_READY|FAILED_DRY_RUN|PENDING_APPROVAL|APPROVED|REJECTED|CANCELLED|CANARY_WAVE|ROLLOUT_IN_PROGRESS|COMPLETED|ROLLED_BACK`), `dry_run_report_json` (JSON NULL), `created_by` (UUID FK -> `users.id`), `created_at`, `updated_at`.
 14. **`patch_approvals` (Fase 3)**:
@@ -101,6 +104,15 @@ erDiagram
     - `id` (UUID PK), `name` (VARCHAR 128), `target_url` (VARCHAR 512), `secret_encrypted` (TEXT AES-256-GCM Vault), `events_json` (JSON), `is_active` (BOOLEAN DEFAULT TRUE), `created_by` (UUID FK -> `users.id`), `created_at`, `updated_at`.
 19. **`alert_deliveries`**:
     - `id` (UUID PK), `webhook_id` (UUID FK -> `alert_webhooks.id` ON DELETE CASCADE, INDEX), `event_type` (VARCHAR 64), `payload_sha256` (CHAR 64), `status` (`delivered|failed|skipped_ssrf`), `http_status` (INT NULL), `error_detail` (VARCHAR 512 NULL), `delivered_at` (TIMESTAMP, INDEX).
+20. **`background_jobs`** (migración `0007_v030_outbox_and_jobs`):
+    - `id` (UUID PK), `job_type` (VARCHAR 64, INDEX), `status` (`pending|running|completed|failed`, VARCHAR 24 DEFAULT `'pending'`), `payload_json` (JSON), `result_json` (JSON NULL), `progress_current` (INT DEFAULT 0), `progress_total` (INT DEFAULT 0), `attempts` (INT DEFAULT 0), `max_attempts` (INT DEFAULT 3), `run_after` (TIMESTAMP), `locked_by` (VARCHAR 128 NULL), `locked_at` (TIMESTAMP NULL), `error_detail` (VARCHAR 512 NULL), `created_by` (UUID NULL FK -> `users.id` ON DELETE SET NULL), `created_at`, `updated_at`, `finished_at` (TIMESTAMP NULL).
+    - Índice compuesto `ix_background_jobs_status_run_after (status, run_after)` para reclamación cooperativa mediante `FOR UPDATE SKIP LOCKED` por el worker embebido o el servicio independiente `python3 -m app.worker`.
+21. **`webhook_outbox`** (migración `0007_v030_outbox_and_jobs`):
+    - `id` (UUID PK), `webhook_id` (UUID FK -> `alert_webhooks.id` ON DELETE CASCADE, INDEX), `event_type` (VARCHAR 64), `payload_json` (JSON), `status` (`pending|retrying|delivered|dead_letter`, VARCHAR 24 DEFAULT `'pending'`), `attempts` (INT DEFAULT 0), `max_attempts` (INT DEFAULT 5), `next_attempt_at` (TIMESTAMP), `last_error` (VARCHAR 512 NULL), `created_at`, `updated_at`.
+    - Índice compuesto `ix_webhook_outbox_status_next_attempt (status, next_attempt_at)` para entrega transaccional con *backoff* exponencial (`5s → 30s → 2m → 10m → 30m`) sin bloquear peticiones HTTP.
+22. **`rate_limit_hits` (`UNLOGGED` en PostgreSQL 17, migración `0008_v030_pg_rate_limit`)**:
+    - `id` (UUID PK), `bucket_key` (VARCHAR 128), `hit_at` (TIMESTAMP).
+    - Índice compuesto `ix_rate_limit_hits_bucket_hit_at (bucket_key, hit_at)`. Creada como tabla `UNLOGGED` en PostgreSQL 17 (`ALTER TABLE rate_limit_hits SET UNLOGGED`) para cero sobrecarga WAL y serializada por bucket con `pg_advisory_xact_lock`, habilitando rate limiting compartido multi-worker (`HOSTGRID_RATE_LIMIT_BACKEND=postgres`) sin Redis ni KeyDB.
 
 ---
 
@@ -219,7 +231,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 
 ```json
 {
-  "agent_version": "0.2.0",
+  "agent_version": "0.3.2",
   "lynis_version": "3.1.4",
   "uptime_sec": 482910,
   "last_scan_at": "2026-11-19T22:00:00.000Z",
@@ -257,7 +269,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 {
   "host_id": "550e8400-e29b-41d4-a716-446655440000",
   "collected_at": "2026-11-19T23:10:00.000Z",
-  "agent_version": "0.2.0",
+  "agent_version": "0.3.2",
   "connectivity_mode": "lan",
   "probe": {
     "os_family": "debian",
@@ -333,7 +345,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
   "created_at": "2026-11-19T23:12:00.000Z",
   "hostname": "srv-airgap-01",
   "machine_id_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-  "agent_version": "0.2.0",
+  "agent_version": "0.3.2",
   "signature_mode": "ed25519|hmac_host|sha256_integrity_only",
   "files": {
     "snapshot.json": {
@@ -361,12 +373,13 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 
 - Produce `lynis-<version>-portable.tar.gz` conteniendo únicamente el árbol mínimo portable de Lynis (`lynis`, `include/`, `db/`, `plugins/`, `default.prf`) con permisos normalizados, propietario `root:root` y sin symlinks externos.
 - Genera `lynis-<version>-portable.manifest.json` y `lynis-<version>-portable.manifest.sig` (firma Ed25519 en Base64 sobre el JSON canónico con claves ordenadas y sin espacios superfluos).
+- **Validación fail-closed en `POST /api/v1/bundles/register`**: si la carga aporta `signature_b64`, el servidor exige `HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64` configurada y firma Ed25519 válida (rechazando fail-closed con HTTP `422 Unprocessable Entity` si falta la clave pública o la firma no coincide); la inspección del tarball lee en *streaming* aplicando límites estrictos anti-tar-bomb (`MAX_TAR_MEMBERS=2000`, `max_bundle_uncompressed_bytes` y techo comprimido de `50 MB`). Crear un nuevo `(tool_name, version, arch)` permite rol `operator+`, mientras que sobrescribir o reactivar un bundle ya registrado exige rol `admin` (HTTP `403 Forbidden` + registro `AU-2` en bitácora WORM antes de modificar disco o BD).
 
 ---
 
 ## 6. Contratos REST API v1
 
-### 6.1. Catálogo de Endpoints
+### 6.1. Catálogo de Endpoints (`73/73`)
 
 | Grupo | Método | Ruta | Rol / Auth | Descripción |
 | :--- | :--- | :--- | :--- | :--- |
@@ -378,7 +391,7 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Auth** | `POST` | `/api/v1/auth/mfa/recovery-codes/regenerate` | Autenticado + Step-Up | Regenera los 8 códigos de recuperación de un solo uso invalidando los anteriores. |
 | **Auth** | `POST` | `/api/v1/auth/mfa/disable` | Autenticado | Desactiva MFA propio con contraseña actual + código TOTP o recuperación (step-up). |
 | **Auth** | `GET` | `/api/v1/auth/me` | Autenticado | Perfil, rol y estado `mfa_enabled` del usuario actual. |
-| **Auth** | `POST` | `/api/v1/auth/refresh` | Autenticado | Renovación deslizante de JWT de 15 minutos con revocación del token previo (DISA STIG). |
+| **Auth** | `POST` | `/api/v1/auth/refresh` | Autenticado | Renovación deslizante de JWT de 15 minutos con revocación del token previo, acotada por tiempo absoluto de sesión `sat` (`HOSTGRID_SESSION_MAX_LIFETIME_MINUTES=480`, DISA STIG). |
 | **Auth** | `POST` | `/api/v1/auth/logout` | Autenticado | Revoca el JWT actual en `revoked_tokens` (WORM). |
 | **Auth** | `POST` | `/api/v1/auth/change-password` | Autenticado | Rota contraseña propia (`>= 15` chars), incrementa `token_version` y emite nuevo JWT. |
 | **Users** | `GET` | `/api/v1/users` | `admin` | Lista paginada de cuentas RBAC registradas. |
@@ -411,19 +424,19 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **CVEs** | `GET` | `/api/v1/cves/search` | `viewer+` | Búsqueda inversa global por `cve_id` o `package_name` en toda la flota. |
 | **CVEs** | `POST` | `/api/v1/cves/sync-feed` | `admin` | Carga offline de avisos CVE normalizados en la base local. |
 | **CVEs** | `POST` | `/api/v1/cves/import-feed` | `admin` | Importa feeds crudos offline OSV JSON, Trivy JSON u OVAL XML (anti-XXE). |
-| **CVEs** | `POST` | `/api/v1/cves/rescan-fleet` | `admin` | Re-evalúa los últimos snapshots de la flota contra el catálogo CVE local. |
+| **CVEs** | `POST` | `/api/v1/cves/rescan-fleet` | `admin` | Re-evalúa los últimos snapshots de la flota contra el catálogo CVE local; con `?async_mode=true` responde `202 Accepted` y encola un trabajo asíncrono en `background_jobs` (lotes de 20 hosts). |
 | **EOL** | `GET` | `/api/v1/eol` | `viewer+` | Lista el catálogo offline de fechas End-of-Life (`?os_family=`). |
 | **EOL** | `POST` | `/api/v1/eol/import` | `admin` | Importa/actualiza fechas EOL offline y re-evalúa la flota opcionalmente. |
 | **EOL** | `POST` | `/api/v1/eol/reevaluate-fleet` | `admin` | Re-evalúa estado EOL y hallazgos `eol_engine` de todos los hosts. |
 | **MCP** | `POST` | `/api/v1/mcp` | Autenticado | Servidor JSON-RPC 2.0 MCP con RBAC por servicio y compuerta `propose_patch_plan`. |
 | **Bundles** | `GET` | `/api/v1/bundles` | `viewer+` | Lista paginada del catálogo de bundles portables registrados. |
-| **Bundles** | `POST` | `/api/v1/bundles/register` | `operator+` | Registra y firma Ed25519 un tarball portable de herramienta (hasta 50 MB). |
+| **Bundles** | `POST` | `/api/v1/bundles/register` | `operator+` (nuevo) / `admin` (sobrescritura o reactivación) | Registra y verifica/firma Ed25519 fail-closed (`HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64`, `MAX_TAR_MEMBERS=2000`, hasta 50 MB) un tarball portable; sobrescribir o reactivar un bundle existente requiere rol `admin` (`403` + evento `AU-2` WORM antes de tocar disco/BD). |
 | **Bundles** | `PATCH` | `/api/v1/bundles/{bundle_id}` | `admin` | Activa o desactiva un bundle portable registrado (WORM). |
 | **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/manifest` | Agente / `viewer+` | Manifiesto firmado Ed25519 del bundle de herramienta (`?arch=`). |
 | **Bundles** | `GET` | `/api/v1/bundles/{tool}/{version}/download` | Agente / `operator+` | Descarga binaria del tarball firmado (`?arch=`). |
 | **Reports** | `GET` | `/api/v1/reports/hosts/{host_id}` | `viewer+` | Exportación en `format=json|sarif|markdown|html` (Fase 2). |
 | **Audit** | `GET` | `/api/v1/audit/logs` | `viewer+` | Consulta paginada de eventos WORM. |
-| **Audit** | `GET` | `/api/v1/audit/verify` | `viewer+` | Verificación íntegra de toda la cadena hash SHA-256 WORM. |
+| **Audit** | `GET` | `/api/v1/audit/verify` | `viewer+` | Verificación íntegra de toda la cadena hash **HMAC-SHA256** WORM (`HOSTGRID_AUDIT_HMAC_KEY`, o fallback SHA-256 en dev/test). |
 | **Patching** | `GET` | `/api/v1/patching/plans` | `viewer+` | Lista planes de parcheo gobernados (filtrable por estado). |
 | **Patching** | `GET` | `/api/v1/patching/plans/{plan_id}` | `viewer+` | Detalle de plan de parcheo, oleadas canario, dry-run y aprobaciones. |
 | **Patching** | `POST` | `/api/v1/patching/plans` | `operator+` | Crea plan de parcheo y ejecuta precheck de repositorios (`repo_access_ok` + `gpg_verified`). |
@@ -434,7 +447,9 @@ El agente persiste esta identidad en `/etc/hostgrid/agent.json` con permisos `06
 | **Patching** | `POST` | `/api/v1/patching/plans/{plan_id}/wave-report` | `operator+` | Registra salud de oleada o activa rollback `Safe Mode`. |
 | **Ops** | `GET` | `/metrics` | Bearer Token (`HOSTGRID_METRICS_TOKEN`) | Exposición Prometheus 0.0.4 (404 si token vacío). |
 | **Ops** | `GET` | `/api/v1/ops/metrics` | Autenticado (`viewer+`) | Exposición Prometheus 0.0.4 para consola (`/telemetry`, `/operations`) y auditoría. |
-| **Ops** | `POST` | `/api/v1/ops/maintenance/prune` | `admin` | Purga tokens JWT expirados y desafíos MFA caducados (WORM). |
+| **Ops** | `POST` | `/api/v1/ops/maintenance/prune` | `admin` | Purga por lotes (o simula con `?dry_run=true`) snapshots antiguos preservando `HOSTGRID_MIN_SNAPSHOTS_PER_HOST`, `alert_deliveries`, `idempotency_records`, `revoked_tokens`, `mfa_challenges` y `rate_limit_hits` (WORM). |
+| **Ops** | `GET` | `/api/v1/ops/jobs` | `operator+` | Lista paginada de trabajos asíncronos (`background_jobs`) con estado, intentos y progreso. |
+| **Ops** | `GET` | `/api/v1/ops/jobs/{job_id}` | `operator+` | Consulta el estado, progreso y resultado detallado de un trabajo asíncrono específico. |
 | **Alerts** | `GET` | `/api/v1/alerts/webhooks` | `operator+` | Lista paginada de suscripciones webhook cifradas con Vault (sin secreto). |
 | **Alerts** | `POST` | `/api/v1/alerts/webhooks` | `admin` | Crea suscripción webhook HMAC-SHA256 con guardia SSRF. |
 | **Alerts** | `PATCH` | `/api/v1/alerts/webhooks/{webhook_id}` | `admin` | Actualiza nombre, URL, eventos, secreto o estado activo del webhook (WORM). |

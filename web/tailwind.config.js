@@ -26,5 +26,9 @@ export default {
       },
     },
   },
-  plugins: [],
+  plugins: [
+    ({ addVariant }) => {
+      addVariant("pointer-coarse", "@media (pointer: coarse)");
+    },
+  ],
 };

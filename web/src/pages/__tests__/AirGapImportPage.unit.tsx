@@ -86,12 +86,22 @@ describe("AirGapImportPage", () => {
     fireEvent.drop(dropzone, { dataTransfer: { files: [] } });
     const bundleSpy = vi
       .spyOn(hostGridApi, "importBundle")
-      .mockRejectedValueOnce(new ApiError(400, "Firma Ed25519 inválida"));
+      .mockRejectedValueOnce(new ApiError(400, "Firma Ed25519 inválida"))
+      .mockRejectedValueOnce(new Error("raw bundle err"));
     const goodFile = new File(["ok"], "snap.bundle", { type: "application/gzip" });
     fireEvent.drop(dropzone, { dataTransfer: { files: [goodFile] } });
     await user.click(screen.getByRole("button", { name: /Validar e Ingerir \.bundle/i }));
     expect(await screen.findByText(/Firma Ed25519 inválida/i)).toBeInTheDocument();
-    expect(bundleSpy).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: /Validar e Ingerir \.bundle/i }));
+    expect(await screen.findByText(/Falló la verificación criptográfica/i)).toBeInTheDocument();
+    expect(bundleSpy).toHaveBeenCalledTimes(2);
+
+    // Empty file picker change and empty form submit guards
+    const fileInput = screen.getByLabelText(/Seleccionar archivo \.bundle/i);
+    fireEvent.change(fileInput, { target: { files: [] } });
+    fireEvent.submit(screen.getByRole("button", { name: /Validar e Ingerir \.bundle/i }).closest("form")!);
+    await user.clear(textarea);
+    fireEvent.submit(screen.getByRole("button", { name: /Ingerir reporte Agentless/i }).closest("form")!);
   });
 
   it("disables dropzone and forms for viewer role", async () => {

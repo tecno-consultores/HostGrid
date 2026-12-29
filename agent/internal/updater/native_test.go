@@ -200,7 +200,7 @@ func TestNativeRepoVerifierAndDryRunnerAndApplierAndRollback(t *testing.T) {
 	if err != nil || !dr.Succeeded || dr.PackageManager != updater.PackageManagerAPT || len(dr.PlannedChanges) != 1 {
 		t.Fatalf("unexpected APT dry-run report: %+v err=%v", dr, err)
 	}
-	if capturedBin != "/usr/bin/apt-get" || !reflect.DeepEqual(capturedEnv, []string{"DEBIAN_FRONTEND=noninteractive"}) {
+	if capturedBin != "/usr/bin/apt-get" || !reflect.DeepEqual(capturedEnv, []string{"DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"}) {
 		t.Fatalf("unexpected APT invocation: bin=%q env=%v", capturedBin, capturedEnv)
 	}
 	if dr.PlannedChanges[0].TargetVersion != "1:9.2p1-2+deb12u3" || capturedArgs[len(capturedArgs)-2] != "--" {
@@ -347,5 +347,143 @@ func TestNativeRepoVerifierAndDryRunnerAndApplierAndRollback(t *testing.T) {
 	unsRes, err := unsignedVerifier.VerifyRepos(context.Background())
 	if err != nil || unsRes.SignedMetadataOK {
 		t.Fatalf("expected [trusted=yes] repo to fail signed metadata verification, got %+v err=%v", unsRes, err)
+	}
+}
+
+func TestNativeRepoVerifierSanitizesDetailAndUsesCLocale(t *testing.T) {
+	root := t.TempDir()
+	for rel, content := range map[string]string{
+		"etc/yum.repos.d/base.repo":      "[base]\nbaseurl=https://mirror.internal/el9\ngpgcheck=1\n",
+		"etc/pki/rpm-gpg/RPM-GPG-KEY-el": "fake-key",
+	} {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var gotEnv []string
+	verifier := &updater.NativeRepoVerifier{
+		Env: probe.Env{
+			RootDir: root,
+			LookPath: func(bin string) (string, error) {
+				if bin == "dnf" {
+					return "/usr/bin/dnf", nil
+				}
+				return "", errors.New("not found")
+			},
+		},
+		Run: func(_ context.Context, extraEnv []string, _ string, _ ...string) ([]byte, error) {
+			gotEnv = extraEnv
+			return []byte("Errors during downloading metadata\r\n\tCurl error (28)\x00 " + strings.Repeat("x", 400)), errors.New("exit 1")
+		},
+	}
+	res, err := verifier.VerifyRepos(context.Background())
+	if err != nil || res.Accessible {
+		t.Fatalf("expected failed repo check, got %+v err=%v", res, err)
+	}
+	if !reflect.DeepEqual(gotEnv, []string{"LC_ALL=C"}) {
+		t.Fatalf("expected LC_ALL=C env for repo verification, got %v", gotEnv)
+	}
+	if strings.ContainsAny(res.Detail, "\r\n\t\x00") || len([]rune(res.Detail)) > 255 {
+		t.Fatalf("expected single-line detail <= 255 runes, got len=%d detail=%q", len([]rune(res.Detail)), res.Detail)
+	}
+}
+
+func TestNativePackageManagerCommandsEnforceCLocaleAndDpkgNonInteractiveOptions(t *testing.T) {
+	root := t.TempDir()
+	aptEnv := probe.Env{
+		RootDir: root,
+		LookPath: func(bin string) (string, error) {
+			if bin == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("not found")
+		},
+	}
+	req := updater.PatchRequest{
+		PlanID:   "plan-locale-1",
+		Packages: []string{"openssh-server"},
+		SafeMode: updater.DefaultSafeModePolicy(),
+	}
+
+	var applyArgs []string
+	var applyEnv []string
+	applier := &updater.NativePackageApplier{
+		Env: aptEnv,
+		Run: func(_ context.Context, extraEnv []string, _ string, args ...string) ([]byte, error) {
+			applyArgs = args
+			applyEnv = extraEnv
+			return []byte("ok"), nil
+		},
+	}
+	if err := applier.ApplyPackages(context.Background(), req); err != nil {
+		t.Fatalf("APT ApplyPackages failed: %v", err)
+	}
+	joinedApply := strings.Join(applyArgs, " ")
+	for _, wantFlag := range []string{"Dpkg::Options::=--force-confdef", "Dpkg::Options::=--force-confold", "--only-upgrade"} {
+		if !strings.Contains(joinedApply, wantFlag) {
+			t.Fatalf("expected %q in APT apply args, got %v", wantFlag, applyArgs)
+		}
+	}
+	if !reflect.DeepEqual(applyEnv, []string{"DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"}) {
+		t.Fatalf("expected noninteractive + LC_ALL=C for APT apply, got %v", applyEnv)
+	}
+
+	var rbArgs []string
+	var rbEnv []string
+	guard := &updater.NativeSafeModeGuard{
+		Env:              aptEnv,
+		RollbackCacheDir: t.TempDir(),
+		Run: func(_ context.Context, extraEnv []string, _ string, args ...string) ([]byte, error) {
+			rbArgs = args
+			rbEnv = extraEnv
+			return []byte("ok"), nil
+		},
+	}
+	pre := updater.PrePatchSnapshot{
+		PlanID:          "plan-locale-rb",
+		PackageVersions: map[string]string{"openssh-server": "1:9.2p1-2+deb12u1"},
+	}
+	if err := guard.Rollback(context.Background(), pre); err != nil {
+		t.Fatalf("APT Rollback failed: %v", err)
+	}
+	joinedRB := strings.Join(rbArgs, " ")
+	for _, wantFlag := range []string{"Dpkg::Options::=--force-confdef", "Dpkg::Options::=--force-confold", "--allow-downgrades"} {
+		if !strings.Contains(joinedRB, wantFlag) {
+			t.Fatalf("expected %q in APT rollback args, got %v", wantFlag, rbArgs)
+		}
+	}
+	if !reflect.DeepEqual(rbEnv, []string{"DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"}) {
+		t.Fatalf("expected noninteractive + LC_ALL=C for APT rollback, got %v", rbEnv)
+	}
+
+	// Verify DNF, YUM, Zypper, and APK dry-run and apply all receive LC_ALL=C.
+	for _, pmBin := range []string{"dnf", "yum", "zypper", "apk"} {
+		pmEnv := probe.Env{
+			RootDir: root,
+			LookPath: func(bin string) (string, error) {
+				if bin == pmBin {
+					return "/usr/bin/" + pmBin, nil
+				}
+				return "", errors.New("not found")
+			},
+		}
+		var dryEnv []string
+		dr := &updater.NativeDryRunner{
+			Env: pmEnv,
+			Run: func(_ context.Context, extraEnv []string, _ string, _ ...string) ([]byte, error) {
+				dryEnv = extraEnv
+				return []byte("Operation aborted.\n"), nil
+			},
+		}
+		if _, err := dr.DryRun(context.Background(), req); err != nil {
+			t.Fatalf("%s DryRun failed: %v", pmBin, err)
+		}
+		if !reflect.DeepEqual(dryEnv, []string{"LC_ALL=C"}) {
+			t.Fatalf("%s DryRun expected LC_ALL=C, got %v", pmBin, dryEnv)
+		}
 	}
 }

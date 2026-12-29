@@ -92,7 +92,7 @@ detect_declared_tier() {
     elif { [ -f /.dockerenv ] || [ "${QA_IN_CONTAINER:-0}" = "1" ]; } && command -v python3 >/dev/null 2>&1; then
       matched="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); t=d.get("tier") if isinstance(d,dict) else None; print(t.lower() if isinstance(t,str) else "")' "${cfg}" 2>/dev/null || true)"
     else
-      matched="$(docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -v "${cfg}:/cfg.json:ro" "${PY_IMG:-sinfallas/base-python-uv:3.15@sha256:b7b2fe03853e3e26229d3f61bb0a92ccfae3251b450eb402cd5f9c57e0e530f7}" python3 -c 'import json; d=json.load(open("/cfg.json",encoding="utf-8")); t=d.get("tier") if isinstance(d,dict) else None; print(t.lower() if isinstance(t,str) else "")' 2>/dev/null || true)"
+      matched="$(docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -v "${cfg}:/cfg.json:ro" "${PY_IMG:-sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d}" python3 -c 'import json; d=json.load(open("/cfg.json",encoding="utf-8")); t=d.get("tier") if isinstance(d,dict) else None; print(t.lower() if isinstance(t,str) else "")' 2>/dev/null || true)"
     fi
     case "${matched}" in
       starter | standard | enterprise)
@@ -109,9 +109,9 @@ is_calm_declined_in_config() {
   [ -f "${cfg}" ] || return 1
   local val=""
   if command -v jq >/dev/null 2>&1; then
-    val="$(jq -r 'if type=="object" and (.governanceDocs|type)=="object" then (.governanceDocs["architecture/calm.json"] // "") else "" end' "${cfg}" 2>/dev/null || true)"
+    val="$(jq -r 'if type=="object" and (.governanceDocs|type)=="object" then (.governanceDocs | to_entries | map(select(.key == "architecture/calm.json" or (.key | test("^architecture/[^/]+\\.calm\\.json$")))) | if length > 0 and all(.value == "declined") then "declined" else "" end) else "" end' "${cfg}" 2>/dev/null || true)"
   elif { [ -f /.dockerenv ] || [ "${QA_IN_CONTAINER:-0}" = "1" ]; } && command -v python3 >/dev/null 2>&1; then
-    val="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); g=d.get("governanceDocs") if isinstance(d,dict) else None; print(g.get("architecture/calm.json","") if isinstance(g,dict) else "")' "${cfg}" 2>/dev/null || true)"
+    val="$(python3 -c 'import json,re,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); g=d.get("governanceDocs") if isinstance(d,dict) else None; vals=[v for k,v in g.items() if k=="architecture/calm.json" or re.fullmatch(r"architecture/[^/]+\.calm\.json",k)] if isinstance(g,dict) else []; print("declined" if vals and all(v=="declined" for v in vals) else "")' "${cfg}" 2>/dev/null || true)"
   fi
   [ "${val}" = "declined" ]
 }

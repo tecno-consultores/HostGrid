@@ -19,6 +19,7 @@ from app.core.errors import DomainError
 from app.core.observability import MetricsRegistry
 from app.core.rbac import ADMIN_ONLY, OPERATOR_OR_ADMIN, ActorContext, require_roles
 from app.core.security import format_rfc3339, utc_now
+from app.db.base import AUDIT_HMAC_SESSION_KEY
 from app.db.models import BackgroundJob
 from app.schemas.common import PaginatedResponse
 from app.schemas.ops import BackgroundJobResponse
@@ -294,6 +295,7 @@ async def run_worker_tick(
     """Execute one cooperative worker iteration: drain webhook outbox + process one job."""
     resolved_worker = worker_id or f"{socket.gethostname()[:48]}-worker"
     async with session_factory() as session:
+        session.info[AUDIT_HMAC_SESSION_KEY] = settings.hostgrid_audit_hmac_key
         outbox_count = await process_due_webhook_outbox(
             session,
             settings=settings,
@@ -301,6 +303,7 @@ async def run_worker_tick(
             transport=transport,
         )
     async with session_factory() as session:
+        session.info[AUDIT_HMAC_SESSION_KEY] = settings.hostgrid_audit_hmac_key
         job_ran = await process_next_background_job(
             session,
             settings=settings,

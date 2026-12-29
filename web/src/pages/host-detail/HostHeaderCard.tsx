@@ -83,7 +83,7 @@ export function HostHeaderCard({
           type="button"
           onClick={onDownloadJson}
           disabled={!host.latest_snapshot_id}
-          className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Exportar JSON</span>
@@ -92,7 +92,7 @@ export function HostHeaderCard({
           type="button"
           onClick={onDownloadSarif}
           disabled={!host.latest_snapshot_id}
-          className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Exportar SARIF</span>
@@ -101,7 +101,7 @@ export function HostHeaderCard({
           type="button"
           onClick={onDownloadMarkdown}
           disabled={!host.latest_snapshot_id}
-          className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Exportar Markdown</span>
@@ -110,7 +110,7 @@ export function HostHeaderCard({
           type="button"
           onClick={onDownloadHtml}
           disabled={!host.latest_snapshot_id}
-          className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-sky-700 bg-sky-950 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-sky-700 bg-sky-950 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Reporte Ejecutivo HTML</span>
@@ -120,7 +120,7 @@ export function HostHeaderCard({
             type="button"
             onClick={onOpenRevoke}
             disabled={host.has_active_credential === false}
-            className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-red-700 bg-red-950 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-red-700 bg-red-950 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
             <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Revocar credencial</span>

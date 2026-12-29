@@ -14,6 +14,7 @@ from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.rbac import ActorContext
 from app.core.security import sha256_hex
+from app.db.base import AUDIT_HMAC_SESSION_KEY
 from app.db.models import Host, User
 from app.services.auth_service import resolve_user_from_jwt
 
@@ -30,7 +31,9 @@ def get_app_settings(request: Request) -> Settings:
 async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
     """Yield request-scoped AsyncSession from app state."""
     factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    settings: Settings = request.app.state.settings
     async with factory() as session:
+        session.info[AUDIT_HMAC_SESSION_KEY] = settings.hostgrid_audit_hmac_key
         yield session
 
 

@@ -141,6 +141,7 @@ services:
       - no-new-privileges:true
     profiles:
       - e2e
+      - bdd
     environment:
       HOSTGRID_WEB_UPSTREAM_URL: http://api:8000
     depends_on:
@@ -206,14 +207,17 @@ services:
     environment:
       HOME: /tmp
       API_BASE_URL: "${API_BASE_URL:-http://api:8000}"
+      WEB_BASE_URL: "${WEB_BASE_URL:-http://web:8080}"
       HOSTGRID_QA_ADMIN_USER: "qa_admin"
       HOSTGRID_QA_ADMIN_PASS: "placeholder-qa-admin-pass-2026!"
     depends_on:
       api:
         condition: service_healthy
+      web:
+        condition: service_healthy
     volumes:
       - ./test:/app/src/test/java/examples/test:ro
-    command: ["mvn", "-B", "-q", "test", "-Dkarate.options=classpath:examples/test/api_test.feature"]
+    command: ["mvn", "-B", "-q", "test", "-Dweb.url=http://web:8080", "-Dweb.baseUrl=http://web:8080", "-Dkarate.options=classpath:examples/test/api_test.feature classpath:examples/test/ui_business_flow.feature"]
 
   zap:
     image: zaproxy/zap-stable:2.15.0@sha256:8dc78e39fafc3281ac2cf54eab05c3ea02721a1ea58f1c135f981a57f4e218b1
@@ -386,17 +390,43 @@ services:
         const delayMs = Number(process.env.CHAOS_DELAY_MS || 150);
         const jitterMs = Number(process.env.CHAOS_JITTER_MS || 30);
         const listenPort = Number(process.env.CHAOS_LISTEN_PORT || 18080);
-        http.createServer((req, res) => {
+        const server = http.createServer((req, res) => {
           const wait = delayMs + Math.floor(Math.random() * (jitterMs + 1));
-          setTimeout(() => {
-            const upstream = http.request({ host, port, method: req.method, path: req.url, headers: req.headers }, (upRes) => {
-              res.writeHead(upRes.statusCode || 502, upRes.headers);
+          let upstream = null;
+          let closed = false;
+          const timer = setTimeout(() => {
+            if (closed || res.writableEnded) return;
+            upstream = http.request({ host, port, method: req.method, path: req.url, headers: req.headers }, (upRes) => {
+              if (!res.headersSent) {
+                res.writeHead(upRes.statusCode || 502, upRes.headers);
+              }
               upRes.pipe(res);
             });
-            upstream.on('error', () => { res.writeHead(502); res.end('chaos_upstream_error'); });
+            upstream.on('error', () => {
+              if (!res.headersSent) {
+                res.writeHead(502);
+              }
+              if (!res.writableEnded) {
+                res.end('chaos_upstream_error');
+              }
+            });
             req.pipe(upstream);
           }, wait);
-        }).listen(listenPort, '0.0.0.0');
+          res.on('close', () => {
+            closed = true;
+            clearTimeout(timer);
+            if (!res.writableEnded && upstream) {
+              upstream.destroy();
+            }
+          });
+        });
+        const shutdown = () => {
+          server.close(() => process.exit(0));
+          server.closeAllConnections();
+        };
+        process.on('SIGTERM', shutdown);
+        process.on('SIGINT', shutdown);
+        server.listen(listenPort, '0.0.0.0');
     healthcheck:
       test: ["CMD-SHELL", "node -e 'fetch(\"http://127.0.0.1:18080/healthz\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'"]
       interval: 5s

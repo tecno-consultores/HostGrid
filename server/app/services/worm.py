@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.rbac import ALL_USER_ROLES, ActorContext, require_roles
 from app.core.security import canonical_json_bytes, format_rfc3339, sha256_hex, utc_now
 from app.core.syslog_sink import emit_syslog_event
+from app.db.base import AUDIT_HMAC_SESSION_KEY
 from app.db.models import AuditLog
 from app.schemas.host import AuditLogItem, AuditVerifyResponse
 
@@ -25,6 +26,17 @@ GENESIS_HASH = "0" * 64
 def _resolve_audit_hmac_key(explicit_key: str | None = None) -> str:
     if explicit_key is not None:
         return explicit_key.strip()
+    return os.environ.get("HOSTGRID_AUDIT_HMAC_KEY", "").strip()
+
+
+def _resolve_session_audit_hmac_key(
+    session: AsyncSession,
+    explicit_key: str | None = None,
+) -> str:
+    if explicit_key is not None:
+        return explicit_key.strip()
+    if AUDIT_HMAC_SESSION_KEY in session.info:
+        return str(session.info[AUDIT_HMAC_SESSION_KEY]).strip()
     return os.environ.get("HOSTGRID_AUDIT_HMAC_KEY", "").strip()
 
 
@@ -131,6 +143,7 @@ async def append_audit_log(
         resource_type=resource_type,
         resource_id=resource_id,
         details=safe_details,
+        hmac_key=_resolve_session_audit_hmac_key(session),
     )
     entry = AuditLog(
         seq_num=seq_num,
@@ -199,6 +212,7 @@ async def verify_audit_chain(
     """Verify full monotonic sequence and HMAC/SHA-256 chain integrity via streaming chunks."""
     if actor is not None:
         require_roles(actor, ALL_USER_ROLES)
+    resolved_hmac_key = _resolve_session_audit_hmac_key(session, hmac_key)
     stmt = select(AuditLog).order_by(AuditLog.seq_num.asc()).execution_options(yield_per=500)
     stream = await session.stream_scalars(stmt)
     first_seq: int | None = None
@@ -215,7 +229,7 @@ async def verify_audit_chain(
         last_seq = entry.seq_num
         last_hash = entry.record_hash
         if broken_at is None and not _is_record_valid(
-            entry, checked, expected_prev, hmac_key=hmac_key
+            entry, checked, expected_prev, hmac_key=resolved_hmac_key
         ):
             broken_at = entry.seq_num
         expected_prev = entry.record_hash

@@ -2,8 +2,10 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -76,13 +78,13 @@ func TestFlightGroupCoalescingAndRejectRoutes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res := fg.Do("lynis:3.1.4:noarch", func() bundleFetchResult {
+			res, _, err := fg.Do(t.Context(), "lynis:3.1.4:noarch", func() bundleFetchResult {
 				calls.Add(1)
 				time.Sleep(25 * time.Millisecond)
 				return bundleFetchResult{statusCode: http.StatusOK, digest: "abc"}
 			})
-			if res.statusCode != http.StatusOK {
-				t.Errorf("unexpected status %d", res.statusCode)
+			if err != nil || res.statusCode != http.StatusOK {
+				t.Errorf("unexpected status %d err=%v", res.statusCode, err)
 			}
 		}()
 	}
@@ -116,4 +118,170 @@ func TestFlightGroupCoalescingAndRejectRoutes(t *testing.T) {
 			t.Fatalf("expected disallowed route %s to be blocked, got %d", path, rec.Code)
 		}
 	}
+}
+
+func TestFlightGroupPanicUnblocksFollowerAndCleansKey(t *testing.T) {
+	var fg flightGroup
+	started := make(chan struct{})
+	release := make(chan struct{})
+	leaderDone := make(chan any, 1)
+
+	go func() {
+		defer func() {
+			leaderDone <- recover()
+		}()
+		_, _, _ = fg.Do(context.Background(), "panic-key", func() bundleFetchResult {
+			close(started)
+			<-release
+			panic("boom")
+		})
+	}()
+
+	<-started
+	followerDone := make(chan bundleFetchResult, 1)
+	go func() {
+		res, isFollower, err := fg.Do(context.Background(), "panic-key", func() bundleFetchResult {
+			t.Error("follower must not execute fn")
+			return bundleFetchResult{}
+		})
+		if err != nil || !isFollower {
+			t.Errorf("expected follower without ctx error, got isFollower=%v err=%v", isFollower, err)
+		}
+		followerDone <- res
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	if rec := <-leaderDone; rec != "boom" {
+		t.Fatalf("expected leader panic to propagate, got %v", rec)
+	}
+	select {
+	case res := <-followerDone:
+		if res.statusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 from panicked flight, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("follower deadlocked after leader panic")
+	}
+
+	// Subsequent call on the same key must run fresh without stale flight entry.
+	res, isFollower, err := fg.Do(context.Background(), "panic-key", func() bundleFetchResult {
+		return bundleFetchResult{statusCode: http.StatusOK, digest: "fresh"}
+	})
+	if err != nil || isFollower || res.statusCode != http.StatusOK || res.digest != "fresh" {
+		t.Fatalf("expected fresh flight after panic cleanup, got res=%+v isFollower=%v err=%v", res, isFollower, err)
+	}
+}
+
+func TestFlightGroupFollowerAbortsOnContextCancel(t *testing.T) {
+	var fg flightGroup
+	started := make(chan struct{})
+	release := make(chan struct{})
+	leaderDone := make(chan struct{})
+
+	go func() {
+		defer close(leaderDone)
+		_, _, _ = fg.Do(context.Background(), "cancel-key", func() bundleFetchResult {
+			close(started)
+			<-release
+			return bundleFetchResult{statusCode: http.StatusOK}
+		})
+	}()
+
+	<-started
+	followerCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, isFollower, err := fg.Do(followerCtx, "cancel-key", func() bundleFetchResult {
+			return bundleFetchResult{}
+		})
+		if !isFollower {
+			t.Error("expected follower")
+		}
+		errCh <- err
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled for canceled follower, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("follower did not abort on context cancellation")
+	}
+	close(release)
+	<-leaderDone
+}
+
+func TestRelayInternalDeadlinesPinningAndCanceledFetch504(t *testing.T) {
+	// Non-positive deadline is a safe no-op
+	setHandlerWriteDeadline(httptest.NewRecorder(), 0)
+
+	// forwardWriteDeadline scales above default when client Timeout is large
+	hLong := &Handler{client: &http.Client{Timeout: 2 * time.Minute}}
+	if d := hLong.forwardWriteDeadline(); d != 2*time.Minute+30*time.Second {
+		t.Fatalf("expected 2m30s deadline, got %v", d)
+	}
+
+	// pinCacheBase lazily initializes pinnedCache map if nil
+	hLazy := &Handler{}
+	hLazy.pinCacheBase("lazy.download")
+	if hLazy.pinnedCache["lazy.download"] != 1 {
+		t.Fatalf("expected pin count 1, got %d", hLazy.pinnedCache["lazy.download"])
+	}
+
+	// Canceled follower waiting on coalesced bundle fetch gets 504 Gateway Timeout
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
+
+	h, err := NewHandler(Options{
+		UpstreamURL: upstream.URL,
+		CacheDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.markAuthVerified("tok-cancel")
+
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://relay/api/v1/bundles/lynis/3.1.4/download", nil)
+		req.Header.Set("Authorization", "Bearer tok-cancel")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	rec := httptest.NewRecorder()
+	followerDone := make(chan struct{})
+	go func() {
+		defer close(followerDone)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://relay/api/v1/bundles/lynis/3.1.4/download", nil)
+		req.Header.Set("Authorization", "Bearer tok-cancel")
+		h.ServeHTTP(rec, req)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	<-followerDone
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 Gateway Timeout for canceled follower, got %d", rec.Code)
+	}
+	close(release)
+	<-leaderDone
 }

@@ -2,12 +2,14 @@
 # HostGrid PostgreSQL 17 Dockerized Restore & WORM Sanity Check Script (POSIX sh).
 
 set -eu
+umask 0077
 
-PG_IMAGE="${PG_IMAGE:-postgres:17-alpine}"
+PG_IMAGE="${PG_IMAGE:-postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}"
 PG_CONTAINER="${PG_CONTAINER:-}"
 PG_URL="${PG_URL:-}"
 PG_USER="${PG_USER:-hostgrid}"
 PG_DB="${PG_DB:-hostgrid}"
+APP_DB_USER="${HOSTGRID_APP_DB_USER:-hostgrid_app}"
 DOCKER_NETWORK="${DOCKER_NETWORK:-}"
 DUMP_FILE=""
 SKIP_CHECKSUM=0
@@ -32,6 +34,15 @@ validate_ident() {
     case "$1" in
         ''|*[!A-Za-z0-9._:-]*)
             printf 'Invalid identifier for %s.\n' "$2" >&2
+            exit 2
+            ;;
+    esac
+}
+
+validate_pg_role() {
+    case "$1" in
+        ''|[!a-z]*|*[!a-z0-9_]*)
+            printf 'Invalid PostgreSQL role identifier for %s.\n' "$2" >&2
             exit 2
             ;;
     esac
@@ -100,6 +111,8 @@ if [ -z "$PG_URL" ] && [ -z "$PG_CONTAINER" ]; then
     exit 2
 fi
 
+validate_pg_role "$APP_DB_USER" "HOSTGRID_APP_DB_USER"
+
 DUMP_DIR=$(CDPATH='' cd -- "$(dirname -- "$DUMP_FILE")" && pwd)
 DUMP_NAME=$(basename -- "$DUMP_FILE")
 
@@ -108,50 +121,54 @@ if [ "$SKIP_CHECKSUM" -eq 0 ]; then
         printf 'Error: missing checksum file %s.sha256 (pass --skip-checksum to override).\n' "$DUMP_FILE" >&2
         exit 2
     fi
-    docker run --rm --restart=no --init --security-opt=no-new-privileges:true --network none \
+    docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true --network none \
         -u "$(id -u):$(id -g)" \
         -v "$DUMP_DIR:/backup:ro" \
         "$PG_IMAGE" sh -c 'cd /backup && sha256sum -c "$1.sha256"' _ "$DUMP_NAME"
 fi
 
-WORM_VERIFY_SQL="WITH ordered AS (
-  SELECT seq_num, prev_record_hash, record_hash,
-         LAG(record_hash, 1, repeat('0', 64)) OVER (ORDER BY seq_num) AS expected_prev,
-         ROW_NUMBER() OVER (ORDER BY seq_num) AS expected_seq
-  FROM audit_logs
-)
-SELECT count(*) || '|' || COALESCE(SUM(CASE
-  WHEN seq_num <> expected_seq
-    OR prev_record_hash <> expected_prev
-    OR record_hash !~ '^[0-9a-f]{64}$'
-  THEN 1 ELSE 0 END), 0)
-FROM ordered;"
+# Re-apply REQ-002 least-privilege grants for runtime role (if present) and verify WORM hash chain atomically.
+WORM_VERIFY_SQL="DO \$\$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_DB_USER}') THEN"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', '${APP_DB_USER}');"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', '${APP_DB_USER}');"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', '${APP_DB_USER}');"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', '${APP_DB_USER}');"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} IF to_regclass('public.audit_logs') IS NOT NULL THEN"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs FROM %I', '${APP_DB_USER}');"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT SELECT, INSERT ON TABLE audit_logs TO %I', '${APP_DB_USER}');"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} END IF;"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} IF to_regclass('public.alembic_version') IS NOT NULL THEN"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE alembic_version FROM %I', '${APP_DB_USER}');"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} END IF;"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} END IF; END \$\$;"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} WITH ordered AS (SELECT seq_num, prev_record_hash, record_hash, LAG(record_hash, 1, repeat('0', 64)) OVER (ORDER BY seq_num) AS expected_prev, ROW_NUMBER() OVER (ORDER BY seq_num) AS expected_seq FROM audit_logs)"
+WORM_VERIFY_SQL="${WORM_VERIFY_SQL} SELECT count(*) || '|' || COALESCE(SUM(CASE WHEN seq_num <> expected_seq OR prev_record_hash <> expected_prev OR record_hash !~ '^[0-9a-f]{64}$' THEN 1 ELSE 0 END), 0) FROM ordered;"
+
+run_pg_worm_query() {
+    if [ -n "$DOCKER_NETWORK" ]; then
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true --network "$DOCKER_NETWORK" -u "$(id -u):$(id -g)" -e PG_URL "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL"
+    else
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e PG_URL "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL"
+    fi
+}
 
 if [ -n "$PG_URL" ]; then
     if [ -n "$DOCKER_NETWORK" ]; then
         validate_ident "$DOCKER_NETWORK" "network"
-        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true \
             --network "$DOCKER_NETWORK" \
             -u "$(id -u):$(id -g)" \
             -e PG_URL \
             -v "$DUMP_DIR:/backup:ro" \
             "$PG_IMAGE" sh -c 'exec pg_restore --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl -d "$PG_URL" "/backup/$1"' _ "$DUMP_NAME"
-        WORM_STATUS=$(PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
-            --network "$DOCKER_NETWORK" \
-            -u "$(id -u):$(id -g)" \
-            -e PG_URL \
-            "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL")
     else
-        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true \
             -u "$(id -u):$(id -g)" \
             -e PG_URL \
             -v "$DUMP_DIR:/backup:ro" \
             "$PG_IMAGE" sh -c 'exec pg_restore --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl -d "$PG_URL" "/backup/$1"' _ "$DUMP_NAME"
-        WORM_STATUS=$(PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
-            -u "$(id -u):$(id -g)" \
-            -e PG_URL \
-            "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL")
     fi
+    WORM_STATUS=$(run_pg_worm_query)
 else
     validate_ident "$PG_CONTAINER" "container"
     validate_ident "$PG_USER" "user"

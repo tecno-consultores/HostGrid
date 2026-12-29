@@ -12,14 +12,14 @@ if [[ "${EUID}" -eq 0 ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${HOSTGRID_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 cd "${REPO_ROOT}" || exit 1
 
 DOCKER_NAMESPACE="${DOCKER_NAMESPACE:-sinfallas}"
 PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"
 VERSION="$(awk -F'"' '/^version =/{print $2; exit}' "${REPO_ROOT}/server/pyproject.toml")"
 VERSION="${VERSION:-0.3.2}"
-BINFMT_IMAGE="${BINFMT_IMAGE:-tonistiigi/binfmt:qemu-v9.2.2}"
+BINFMT_IMAGE="${BINFMT_IMAGE:-tonistiigi/binfmt:qemu-v9.2.2@sha256:1b804311fe87047a4c96d38b4b3ef6f62fca8cd125265917a9e3dc3c996c39e6}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb}"
 BUILDER_NAME="hostgrid-builder"
 SKIP_VALIDATION=false
@@ -61,36 +61,69 @@ done
 
 validate_version_coherence() {
   local expected="$1"
-  local py_ver web_ver make_ver env_ver srv_ver web_img_ver relay_ver
+  local py_ver web_ver make_ver env_ver
   py_ver="$(awk -F'"' '/^version =/{print $2; exit}' "${REPO_ROOT}/server/pyproject.toml")"
   web_ver="$(awk -F'"' '/"version"[[:space:]]*:/{print $4; exit}' "${REPO_ROOT}/web/package.json")"
   make_ver="$(awk -F'\\?=' '/^VERSION[[:space:]]*\?=/{gsub(/[[:space:]]/, "", $2); print $2; exit}' "${REPO_ROOT}/Makefile")"
   env_ver="$(awk -F'=' '/^[[:space:]]*HOSTGRID_IMAGE_TAG=/{print $2; exit}' "${REPO_ROOT}/deploy/.env.example" | tr -d "\"'[:space:]")"
-  srv_ver="$(sed -nE "s|.*${DOCKER_NAMESPACE}/hostgrid-server:\\\$\\{HOSTGRID_IMAGE_TAG:-([^}]+)\\}.*|\\1|p" "${REPO_ROOT}/deploy/docker-compose.yml" | head -n 1)"
-  web_img_ver="$(sed -nE "s|.*${DOCKER_NAMESPACE}/hostgrid-web:\\\$\\{HOSTGRID_IMAGE_TAG:-([^}]+)\\}.*|\\1|p" "${REPO_ROOT}/deploy/docker-compose.yml" | head -n 1)"
-  relay_ver="$(sed -nE "s|.*${DOCKER_NAMESPACE}/hostgrid-relay:\\\$\\{HOSTGRID_IMAGE_TAG:-([^}]+)\\}.*|\\1|p" "${REPO_ROOT}/deploy/docker-compose.yml" | head -n 1)"
 
   local mismatch=0
-  local pair label val
+  local pair label val idx
   for pair in \
     "server/pyproject.toml:${py_ver}" \
     "web/package.json:${web_ver}" \
     "Makefile:${make_ver}" \
-    "deploy/.env.example:${env_ver}" \
-    "deploy/docker-compose.yml(server):${srv_ver}" \
-    "deploy/docker-compose.yml(web):${web_img_ver}" \
-    "deploy/docker-compose.yml(relay):${relay_ver}"; do
+    "deploy/.env.example:${env_ver}"; do
     label="${pair%%:*}"
     val="${pair#*:}"
     if [ "${val}" != "${expected}" ]; then
-      echo "❌ [Versión] Incoherencia en ${label}: encontrado '${val}', esperado '${expected}'." >&2
+      echo "❌ [Versión] Incoherencia en ${label}: encontrado ${val}, esperado ${expected}." >&2
       mismatch=1
     fi
   done
+
+  local img_kind
+  local -a compose_vers=()
+  for img_kind in server web relay; do
+    mapfile -t compose_vers < <(sed -nE "s|.*${DOCKER_NAMESPACE}/hostgrid-${img_kind}:\\\$\\{HOSTGRID_IMAGE_TAG:-([^}]+)\\}.*|\\1|p" "${REPO_ROOT}/deploy/docker-compose.yml")
+    if [ "${#compose_vers[@]}" -eq 0 ]; then
+      echo "❌ [Versión] No se encontró ${DOCKER_NAMESPACE}/hostgrid-${img_kind} en deploy/docker-compose.yml." >&2
+      mismatch=1
+    else
+      idx=0
+      for val in "${compose_vers[@]}"; do
+        idx=$((idx + 1))
+        if [ "${val}" != "${expected}" ]; then
+          echo "❌ [Versión] Incoherencia en deploy/docker-compose.yml(${img_kind}#${idx}): encontrado ${val}, esperado ${expected}." >&2
+          mismatch=1
+        fi
+      done
+    fi
+  done
+
+  local df
+  local -a df_vers=()
+  for df in server/Dockerfile web/Dockerfile relay/Dockerfile; do
+    mapfile -t df_vers < <(sed -nE 's/^[[:space:]]*ARG[[:space:]]+VERSION="?([^"[:space:]]+)"?.*$/\1/p' "${REPO_ROOT}/${df}")
+    if [ "${#df_vers[@]}" -eq 0 ]; then
+      echo "❌ [Versión] No se encontró ARG VERSION en ${df}." >&2
+      mismatch=1
+    else
+      idx=0
+      for val in "${df_vers[@]}"; do
+        idx=$((idx + 1))
+        if [ "${val}" != "${expected}" ]; then
+          echo "❌ [Versión] Incoherencia en ${df}(#${idx}): encontrado ${val}, esperado ${expected}." >&2
+          mismatch=1
+        fi
+      done
+    fi
+  done
+
   if [ "${mismatch}" -ne 0 ]; then
     exit 1
   fi
-  echo "✔ Coherencia de versión ${expected} verificada en pyproject.toml, package.json, Makefile, deploy/.env.example y deploy/docker-compose.yml."
+  echo "✔ Coherencia de versión ${expected} verificada en pyproject.toml, package.json, Makefile, deploy/.env.example, deploy/docker-compose.yml y Dockerfiles."
 }
 
 validate_version_coherence "${VERSION}"
@@ -125,7 +158,7 @@ echo "==========================================================================
 if [ "${SKIP_VALIDATION}" = false ]; then
   echo -e "\n[Paso 0] Validación previa (secretos, sintaxis Compose y shell)..."
   "${SCRIPT_DIR}/verificar-secretos.sh"
-  "${SCRIPT_DIR}/make-in-docker.sh" validate-compose lint-shell
+  make -C "${REPO_ROOT}" validate-compose lint-shell
   echo "✔ Validación previa superada."
 else
   echo -e "\n[AVISO] Se ha omitido la validación previa (--skip-validation)."

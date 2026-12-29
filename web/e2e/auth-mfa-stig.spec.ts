@@ -117,4 +117,68 @@ test.describe("Auth, Native <dialog> MFA, Recovery Codes, and STIG V6R5 Lockout"
     }
     expect(statuses).toEqual([401, 401, 401, 423]);
   });
+
+  test("REQ-007: purges localStorage/sessionStorage on logout and enforces 10-minute privileged idle timeout via page.clock", async ({
+    page,
+    request,
+  }) => {
+    const adminJwt = await apiAdminToken(request);
+    const idleAdmin = `e2e_idle_adm_${Date.now()}`;
+    const idlePass = "StigIdleAdmin2026!@#";
+
+    await ensureUser(request, adminJwt, {
+      username: idleAdmin,
+      email: `${idleAdmin}@hostgrid.internal`,
+      password: idlePass,
+      role: "admin",
+    });
+
+    await page.clock.install();
+
+    // 1. Verify explicit logout awaits server revocation and purges localStorage & sessionStorage
+    await loginViaUi(page, idleAdmin, idlePass);
+    await expect(page.getByRole("heading", { name: "Vista de Flota" })).toBeVisible();
+
+    await page.evaluate(() => {
+      window.localStorage.setItem("hg_e2e_sensitive", "must-be-purged");
+      window.sessionStorage.setItem("hg_e2e_draft", "must-be-purged");
+    });
+
+    const logoutRespPromise = page.waitForResponse(
+      (r) => r.url().includes("/api/v1/auth/logout") && r.request().method() === "POST"
+    );
+    await page.getByRole("button", { name: "Cerrar sesión" }).click();
+    const logoutResp = await logoutRespPromise;
+    expect(logoutResp.status()).toBe(200);
+    await expect(page.getByRole("button", { name: "Iniciar sesión" })).toBeVisible();
+
+    const afterManualLogout = await page.evaluate(() => ({
+      localLen: window.localStorage.length,
+      sessionLen: window.sessionStorage.length,
+    }));
+    expect(afterManualLogout).toEqual({ localLen: 0, sessionLen: 0 });
+
+    // 2. Verify privileged admin session enforces strict 10-minute idle timeout via page.clock
+    await loginViaUi(page, idleAdmin, idlePass);
+    await expect(page.getByRole("heading", { name: "Vista de Flota" })).toBeVisible();
+
+    await page.evaluate(() => {
+      window.localStorage.setItem("hg_idle_probe", "purge-on-idle");
+    });
+
+    // At 9 minutes idle (< 10m privileged limit), session must still be active
+    await page.clock.fastForward(9 * 60 * 1000);
+    await expect(page.getByRole("heading", { name: "Vista de Flota" })).toBeVisible();
+
+    // Advance 90s past 10-minute threshold -> automatic STIG idle logout & storage purge
+    await page.clock.fastForward(90_000);
+    await expect(page.getByRole("button", { name: "Iniciar sesión" })).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText(/10 minutos de inactividad/i);
+
+    const afterIdleLogout = await page.evaluate(() => ({
+      localLen: window.localStorage.length,
+      sessionLen: window.sessionStorage.length,
+    }));
+    expect(afterIdleLogout).toEqual({ localLen: 0, sessionLen: 0 });
+  });
 });

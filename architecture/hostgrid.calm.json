@@ -3,7 +3,7 @@
   "metadata": [
     {
       "qa-11x": {
-        "standard": "QA-11X v3.24",
+        "standard": "QA-11X v3.30.0",
         "version": "0.3.2",
         "project": "HostGrid",
         "tier": "enterprise",
@@ -283,14 +283,14 @@
     },
     "worm-hmac-audit-chain": {
       "enabled": true,
-      "description": "Immutable SHA-256 hash-chained audit_logs serialized with pg_advisory_xact_lock and verified via /api/v1/audit/verify.",
+      "description": "Immutable HMAC-SHA256 hash-chained audit_logs (HOSTGRID_AUDIT_HMAC_KEY >= 32 chars in production) serialized with pg_advisory_xact_lock, database-enforced via trg_audit_logs_worm_immutable BEFORE UPDATE/DELETE trigger and hostgrid_app REVOKE UPDATE, DELETE, TRUNCATE, and verified via /api/v1/audit/verify.",
       "requirements": [
         {
           "requirement-url": "architecture/schemas/control-requirement.schema.json",
           "config": {
             "control-id": "QA-11X-WORM-CHAIN",
-            "name": "WORM SHA-256 Audit Chain",
-            "description": "Monotonic seq_num, prev_record_hash linking, and advisory transaction serialization.",
+            "name": "WORM HMAC-SHA256 Audit Chain with DB Trigger and REVOKE",
+            "description": "Monotonic seq_num, HMAC-SHA256 prev_record_hash linking, pg_advisory_xact_lock serialization, trg_audit_logs_worm_immutable trigger, and hostgrid_app REVOKE UPDATE/DELETE/TRUNCATE.",
             "reference": "DISA ASD STIG V6R5"
           }
         }
@@ -352,14 +352,14 @@
     },
     "ssrf-and-strict-input-guard": {
       "enabled": true,
-      "description": "StrictBaseModel (extra=forbid, NFKC), defusedxml anti-XXE, OWASP OSHP headers, sliding-window 429 rate limiting, and SSRF guard on outbound HMAC webhooks.",
+      "description": "StrictBaseModel (extra=forbid, NFKC), defusedxml anti-XXE, OWASP OSHP headers, sliding-window 429 rate limiting, and pinned-IP SSRF guard rejecting not addr.is_global after IPv4-mapped IPv6 (ipv4_mapped) unwrapping on outbound HMAC webhooks.",
       "requirements": [
         {
           "requirement-url": "architecture/schemas/control-requirement.schema.json",
           "config": {
             "control-id": "QA-11X-OSHP-SSRF",
-            "name": "Strict Validation, Anti-XXE, OSHP, and Anti-SSRF",
-            "description": "Block private IP webhooks by default, enforce NFKC/extra=forbid, and emit OWASP secure headers.",
+            "name": "Strict Validation, Anti-XXE, OSHP, and Anti-SSRF (not addr.is_global)",
+            "description": "Unwrap ipv4_mapped IPv6 and reject all non-global IPs (including CGNAT 100.64.0.0/10 and cloud IMDS) on outbound webhooks, enforce NFKC/extra=forbid, and emit OWASP secure headers.",
             "reference": "OWASP Secure Headers Project"
           }
         }

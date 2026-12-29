@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -21,7 +22,13 @@ import (
 
 var version = "0.3.2"
 
-const maxRelayHeaderBytes = 1 << 20 // 1 MiB
+const (
+	maxRelayHeaderBytes       = 1 << 20 // 1 MiB
+	bytesPerMiB         int64 = 1024 * 1024
+	defaultMaxCacheMB   int64 = 512
+	maxSafeCacheMB      int64 = math.MaxInt64 / bytesPerMiB
+	relayWriteTimeout         = 5 * time.Minute
+)
 
 type relayConfig struct {
 	listenAddr         string
@@ -34,7 +41,8 @@ type relayConfig struct {
 	upstreamClientCert string
 	upstreamClientKey  string
 	allowInsecureHTTP  bool
-	maxCacheMB         int
+	maxCacheMB         int64
+	maxCacheBytes      int64
 	authCacheTTL       time.Duration
 	upstreamTimeout    time.Duration
 	maxForwardMB       int
@@ -129,7 +137,35 @@ func buildInboundTLSConfig(clientCAPath string) (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-func buildHandlerOptions(cfg relayConfig) relay.Options {
+func mibToCacheBytes(mb int64) (int64, error) {
+	if mb <= 0 {
+		return 0, errors.New("max cache MiB must be > 0")
+	}
+	if mb > maxSafeCacheMB {
+		return 0, fmt.Errorf("max cache MiB %d overflows int64 bytes", mb)
+	}
+	return mb * bytesPerMiB, nil
+}
+
+func resolveServerMaxCacheBytes(cfg relayConfig) (int64, error) {
+	if cfg.maxCacheBytes < 0 {
+		return 0, errors.New("max cache bytes must be >= 0")
+	}
+	if cfg.maxCacheMB == 0 {
+		return cfg.maxCacheBytes, nil
+	}
+	mbBytes, err := mibToCacheBytes(cfg.maxCacheMB)
+	if err != nil {
+		return 0, err
+	}
+	return checkCacheQuotaConflict(mbBytes, cfg.maxCacheBytes, cfg.maxCacheBytes > 0)
+}
+
+func buildHandlerOptions(cfg relayConfig) (relay.Options, error) {
+	maxCacheBytes, err := resolveServerMaxCacheBytes(cfg)
+	if err != nil {
+		return relay.Options{}, err
+	}
 	return relay.Options{
 		UpstreamURL:    cfg.upstreamURL,
 		CacheDir:       cfg.cacheDir,
@@ -137,11 +173,31 @@ func buildHandlerOptions(cfg relayConfig) relay.Options {
 		ClientCertPath: cfg.upstreamClientCert,
 		ClientKeyPath:  cfg.upstreamClientKey,
 		Timeout:        cfg.upstreamTimeout,
-		MaxForwardSize: int64(cfg.maxForwardMB) * 1024 * 1024,
-		MaxBundleSize:  int64(cfg.maxBundleMB) * 1024 * 1024,
-		MaxCacheBytes:  int64(cfg.maxCacheMB) * 1024 * 1024,
+		MaxForwardSize: int64(cfg.maxForwardMB) * bytesPerMiB,
+		MaxBundleSize:  int64(cfg.maxBundleMB) * bytesPerMiB,
+		MaxCacheBytes:  maxCacheBytes,
 		AuthCacheTTL:   cfg.authCacheTTL,
+	}, nil
+}
+
+func buildRelayHandler(cfg relayConfig) (http.Handler, error) {
+	opts, err := buildHandlerOptions(cfg)
+	if err != nil {
+		return nil, err
 	}
+	return relay.NewHandler(opts)
+}
+
+func attachInboundTLS(srv *http.Server, useTLS bool, clientCA string) error {
+	if !useTLS {
+		return nil
+	}
+	tlsCfg, err := buildInboundTLSConfig(clientCA)
+	if err != nil {
+		return err
+	}
+	srv.TLSConfig = tlsCfg
+	return nil
 }
 
 func buildServer(cfg relayConfig) (*http.Server, bool, error) {
@@ -149,7 +205,7 @@ func buildServer(cfg relayConfig) (*http.Server, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	handler, err := relay.NewHandler(buildHandlerOptions(cfg))
+	handler, err := buildRelayHandler(cfg)
 	if err != nil {
 		return nil, false, err
 	}
@@ -159,15 +215,11 @@ func buildServer(cfg relayConfig) (*http.Server, bool, error) {
 		MaxHeaderBytes:    maxRelayHeaderBytes,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      relayWriteTimeout,
 		IdleTimeout:       120 * time.Second,
 	}
-	if useTLS {
-		tlsCfg, tlsErr := buildInboundTLSConfig(cfg.clientCA)
-		if tlsErr != nil {
-			return nil, false, tlsErr
-		}
-		srv.TLSConfig = tlsCfg
+	if err := attachInboundTLS(srv, useTLS, cfg.clientCA); err != nil {
+		return nil, false, err
 	}
 	return srv, useTLS, nil
 }
@@ -258,7 +310,11 @@ func executeHealthcheckGET(targetURL string, tlsCfg *tls.Config) error {
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	client := &http.Client{
+		Timeout:       4 * time.Second,
+		Transport:     &http.Transport{TLSClientConfig: tlsCfg},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(req) // #nosec G704 -- local healthcheck URL configured by operator/Dockerfile
 	if err != nil {
 		return err
@@ -270,26 +326,129 @@ func executeHealthcheckGET(targetURL string, tlsCfg *tls.Config) error {
 	return nil
 }
 
-func parseRelayFlags() relayConfig {
+type cacheQuotaInputs struct {
+	flagMB       int64
+	flagMBSet    bool
+	flagBytes    int64
+	flagBytesSet bool
+}
+
+func collectVisitedFlags(fs *flag.FlagSet) map[string]bool {
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	return visited
+}
+
+func parsePositiveEnvInt64(key string) (int64, bool, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return 0, false, nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false, nil
+	}
+	return parseStrictPositiveInt64(key, trimmed)
+}
+
+func parseStrictPositiveInt64(name, raw string) (int64, bool, error) {
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, true, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return v, true, nil
+}
+
+func resolvePositiveFlagOrEnv(flagName, envKey string, flagVal int64, flagSet bool) (int64, bool, error) {
+	envVal, envSet, envErr := parsePositiveEnvInt64(envKey)
+	if envErr != nil {
+		return 0, false, envErr
+	}
+	if !flagSet {
+		return envVal, envSet, nil
+	}
+	if flagVal <= 0 {
+		return 0, false, fmt.Errorf("--%s must be > 0", flagName)
+	}
+	return flagVal, true, nil
+}
+
+func defaultOrBytesQuota(bytesVal int64, bytesSet bool) int64 {
+	if bytesSet {
+		return bytesVal
+	}
+	return defaultMaxCacheMB * bytesPerMiB
+}
+
+func checkCacheQuotaConflict(mbBytes, bytesVal int64, bytesSet bool) (int64, error) {
+	if bytesSet && mbBytes != bytesVal {
+		return 0, fmt.Errorf("conflicting cache quota: max-cache-mb (%d bytes) != max-cache-bytes (%d bytes)", mbBytes, bytesVal)
+	}
+	return mbBytes, nil
+}
+
+func combineCacheQuotaSpecs(mbVal int64, mbSet bool, bytesVal int64, bytesSet bool) (int64, error) {
+	if !mbSet {
+		return defaultOrBytesQuota(bytesVal, bytesSet), nil
+	}
+	mbBytes, err := mibToCacheBytes(mbVal)
+	if err != nil {
+		return 0, err
+	}
+	return checkCacheQuotaConflict(mbBytes, bytesVal, bytesSet)
+}
+
+func resolveCacheQuotaBytes(in cacheQuotaInputs) (int64, error) {
+	mbVal, mbSet, err := resolvePositiveFlagOrEnv("max-cache-mb", "HOSTGRID_RELAY_MAX_CACHE_MB", in.flagMB, in.flagMBSet)
+	if err != nil {
+		return 0, err
+	}
+	bytesVal, bytesSet, err := resolvePositiveFlagOrEnv("max-cache-bytes", "HOSTGRID_RELAY_MAX_CACHE_BYTES", in.flagBytes, in.flagBytesSet)
+	if err != nil {
+		return 0, err
+	}
+	return combineCacheQuotaSpecs(mbVal, mbSet, bytesVal, bytesSet)
+}
+
+func parseRelayArgs(args []string) (relayConfig, error) {
+	fs := flag.NewFlagSet("hostgrid-relay", flag.ContinueOnError)
 	cfg := relayConfig{}
-	flag.StringVar(&cfg.listenAddr, "listen", envOrDefault("HOSTGRID_RELAY_LISTEN", ":8443"), "Listen address")
-	flag.StringVar(&cfg.upstreamURL, "upstream", envOrDefault("HOSTGRID_RELAY_UPSTREAM", ""), "Control Plane HTTPS URL")
-	flag.StringVar(&cfg.cacheDir, "cache-dir", envOrDefault("HOSTGRID_RELAY_CACHE_DIR", "/var/cache/hostgrid-relay"), "Signed bundle cache directory")
-	flag.StringVar(&cfg.tlsCert, "tls-cert", envOrDefault("HOSTGRID_RELAY_TLS_CERT", ""), "Inbound TLS 1.3 certificate PEM")
-	flag.StringVar(&cfg.tlsKey, "tls-key", envOrDefault("HOSTGRID_RELAY_TLS_KEY", ""), "Inbound TLS 1.3 private key PEM")
-	flag.StringVar(&cfg.clientCA, "client-ca", envOrDefault("HOSTGRID_RELAY_CLIENT_CA", ""), "Optional CA PEM to enforce agent mTLS")
-	flag.StringVar(&cfg.upstreamCA, "upstream-ca", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CA", ""), "Optional custom CA PEM for upstream Control Plane")
-	flag.StringVar(&cfg.upstreamClientCert, "upstream-client-cert", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CLIENT_CERT", ""), "Optional mTLS client cert for upstream")
-	flag.StringVar(&cfg.upstreamClientKey, "upstream-client-key", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CLIENT_KEY", ""), "Optional mTLS client key for upstream")
-	flag.BoolVar(&cfg.allowInsecureHTTP, "allow-insecure-http", envBool("HOSTGRID_RELAY_ALLOW_INSECURE_HTTP", false), "Allow plaintext HTTP on loopback only (dev)")
-	flag.IntVar(&cfg.maxCacheMB, "max-cache-mb", envInt("HOSTGRID_RELAY_MAX_CACHE_MB", 512), "Max disk cache quota in MiB")
-	flag.DurationVar(&cfg.authCacheTTL, "auth-cache-ttl", envDuration("HOSTGRID_RELAY_AUTH_CACHE_TTL", relay.DefaultAuthCacheTTL), "Agent Bearer auth cache TTL")
-	flag.DurationVar(&cfg.upstreamTimeout, "upstream-timeout", envDuration("HOSTGRID_RELAY_UPSTREAM_TIMEOUT", 30*time.Second), "Upstream JSON request timeout")
-	flag.IntVar(&cfg.maxForwardMB, "max-forward-mb", envInt("HOSTGRID_RELAY_MAX_FORWARD_MB", 32), "Max forwarded request body in MiB")
-	flag.IntVar(&cfg.maxBundleMB, "max-bundle-mb", envInt("HOSTGRID_RELAY_MAX_BUNDLE_MB", 50), "Max single cached tool bundle in MiB")
-	flag.Parse()
+	var rawCacheMB int64
+	var rawCacheBytes int64
+	fs.StringVar(&cfg.listenAddr, "listen", envOrDefault("HOSTGRID_RELAY_LISTEN", ":8443"), "Listen address")
+	fs.StringVar(&cfg.upstreamURL, "upstream", envOrDefault("HOSTGRID_RELAY_UPSTREAM", ""), "Control Plane HTTPS URL")
+	fs.StringVar(&cfg.cacheDir, "cache-dir", envOrDefault("HOSTGRID_RELAY_CACHE_DIR", "/var/cache/hostgrid-relay"), "Signed bundle cache directory")
+	fs.StringVar(&cfg.tlsCert, "tls-cert", envOrDefault("HOSTGRID_RELAY_TLS_CERT", ""), "Inbound TLS 1.3 certificate PEM")
+	fs.StringVar(&cfg.tlsKey, "tls-key", envOrDefault("HOSTGRID_RELAY_TLS_KEY", ""), "Inbound TLS 1.3 private key PEM")
+	fs.StringVar(&cfg.clientCA, "client-ca", envOrDefault("HOSTGRID_RELAY_CLIENT_CA", ""), "Optional CA PEM to enforce agent mTLS")
+	fs.StringVar(&cfg.upstreamCA, "upstream-ca", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CA", ""), "Optional custom CA PEM for upstream Control Plane")
+	fs.StringVar(&cfg.upstreamClientCert, "upstream-client-cert", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CLIENT_CERT", ""), "Optional mTLS client cert for upstream")
+	fs.StringVar(&cfg.upstreamClientKey, "upstream-client-key", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CLIENT_KEY", ""), "Optional mTLS client key for upstream")
+	fs.BoolVar(&cfg.allowInsecureHTTP, "allow-insecure-http", envBool("HOSTGRID_RELAY_ALLOW_INSECURE_HTTP", false), "Allow plaintext HTTP on loopback only (dev)")
+	fs.Int64Var(&rawCacheMB, "max-cache-mb", defaultMaxCacheMB, "Max disk cache quota in MiB")
+	fs.Int64Var(&rawCacheBytes, "max-cache-bytes", 0, "Max disk cache quota in bytes (must not conflict with --max-cache-mb)")
+	fs.DurationVar(&cfg.authCacheTTL, "auth-cache-ttl", envDuration("HOSTGRID_RELAY_AUTH_CACHE_TTL", relay.DefaultAuthCacheTTL), "Agent Bearer auth cache TTL")
+	fs.DurationVar(&cfg.upstreamTimeout, "upstream-timeout", envDuration("HOSTGRID_RELAY_UPSTREAM_TIMEOUT", 30*time.Second), "Upstream JSON request timeout")
+	fs.IntVar(&cfg.maxForwardMB, "max-forward-mb", envInt("HOSTGRID_RELAY_MAX_FORWARD_MB", 32), "Max forwarded request body in MiB")
+	fs.IntVar(&cfg.maxBundleMB, "max-bundle-mb", envInt("HOSTGRID_RELAY_MAX_BUNDLE_MB", 50), "Max single cached tool bundle in MiB")
+	if err := fs.Parse(args); err != nil {
+		return relayConfig{}, err
+	}
+	visited := collectVisitedFlags(fs)
+	maxCacheBytes, err := resolveCacheQuotaBytes(cacheQuotaInputs{
+		flagMB:       rawCacheMB,
+		flagMBSet:    visited["max-cache-mb"],
+		flagBytes:    rawCacheBytes,
+		flagBytesSet: visited["max-cache-bytes"],
+	})
+	if err != nil {
+		return relayConfig{}, err
+	}
+	cfg.maxCacheBytes = maxCacheBytes
 	cfg.listenAddr = strings.TrimSpace(cfg.listenAddr)
-	return cfg
+	return cfg, nil
 }
 
 func handleSubcommands() bool {
@@ -338,15 +497,23 @@ func startRelayListener(srv *http.Server, cfg relayConfig, useTLS bool, errCh ch
 	errCh <- srv.ListenAndServe()
 }
 
+var exitProcess = os.Exit
+
 func main() {
 	if handleSubcommands() {
 		return
 	}
-	cfg := parseRelayFlags()
+	cfg, err := parseRelayArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hostgrid-relay config error: %v\n", err)
+		exitProcess(2)
+		return
+	}
 	srv, useTLS, err := buildServer(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hostgrid-relay config error: %v\n", err)
-		os.Exit(2)
+		exitProcess(2)
+		return
 	}
 	serveRelayGracefully(srv, cfg, useTLS)
 }

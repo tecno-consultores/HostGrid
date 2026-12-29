@@ -14,7 +14,7 @@ from urllib.parse import ParseResult, urlparse, urlunparse
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import delete, desc, func, select
+from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -35,6 +35,7 @@ from app.services.worm import append_audit_log
 
 ALERT_WEBHOOK_VAULT_PURPOSE = "alert_webhook_secret"
 _OUTBOX_BACKOFF_SECONDS: tuple[int, ...] = (5, 30, 120, 600, 1800)
+_OUTBOX_LEASE_SECONDS = 120
 
 
 def _is_ip_blocked(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -94,6 +95,18 @@ def _ensure_hostname_allowed(host: str, *, allow_private: bool) -> None:
         )
 
 
+def _validate_port(parsed: ParseResult) -> None:
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise DomainError(
+            status_code=422,
+            title="Invalid Webhook URL",
+            detail="Webhook target_url contains an invalid port.",
+            error_type="urn:hostgrid:error:webhook_ssrf_blocked",
+        ) from exc
+
+
 def validate_webhook_target_url(target_url: str, *, settings: Settings) -> str:
     """Validate scheme, absence of embedded credentials, and SSRF IP/hostname safety."""
     cleaned = target_url.strip()
@@ -106,6 +119,7 @@ def validate_webhook_target_url(target_url: str, *, settings: Settings) -> str:
             detail="Webhook target_url must not contain embedded credentials.",
             error_type="urn:hostgrid:error:webhook_ssrf_blocked",
         )
+    _validate_port(parsed)
     _ensure_hostname_allowed(
         parsed.hostname or "",
         allow_private=settings.hostgrid_allow_private_webhooks,
@@ -428,7 +442,7 @@ async def _post_signed_payload(
         headers["Host"] = host_header
     extensions: dict[str, Any] = {}
     if sni_hostname and request_url.startswith("https://"):
-        extensions["sni_hostname"] = sni_hostname.encode("ascii")
+        extensions["sni_hostname"] = sni_hostname.encode("idna")
     try:
         async with httpx.AsyncClient(
             timeout=timeout_sec,
@@ -484,6 +498,7 @@ async def _deliver_one(
     payload: dict[str, Any],
     transport: httpx.AsyncBaseTransport | None,
     metrics: MetricsRegistry | None,
+    commit: bool = True,
 ) -> AlertDeliveryResponse:
     ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     envelope = {"event": event_type, "timestamp": ts, "data": payload}
@@ -525,7 +540,10 @@ async def _deliver_one(
     session.add(delivery)
     if metrics is not None:
         metrics.inc_webhook_delivery(status)
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return _serialize_delivery(delivery)
 
 
@@ -581,24 +599,85 @@ def _apply_outbox_attempt_outcome(
     item.next_attempt_at = now + _compute_next_backoff(item.attempts)
 
 
-async def _load_due_outbox_items(
+async def _load_webhooks_map(
+    session: AsyncSession,
+    items: list[WebhookOutbox],
+) -> dict[UUID, AlertWebhook]:
+    wh_ids = {item.webhook_id for item in items}
+    wh_rows = (
+        await session.execute(select(AlertWebhook).where(AlertWebhook.id.in_(wh_ids)))
+    ).scalars().all()
+    return {row.id: row for row in wh_rows}
+
+
+async def _claim_due_outbox_items(
     session: AsyncSession,
     *,
     now: datetime,
     limit: int,
-) -> list[WebhookOutbox]:
+) -> tuple[list[WebhookOutbox], dict[UUID, AlertWebhook]]:
+    stale_cutoff = now - timedelta(seconds=_OUTBOX_LEASE_SECONDS)
+    due_cond = and_(
+        WebhookOutbox.status.in_(("pending", "retrying")),
+        WebhookOutbox.next_attempt_at <= now,
+    )
+    stale_cond = and_(
+        WebhookOutbox.status == "in_progress",
+        WebhookOutbox.updated_at <= stale_cutoff,
+    )
     stmt = (
         select(WebhookOutbox)
-        .where(
-            WebhookOutbox.status.in_(("pending", "retrying")),
-            WebhookOutbox.next_attempt_at <= now,
-        )
+        .where(or_(due_cond, stale_cond))
         .order_by(WebhookOutbox.next_attempt_at.asc(), WebhookOutbox.created_at.asc())
         .limit(limit)
     )
     if session.get_bind().dialect.name == "postgresql":
         stmt = stmt.with_for_update(skip_locked=True)
-    return list((await session.execute(stmt)).scalars().all())
+    items = list((await session.execute(stmt)).scalars().all())
+    if not items:
+        return [], {}
+    for item in items:
+        item.status = "in_progress"
+        item.updated_at = now
+    wh_map = await _load_webhooks_map(session, items)
+    await session.commit()
+    return items, wh_map
+
+
+async def _process_claimed_outbox_item(
+    session: AsyncSession,
+    *,
+    item: WebhookOutbox,
+    webhook: AlertWebhook | None,
+    vault: VaultCryptoEnvelope,
+    settings: Settings,
+    transport: httpx.AsyncBaseTransport | None,
+    metrics: MetricsRegistry | None,
+) -> None:
+    if webhook is None or not webhook.is_active:
+        item.status = "dead_letter"
+        item.last_error = "Webhook deleted or inactive."
+        item.updated_at = utc_now()
+        await session.commit()
+        return
+    receipt = await _deliver_one(
+        session,
+        webhook=webhook,
+        vault=vault,
+        settings=settings,
+        event_type=item.event_type,
+        payload=item.payload_json,
+        transport=transport,
+        metrics=metrics,
+        commit=False,
+    )
+    _apply_outbox_attempt_outcome(
+        item,
+        status=receipt.status,
+        error_detail=receipt.error_detail,
+        now=utc_now(),
+    )
+    await session.commit()
 
 
 async def process_due_webhook_outbox(
@@ -609,45 +688,22 @@ async def process_due_webhook_outbox(
     transport: httpx.AsyncBaseTransport | None = None,
     metrics: MetricsRegistry | None = None,
 ) -> int:
-    """Process due webhook outbox entries with exponential backoff and DLQ transition."""
-    now = utc_now()
-    items = await _load_due_outbox_items(session, now=now, limit=limit)
+    """Claim due webhook outbox entries atomically, deliver outside DB lock, and persist outcome."""
+    items, wh_map = await _claim_due_outbox_items(session, now=utc_now(), limit=limit)
     if not items:
         return 0
     vault = VaultCryptoEnvelope.from_settings(settings)
-    wh_ids = {item.webhook_id for item in items}
-    wh_rows = (
-        await session.execute(select(AlertWebhook).where(AlertWebhook.id.in_(wh_ids)))
-    ).scalars().all()
-    wh_map = {row.id: row for row in wh_rows}
-    processed = 0
     for item in items:
-        wh = wh_map.get(item.webhook_id)
-        if wh is None or not wh.is_active:
-            item.status = "dead_letter"
-            item.last_error = "Webhook deleted or inactive."
-            item.updated_at = utc_now()
-            processed += 1
-            continue
-        receipt = await _deliver_one(
+        await _process_claimed_outbox_item(
             session,
-            webhook=wh,
+            item=item,
+            webhook=wh_map.get(item.webhook_id),
             vault=vault,
             settings=settings,
-            event_type=item.event_type,
-            payload=item.payload_json,
             transport=transport,
             metrics=metrics,
         )
-        _apply_outbox_attempt_outcome(
-            item,
-            status=receipt.status,
-            error_detail=receipt.error_detail,
-            now=utc_now(),
-        )
-        processed += 1
-    await session.commit()
-    return processed
+    return len(items)
 
 
 async def dispatch_alert_event(

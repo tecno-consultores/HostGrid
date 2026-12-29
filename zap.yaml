@@ -44,3 +44,10 @@ jobs:
       reportDir: /reports
       reportFile: zap-report.html
       reportTitle: HostGrid OWASP ZAP OpenAPI Baseline Report
+  - type: exitStatus
+    parameters:
+      errorLevel: "High"
+      warnLevel: "Medium"
+      okExitValue: 0
+      errorExitValue: 1
+      warnExitValue: 0

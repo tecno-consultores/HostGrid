@@ -424,18 +424,48 @@ func (e *Executor) Apply(ctx context.Context, req PatchRequest) (ExecutionStatus
 	return e.executeLiveMutation(ctx, req, report)
 }
 
+type targetAwareSafeModeGuard interface {
+	CapturePrePatchForTargets(ctx context.Context, planID string, targetPackages []string) (PrePatchSnapshot, error)
+}
+
+func (e *Executor) capturePrePatchForRequest(ctx context.Context, req PatchRequest) (PrePatchSnapshot, error) {
+	if aware, ok := e.Guard.(targetAwareSafeModeGuard); ok {
+		return aware.CapturePrePatchForTargets(ctx, req.PlanID, req.Packages)
+	}
+	return e.Guard.CapturePrePatch(ctx, req.PlanID)
+}
+
+func applyPrePatchRollbackCoverage(report *DryRunReport, coverage RollbackCoverage) {
+	if coverage == "" {
+		return
+	}
+	report.RollbackCoverage = coverage
+	report.Warnings = filterRollbackCoverageWarnings(report.Warnings)
+	if coverage != RollbackCoverageFullOffline {
+		report.Warnings = append(report.Warnings, "rollback_coverage="+string(coverage))
+	}
+}
+
+func filterRollbackCoverageWarnings(warnings []string) []string {
+	var filtered []string
+	for _, w := range warnings {
+		if !strings.HasPrefix(w, "rollback_coverage=") {
+			filtered = append(filtered, w)
+		}
+	}
+	return filtered
+}
+
 func (e *Executor) executeLiveMutation(
 	ctx context.Context,
 	req PatchRequest,
 	report DryRunReport,
 ) (ExecutionStatus, DryRunReport, error) {
-	if nativeGuard, ok := e.Guard.(*NativeSafeModeGuard); ok {
-		nativeGuard.TargetPackages = req.Packages
-	}
-	pre, err := e.Guard.CapturePrePatch(ctx, req.PlanID)
+	pre, err := e.capturePrePatchForRequest(ctx, req)
 	if err != nil {
 		return StatusFailedHealthCheck, report, fmt.Errorf("capture pre-patch baseline: %w", err)
 	}
+	applyPrePatchRollbackCoverage(&report, pre.RollbackCoverage)
 	if applyErr := e.Applier.ApplyPackages(ctx, req); applyErr != nil {
 		return e.handleMutationFailure(ctx, pre, req.SafeMode, report, applyErr)
 	}

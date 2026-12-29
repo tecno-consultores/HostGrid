@@ -89,6 +89,44 @@ func checkStaticRepoPolicy(rootDir string, sources []string) (RepoCheckResult, b
 	return RepoCheckResult{}, false
 }
 
+const maxRepoCheckDetailRunes = 255
+
+func cLocaleEnv() []string {
+	return []string{"LC_ALL=C"}
+}
+
+func aptNonInteractiveEnv() []string {
+	return []string{"DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"}
+}
+
+func sanitizeSingleLineDetail(raw string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		writeCleanDetailRune(&b, r)
+	}
+	return capDetailRunes(strings.Join(strings.Fields(b.String()), " "), maxRunes)
+}
+
+func writeCleanDetailRune(b *strings.Builder, r rune) {
+	if r < 0x20 || r == 0x7f {
+		b.WriteByte(' ')
+		return
+	}
+	b.WriteRune(r)
+}
+
+func capDetailRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return s
+}
+
 func (v *NativeRepoVerifier) runLiveRepoMetadataCheck(
 	ctx context.Context,
 	env probe.Env,
@@ -99,9 +137,10 @@ func (v *NativeRepoVerifier) runLiveRepoMetadataCheck(
 		return makeRepoResult(false, true, sources, "no_supported_package_manager")
 	}
 	checkBin, checkArgs := buildRepoCheckCommand(env, pm, binPath)
-	out, err := resolveRunner(v.Run)(ctx, nil, checkBin, checkArgs...)
+	out, err := resolveRunner(v.Run)(ctx, cLocaleEnv(), checkBin, checkArgs...)
 	if err != nil {
-		return makeRepoResult(false, true, sources, "repo_metadata_check_failed: "+strings.TrimSpace(string(out)))
+		detail := sanitizeSingleLineDetail("repo_metadata_check_failed: "+string(out), maxRepoCheckDetailRunes)
+		return makeRepoResult(false, true, sources, detail)
 	}
 	return makeRepoResult(true, true, sources, "repo_metadata_and_gpg_verified")
 }
@@ -111,7 +150,7 @@ func makeRepoResult(accessible, signedOK bool, sources []string, detail string) 
 		Accessible:        accessible,
 		SignedMetadataOK:  signedOK,
 		ConfiguredSources: sources,
-		Detail:            detail,
+		Detail:            sanitizeSingleLineDetail(detail, maxRepoCheckDetailRunes),
 		CheckedAt:         time.Now().UTC(),
 	}
 }
@@ -211,19 +250,19 @@ type pmArgsBuilder func([]string) ([]string, []string)
 var dryRunArgBuilders = map[PackageManager]pmArgsBuilder{
 	PackageManagerAPT: func(pkgs []string) ([]string, []string) {
 		return append([]string{"-s", "-o", "Debug::NoLocking=1", "install", "--only-upgrade", "--"}, pkgs...),
-			[]string{"DEBIAN_FRONTEND=noninteractive"}
+			aptNonInteractiveEnv()
 	},
 	PackageManagerDNF: func(pkgs []string) ([]string, []string) {
-		return append([]string{"--assumeno", "upgrade", "--"}, pkgs...), nil
+		return append([]string{"--assumeno", "upgrade", "--"}, pkgs...), cLocaleEnv()
 	},
 	PackageManagerYUM: func(pkgs []string) ([]string, []string) {
-		return append([]string{"--assumeno", "upgrade", "--"}, pkgs...), nil
+		return append([]string{"--assumeno", "upgrade", "--"}, pkgs...), cLocaleEnv()
 	},
 	PackageManagerZypper: func(pkgs []string) ([]string, []string) {
-		return zypperDryRunArgs(pkgs), nil
+		return zypperDryRunArgs(pkgs), cLocaleEnv()
 	},
 	PackageManagerAPK: func(pkgs []string) ([]string, []string) {
-		return append([]string{"upgrade", "--simulate", "--"}, pkgs...), nil
+		return append([]string{"upgrade", "--simulate", "--"}, pkgs...), cLocaleEnv()
 	},
 }
 
@@ -321,20 +360,24 @@ func (a *NativePackageApplier) ApplyPackages(ctx context.Context, req PatchReque
 
 var applyArgBuilders = map[PackageManager]pmArgsBuilder{
 	PackageManagerAPT: func(pkgs []string) ([]string, []string) {
-		return append([]string{"-y", "install", "--only-upgrade", "--"}, pkgs...),
-			[]string{"DEBIAN_FRONTEND=noninteractive"}
+		return append([]string{
+			"-y",
+			"-o", "Dpkg::Options::=--force-confdef",
+			"-o", "Dpkg::Options::=--force-confold",
+			"install", "--only-upgrade", "--",
+		}, pkgs...), aptNonInteractiveEnv()
 	},
 	PackageManagerDNF: func(pkgs []string) ([]string, []string) {
-		return append([]string{"-y", "upgrade", "--"}, pkgs...), nil
+		return append([]string{"-y", "upgrade", "--"}, pkgs...), cLocaleEnv()
 	},
 	PackageManagerYUM: func(pkgs []string) ([]string, []string) {
-		return append([]string{"-y", "upgrade", "--"}, pkgs...), nil
+		return append([]string{"-y", "upgrade", "--"}, pkgs...), cLocaleEnv()
 	},
 	PackageManagerZypper: func(pkgs []string) ([]string, []string) {
-		return zypperApplyArgs(pkgs), nil
+		return zypperApplyArgs(pkgs), cLocaleEnv()
 	},
 	PackageManagerAPK: func(pkgs []string) ([]string, []string) {
-		return append([]string{"upgrade", "--"}, pkgs...), nil
+		return append([]string{"upgrade", "--"}, pkgs...), cLocaleEnv()
 	},
 }
 
@@ -391,6 +434,15 @@ func collectRunningServiceNames(ctx context.Context, env probe.Env, initSystem s
 
 // CapturePrePatch records kernel, live running services, installed versions, and offline rollback cache.
 func (g *NativeSafeModeGuard) CapturePrePatch(ctx context.Context, planID string) (PrePatchSnapshot, error) {
+	return g.CapturePrePatchForTargets(ctx, planID, g.TargetPackages)
+}
+
+// CapturePrePatchForTargets records baseline and offline rollback cache for explicit targets without mutating g.
+func (g *NativeSafeModeGuard) CapturePrePatchForTargets(
+	ctx context.Context,
+	planID string,
+	targetPackages []string,
+) (PrePatchSnapshot, error) {
 	env := normalizeProbeEnv(g.Env)
 	probeRes := probe.Run(env)
 	active := collectRunningServiceNames(ctx, env, probeRes.InitSystem)
@@ -398,7 +450,7 @@ func (g *NativeSafeModeGuard) CapturePrePatch(ctx context.Context, planID string
 	if versions == nil {
 		versions = map[string]string{}
 	}
-	coverage := g.persistOfflineCache(ctx, env, planID, versions)
+	coverage := g.persistOfflineCache(ctx, env, planID, versions, targetPackages)
 	return PrePatchSnapshot{
 		PlanID:           planID,
 		CapturedAt:       time.Now().UTC(),
@@ -414,13 +466,14 @@ func (g *NativeSafeModeGuard) persistOfflineCache(
 	env probe.Env,
 	planID string,
 	versions map[string]string,
+	targetPackages []string,
 ) RollbackCoverage {
 	if !validPlanIDRe.MatchString(planID) {
 		return RollbackCoverageOnlineOnly
 	}
 	pm, _ := DetectPackageManager(env)
 	manifest, err := SaveRollbackCacheWithPrefetch(
-		ctx, env, g.Run, g.RollbackCacheDir, planID, pm, versions, g.TargetPackages,
+		ctx, env, g.Run, g.RollbackCacheDir, planID, pm, versions, targetPackages,
 	)
 	if err != nil {
 		return RollbackCoverageOnlineOnly
@@ -601,20 +654,24 @@ func formatRollbackSpec(pm PackageManager, pkg, ver string) (string, error) {
 
 var rollbackArgBuilders = map[PackageManager]pmArgsBuilder{
 	PackageManagerAPT: func(specs []string) ([]string, []string) {
-		return append([]string{"-y", "--allow-downgrades", "install", "--"}, specs...),
-			[]string{"DEBIAN_FRONTEND=noninteractive"}
+		return append([]string{
+			"-y",
+			"-o", "Dpkg::Options::=--force-confdef",
+			"-o", "Dpkg::Options::=--force-confold",
+			"--allow-downgrades", "install", "--",
+		}, specs...), aptNonInteractiveEnv()
 	},
 	PackageManagerDNF: func(specs []string) ([]string, []string) {
-		return append([]string{"-y", "downgrade", "--"}, specs...), nil
+		return append([]string{"-y", "downgrade", "--"}, specs...), cLocaleEnv()
 	},
 	PackageManagerYUM: func(specs []string) ([]string, []string) {
-		return append([]string{"-y", "downgrade", "--"}, specs...), nil
+		return append([]string{"-y", "downgrade", "--"}, specs...), cLocaleEnv()
 	},
 	PackageManagerZypper: func(specs []string) ([]string, []string) {
-		return zypperRollbackArgs(specs), nil
+		return zypperRollbackArgs(specs), cLocaleEnv()
 	},
 	PackageManagerAPK: func(specs []string) ([]string, []string) {
-		return append([]string{"add", "--"}, specs...), nil
+		return append([]string{"add", "--"}, specs...), cLocaleEnv()
 	},
 }
 
@@ -627,20 +684,19 @@ func buildRollbackArgs(pm PackageManager, specs []string) ([]string, []string) {
 
 var removeArgBuilders = map[PackageManager]pmArgsBuilder{
 	PackageManagerAPT: func(pkgs []string) ([]string, []string) {
-		return append([]string{"-y", "remove", "--"}, pkgs...),
-			[]string{"DEBIAN_FRONTEND=noninteractive"}
+		return append([]string{"-y", "remove", "--"}, pkgs...), aptNonInteractiveEnv()
 	},
 	PackageManagerDNF: func(pkgs []string) ([]string, []string) {
-		return append([]string{"-y", "remove", "--"}, pkgs...), nil
+		return append([]string{"-y", "remove", "--"}, pkgs...), cLocaleEnv()
 	},
 	PackageManagerYUM: func(pkgs []string) ([]string, []string) {
-		return append([]string{"-y", "remove", "--"}, pkgs...), nil
+		return append([]string{"-y", "remove", "--"}, pkgs...), cLocaleEnv()
 	},
 	PackageManagerZypper: func(pkgs []string) ([]string, []string) {
-		return zypperRemoveArgs(pkgs), nil
+		return zypperRemoveArgs(pkgs), cLocaleEnv()
 	},
 	PackageManagerAPK: func(pkgs []string) ([]string, []string) {
-		return append([]string{"del", "--"}, pkgs...), nil
+		return append([]string{"del", "--"}, pkgs...), cLocaleEnv()
 	},
 }
 

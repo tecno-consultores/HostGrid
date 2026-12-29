@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -241,5 +241,81 @@ describe("CveSearchPage", () => {
     expect(await screen.findByText(/Cola de jobs llena/i)).toBeInTheDocument();
     intervalSpy.mockRestore();
     window.setInterval = origSetInterval;
+
+    // Cover remaining ApiError/non-ApiError branches, empty form guards, null EOL fields, and exposed without port list
+    const searchForm = screen.getByRole("button", { name: /Buscar en flota/i }).closest("form")!;
+    await user.clear(searchInput);
+    fireEvent.submit(searchForm);
+
+    await user.clear(feedBox);
+    fireEvent.submit(screen.getByRole("button", { name: /Importar Feed Offline/i }).closest("form")!);
+
+    await user.clear(eolBox);
+    fireEvent.submit(screen.getByRole("button", { name: /Importar Catálogo EOL/i }).closest("form")!);
+
+    vi.spyOn(hostGridApi, "listEolCatalog")
+      .mockRejectedValueOnce(new ApiError(500, "EOL API fail"))
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: "eol-null",
+            os_family: "alpine",
+            os_version: "3.19",
+            codename: null,
+            release_date: null,
+            standard_eol_date: "2025-11-01",
+            extended_eol_date: null,
+            notes: null,
+            computed_status: "eol",
+          },
+        ],
+        total: 1,
+        limit: 25,
+        offset: 0,
+      });
+    await user.selectOptions(screen.getByLabelText(/Filtrar por familia/i), "alpine");
+    expect(await screen.findByText(/EOL API fail/i)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText(/Filtrar por familia/i), "ubuntu");
+    expect(await screen.findByText(/alpine 3\.19/i)).toBeInTheDocument();
+
+    vi.spyOn(hostGridApi, "reevaluateFleetEol").mockRejectedValueOnce(new ApiError(500, "Reeval EOL API"));
+    await user.click(screen.getByRole("button", { name: /Re-evaluar EOL de Flota/i }));
+    expect(await screen.findByText(/Reeval EOL API/i)).toBeInTheDocument();
+
+    vi.spyOn(hostGridApi, "rescanFleetCves").mockRejectedValueOnce(new ApiError(500, "Rescan API fail"));
+    await user.click(screen.getByRole("button", { name: /Re-escanear Flota/i }));
+    expect(await screen.findByText(/Rescan API fail/i)).toBeInTheDocument();
+
+    vi.spyOn(hostGridApi, "rescanFleetCvesAsync").mockRejectedValueOnce(new Error("raw async err"));
+    await user.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+    expect(await screen.findByText(/Error encolando re-escaneo asíncrono/i)).toBeInTheDocument();
+
+    vi.spyOn(hostGridApi, "getOpsJob").mockRejectedValueOnce(new ApiError(500, "Job API fail"));
+    await user.click(screen.getByRole("button", { name: /Refrescar estado/i }));
+    expect(await screen.findByText(/Job API fail/i)).toBeInTheDocument();
+
+    vi.spyOn(hostGridApi, "searchCves").mockResolvedValueOnce({
+      query: "CVE-2026-9",
+      total: 1,
+      items: [
+        {
+          host_id: "h9",
+          hostname: "srv-exposed",
+          os: "Debian 12",
+          eol_status: "supported",
+          cve_id: "CVE-2026-9",
+          package_name: "curl",
+          installed_version: "7.88.1",
+          fixed_version: "7.88.2",
+          effective_severity: "critical",
+          exposed_network: true,
+          exposed_ports: [],
+          last_snapshot_at: "2026-12-04T20:00:00.000Z",
+        },
+      ],
+    });
+    await user.type(searchInput, "CVE-2026-9");
+    await user.click(screen.getByRole("button", { name: /Buscar en flota/i }));
+    expect(await screen.findByText(/▲ Expuesto/i)).toBeInTheDocument();
   });
 });

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -45,6 +46,8 @@ const (
 	MaxToolArchiveBytes      int64 = 50 * 1024 * 1024
 	MaxToolUncompressedBytes int64 = 100 * 1024 * 1024
 	maxLynisReportBytes      int64 = 16 * 1024 * 1024
+	maxIntegrityFileBytes    int64 = 2 * 1024 * 1024
+	maxTarEntries                  = 2000
 	integrityMarkerFile            = ".hostgrid-sha256"
 	binIntegrityMarkerFile         = ".hostgrid-bin-sha256"
 )
@@ -130,21 +133,91 @@ func computeFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func verifyInstalledBinaryIntegrity(dir, toolName string) bool {
+func isIntegrityMarkerName(relSlash string) bool {
+	return relSlash == integrityMarkerFile || relSlash == binIntegrityMarkerFile
+}
+
+func collectBundleRegularFiles(dir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		return visitBundleIntegrityEntry(dir, path, d, walkErr, &files)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, errors.New("tool bundle contains no regular files")
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func visitBundleIntegrityEntry(dir, path string, d os.DirEntry, walkErr error, files *[]string) error {
+	if walkErr != nil {
+		return walkErr
+	}
+	if d.IsDir() {
+		return nil
+	}
+	if !d.Type().IsRegular() {
+		return fmt.Errorf("non-regular file %q in verified tool bundle", path)
+	}
+	return appendBundleRelativeFile(dir, path, files)
+}
+
+func appendBundleRelativeFile(dir, path string, files *[]string) error {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return err
+	}
+	slashRel := filepath.ToSlash(rel)
+	if !isIntegrityMarkerName(slashRel) {
+		*files = append(*files, slashRel)
+	}
+	return nil
+}
+
+func computeBundleIntegrityManifest(dir string) (string, error) {
+	files, err := collectBundleRegularFiles(dir)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for _, rel := range files {
+		fileHash, hashErr := computeFileSHA256(filepath.Join(dir, filepath.FromSlash(rel)))
+		if hashErr != nil {
+			return "", hashErr
+		}
+		b.WriteString(strings.ToLower(fileHash))
+		b.WriteString("  ")
+		b.WriteString(rel)
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}
+
+func ensureRegularToolBinary(dir, toolName string) error {
 	binPath := filepath.Join(dir, toolName)
-	info, err := os.Stat(binPath)
-	if err != nil || info.IsDir() {
+	info, err := os.Lstat(binPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("extracted tool binary %s missing or non-regular", toolName)
+	}
+	return nil
+}
+
+func verifyInstalledBinaryIntegrity(dir, toolName string) bool {
+	if err := ensureRegularToolBinary(dir, toolName); err != nil {
 		return false
 	}
-	expectedRaw, err := os.ReadFile(filepath.Join(dir, binIntegrityMarkerFile)) // #nosec G304 -- marker inside validated toolsDir
+	expectedRaw, err := readLimitedTextFile(filepath.Join(dir, binIntegrityMarkerFile), maxIntegrityFileBytes)
 	if err != nil {
 		return false
 	}
-	actualHash, err := computeFileSHA256(binPath)
+	actualManifest, err := computeBundleIntegrityManifest(dir)
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(string(expectedRaw)), actualHash)
+	return expectedRaw == actualManifest
 }
 
 // ResolveCachedBundle verifies manifest Ed25519 signature, archive marker, and live binary SHA-256.
@@ -255,11 +328,14 @@ func populateStagingDir(stagingDir, toolName, archivePath, archiveHash string) e
 }
 
 func writeBinaryIntegrityMarker(stagingDir, toolName string) error {
-	binHash, err := computeFileSHA256(filepath.Join(stagingDir, toolName))
-	if err != nil {
-		return fmt.Errorf("hash extracted tool binary %s: %w", toolName, err)
+	if err := ensureRegularToolBinary(stagingDir, toolName); err != nil {
+		return err
 	}
-	return os.WriteFile(filepath.Join(stagingDir, binIntegrityMarkerFile), []byte(strings.ToLower(binHash)+"\n"), 0o600)
+	manifest, err := computeBundleIntegrityManifest(stagingDir)
+	if err != nil {
+		return fmt.Errorf("hash extracted tool bundle %s: %w", toolName, err)
+	}
+	return os.WriteFile(filepath.Join(stagingDir, binIntegrityMarkerFile), []byte(manifest), 0o600)
 }
 
 func atomicReplaceDir(stagingDir, finalDir string) error {
@@ -299,18 +375,32 @@ func safeExtractTarGz(archivePath, destDir string) error {
 
 func extractTarStream(tr *tar.Reader, absDest string) error {
 	var totalBytes int64
-	for {
+	for entries := 1; ; entries++ {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("read tar entry: %w", err)
-		}
-		if err := extractSingleTarEntry(tr, hdr, absDest, &totalBytes); err != nil {
+		if err := checkAndExtractTarEntry(tr, hdr, err, entries, absDest, &totalBytes); err != nil {
 			return err
 		}
 	}
+}
+
+func checkAndExtractTarEntry(
+	tr *tar.Reader,
+	hdr *tar.Header,
+	readErr error,
+	entries int,
+	absDest string,
+	totalBytes *int64,
+) error {
+	if readErr != nil {
+		return fmt.Errorf("read tar entry: %w", readErr)
+	}
+	if entries > maxTarEntries {
+		return fmt.Errorf("tool archive exceeded maximum entry count (%d)", maxTarEntries)
+	}
+	return extractSingleTarEntry(tr, hdr, absDest, totalBytes)
 }
 
 func extractSingleTarEntry(tr *tar.Reader, hdr *tar.Header, absDest string, totalBytes *int64) error {
@@ -504,6 +594,9 @@ func executeLynisInTempDir(ctx context.Context, absDir, lynisBin string) (LynisP
 	)
 	cmd.Dir = absDir
 	runErr := cmd.Run()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return LynisPayload{Executed: false}, fmt.Errorf("lynis execution canceled: %w", ctxErr)
+	}
 	reportStr, readErr := readLimitedTextFile(reportFile, maxLynisReportBytes)
 	if readErr != nil {
 		return LynisPayload{Executed: false}, fmt.Errorf("lynis execution failed (%v) and report unreadable (%w)", runErr, readErr)

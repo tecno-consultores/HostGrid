@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 
 from app.core.errors import DomainError
-from app.core.rbac import ActorContext, Role
+from app.core.rbac import ActorContext, Role, require_agent_host
+from app.db.models import PatchPlan
+from app.schemas.patching import AgentPatchJobResultRequest, PatchPlanResponse
 from app.services.patching import (
     ApprovalDecision,
     CanaryPolicy,
@@ -22,6 +25,15 @@ from app.services.patching import (
     should_trigger_rollback,
     validate_maker_checker_decision,
     validate_status_transition,
+)
+from app.services.patching.service import (
+    _build_apply_job,
+    _build_dry_run_job,
+    _cached_plan_fingerprint,
+    _record_agent_dry_run_outcome,
+    _safe_mode_from_meta,
+    _strict_bool_fail_safe,
+    _strict_bool_true,
 )
 
 
@@ -515,3 +527,123 @@ def test_safe_mode_rejects_negative_counts() -> None:
         error_type="urn:hostgrid:error:invalid_safe_mode_threshold",
         detail_substr="max_failed_hosts cannot be negative.",
     )
+
+
+def _make_stub_plan(
+    host_ids: list[UUID],
+    meta: dict[str, Any],
+    status: str = PatchPlanStatus.DRY_RUN_READY.value,
+) -> PatchPlan:
+    return PatchPlan(
+        id=uuid4(),
+        title="SEC-12 Strict Bool Plan",
+        target_host_ids_json=[str(hid) for hid in host_ids],
+        packages_json=["openssl"],
+        canary_percent=100,
+        status=status,
+        dry_run_report_json=meta,
+        created_by=uuid4(),
+    )
+
+
+def test_sec12_strict_bool_policy_coercion_keeps_safe_mode_enabled() -> None:
+    """SEC-12: None, 0, '', and 'false' in policy JSON must NEVER disable Safe Mode/rollback."""
+    h1 = uuid4()
+    for bad_val in (None, 0, "", "false"):
+        meta: dict[str, Any] = {
+            "policy": {
+                "safe_mode_enabled": bad_val,
+                "rollback_on_unreachable": bad_val,
+                "max_failed_hosts": 0,
+            },
+            "waves": [{"wave_number": 1, "is_canary": True, "host_ids": [str(h1)]}],
+            "active_wave_number": 1,
+            "dry_run_outcomes_by_host": {},
+            "wave_host_results": {},
+        }
+        threshold = _safe_mode_from_meta(meta)
+        assert threshold.enabled is True
+        assert threshold.rollback_on_unreachable is True
+
+        plan = _make_stub_plan([h1], meta)
+        dry_job = _build_dry_run_job(plan, meta, str(h1))
+        apply_job = _build_apply_job(plan, meta, str(h1))
+        assert dry_job is not None and dry_job.safe_mode_enabled is True
+        assert dry_job.rollback_on_failure is True
+        assert apply_job is not None and apply_job.safe_mode_enabled is True
+        assert apply_job.rollback_on_failure is True
+
+        resp = PatchPlanResponse(
+            id=plan.id,
+            title=plan.title,
+            target_host_ids=[h1],
+            packages=["openssl"],
+            canary_percent=100,
+            status=plan.status,
+            created_by=plan.created_by,
+            created_by_username="op",
+            created_at="2026-01-01T00:00:00Z",
+            updated_at="2026-01-01T00:00:00Z",
+            policy={"safe_mode_enabled": bad_val, "rollback_on_unreachable": bad_val},
+            precheck={},
+            waves=[],
+            active_wave_number=None,
+            dry_run_report={},
+            wave_reports=[],
+            approvals=[],
+        )
+        fp = _cached_plan_fingerprint(resp)
+        assert fp["safe_mode_enabled"] is True
+        assert fp["rollback_on_unreachable"] is True
+
+    assert _strict_bool_fail_safe(False) is False
+    assert _strict_bool_true(True) is True
+    assert _strict_bool_true("false") is False
+
+
+def test_sec12_strict_bool_dry_run_never_unlocks_approval_on_string_false() -> None:
+    """SEC-12: String 'false', None, 0, or '' in dry_run_outcomes_by_host never unlocks approval."""
+    h1, h2 = uuid4(), uuid4()
+    for bad_val in ("false", None, 0, ""):
+        meta: dict[str, Any] = {
+            "policy": {"safe_mode_enabled": True, "rollback_on_unreachable": True},
+            "dry_run_outcomes_by_host": {
+                str(h1): {
+                    "host_id": str(h1),
+                    "succeeded": bad_val,
+                    "repo_verified": "false",
+                    "planned_changes_count": 1,
+                    "warnings": [],
+                }
+            },
+        }
+        plan = _make_stub_plan([h1, h2], meta, status=PatchPlanStatus.DRY_RUN_READY.value)
+        payload = AgentPatchJobResultRequest(
+            mode="dry_run",
+            status="dry_run_only",
+            succeeded=True,
+            repo_verified=True,
+            planned_changes_count=1,
+        )
+        _action, details = _record_agent_dry_run_outcome(plan, h2, payload)
+        assert details["ready"] is False
+        assert plan.status == PatchPlanStatus.FAILED_DRY_RUN.value
+
+
+def test_require_agent_host_enforces_agent_identity_and_host_match() -> None:
+    """Verify require_agent_host permits matching agent and denies users or mismatched hosts."""
+    h1, h2 = uuid4(), uuid4()
+    good_agent = ActorContext(actor_id=None, username="agent-1", is_agent=True, host_id=h1)
+    require_agent_host(good_agent, h1)
+
+    human_actor = ActorContext(actor_id=uuid4(), username="admin", role=Role.ADMIN, host_id=h1)
+    with pytest.raises(DomainError) as exc_human:
+        require_agent_host(human_actor, h1)
+    assert exc_human.value.status_code == 403
+    assert exc_human.value.error_type == "urn:hostgrid:error:agent_host_mismatch"
+
+    wrong_host_agent = ActorContext(actor_id=None, username="agent-2", is_agent=True, host_id=h2)
+    with pytest.raises(DomainError) as exc_mismatch:
+        require_agent_host(wrong_host_agent, h1)
+    assert exc_mismatch.value.status_code == 403
+    assert exc_mismatch.value.detail == "Agent credential does not match the target host."

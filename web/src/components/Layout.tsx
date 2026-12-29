@@ -206,7 +206,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
           : `WORM ROTO (#${wormState.broken_at_seq_num})`;
 
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `inline-flex min-h-8 items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400 ${
+    `inline-flex min-h-8 pointer-coarse:min-h-[44px] items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400 ${
       isActive
         ? "bg-slate-800 text-sky-300 border border-slate-700"
         : "text-slate-300 hover:bg-slate-900 hover:text-slate-100 border border-transparent"
@@ -299,9 +299,9 @@ export function Layout({ children }: { readonly children: ReactNode }) {
                 </button>
                 <button
                   type="button"
-                  onClick={logout}
+                  onClick={() => void logout()}
                   aria-label="Cerrar sesión"
-                  className="inline-flex min-h-7 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                  className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 >
                   <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Salir</span>

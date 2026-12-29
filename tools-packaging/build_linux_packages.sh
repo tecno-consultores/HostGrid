@@ -89,11 +89,13 @@ write_service_prerm() {
     cat <<EOF > "$out_file"
 #!/bin/sh
 set -e
-if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl stop "${svc_name}.service" >/dev/null 2>&1 || true
-    systemctl disable "${svc_name}.service" >/dev/null 2>&1 || true
-elif [ -x "/etc/init.d/${svc_name}" ]; then
-    "/etc/init.d/${svc_name}" stop >/dev/null 2>&1 || true
+if [ "\${1:-}" = "remove" ] || [ "\${1:-}" = "deconfigure" ]; then
+    if [ -d "\${HOSTGRID_SYSTEMD_RUN_DIR:-/run/systemd/system}" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl stop "${svc_name}.service" >/dev/null 2>&1 || true
+        systemctl disable "${svc_name}.service" >/dev/null 2>&1 || true
+    elif [ -x "/etc/init.d/${svc_name}" ]; then
+        "/etc/init.d/${svc_name}" stop >/dev/null 2>&1 || true
+    fi
 fi
 EOF
 }
@@ -112,11 +114,22 @@ write_relay_postinst() {
     cat <<'EOF' > "$1"
 #!/bin/sh
 set -e
+if ! getent group hostgrid >/dev/null 2>&1; then
+    if command -v groupadd >/dev/null 2>&1; then
+        groupadd --system hostgrid
+    elif command -v addgroup >/dev/null 2>&1; then
+        addgroup --system hostgrid
+    fi
+fi
 if ! id -u hostgrid >/dev/null 2>&1; then
     if command -v useradd >/dev/null 2>&1; then
-        useradd --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
+        useradd --system -g hostgrid --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
     elif command -v adduser >/dev/null 2>&1; then
-        adduser --system --no-create-home --shell /sbin/nologin hostgrid
+        if getent group hostgrid >/dev/null 2>&1; then
+            adduser --system --ingroup hostgrid --no-create-home --shell /sbin/nologin hostgrid
+        else
+            adduser --system --group --no-create-home --shell /sbin/nologin hostgrid
+        fi
     fi
 fi
 mkdir -p /etc/hostgrid /var/cache/hostgrid-relay
@@ -238,11 +251,22 @@ install -D -m 0640 %{SOURCE2} %{buildroot}/etc/hostgrid/relay.env.example"
         files_block="/usr/local/bin/hostgrid-relay
 %config(noreplace) /etc/systemd/system/hostgrid-relay.service
 %config(noreplace) /etc/hostgrid/relay.env.example"
-        post_block="if ! id -u hostgrid >/dev/null 2>&1; then
+        post_block="if ! getent group hostgrid >/dev/null 2>&1; then
+    if command -v groupadd >/dev/null 2>&1; then
+        groupadd --system hostgrid
+    elif command -v addgroup >/dev/null 2>&1; then
+        addgroup --system hostgrid
+    fi
+fi
+if ! id -u hostgrid >/dev/null 2>&1; then
     if command -v useradd >/dev/null 2>&1; then
-        useradd --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
+        useradd --system -g hostgrid --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
     elif command -v adduser >/dev/null 2>&1; then
-        adduser --system --no-create-home --shell /sbin/nologin hostgrid
+        if getent group hostgrid >/dev/null 2>&1; then
+            adduser --system --ingroup hostgrid --no-create-home --shell /sbin/nologin hostgrid
+        else
+            adduser --system --group --no-create-home --shell /sbin/nologin hostgrid
+        fi
     fi
 fi
 mkdir -p /etc/hostgrid /var/cache/hostgrid-relay

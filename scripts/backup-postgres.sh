@@ -2,8 +2,9 @@
 # HostGrid PostgreSQL 17 Dockerized Backup Script with SHA-256 verification (POSIX sh).
 
 set -eu
+umask 0077
 
-PG_IMAGE="${PG_IMAGE:-postgres:17-alpine}"
+PG_IMAGE="${PG_IMAGE:-postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}"
 PG_CONTAINER="${PG_CONTAINER:-}"
 PG_URL="${PG_URL:-}"
 PG_USER="${PG_USER:-hostgrid}"
@@ -114,14 +115,14 @@ trap cleanup_tmp EXIT HUP INT TERM
 
 if [ -n "$PG_URL" ]; then
     if [ -n "$DOCKER_NETWORK" ]; then
-        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true \
             --network "$DOCKER_NETWORK" \
             -u "$(id -u):$(id -g)" \
             -e PG_URL \
             -v "$OUT_ABS:/backup" \
             "$PG_IMAGE" sh -c 'exec pg_dump "$PG_URL" -Fc --no-owner --no-acl -f "/backup/$1"' _ "${DUMP_NAME}.tmp"
     else
-        PG_URL="$PG_URL" docker run --rm --restart=no --init --security-opt=no-new-privileges:true \
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true \
             -u "$(id -u):$(id -g)" \
             -e PG_URL \
             -v "$OUT_ABS:/backup" \
@@ -138,7 +139,7 @@ fi
 
 mv "$TMP_DUMP" "$DUMP_PATH"
 chmod 0600 "$DUMP_PATH"
-docker run --rm --restart=no --init --security-opt=no-new-privileges:true --network none \
+docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true --network none \
     -u "$(id -u):$(id -g)" \
     -v "$OUT_ABS:/backup" \
     "$PG_IMAGE" sh -c 'cd /backup && sha256sum "$1" > "$1.sha256" && sha256sum -c "$1.sha256"' _ "$DUMP_NAME"

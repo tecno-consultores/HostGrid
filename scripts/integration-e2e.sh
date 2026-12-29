@@ -16,8 +16,8 @@ ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.21@sha256:bc21487101ae47172509130ee1092cc
 PY_IMAGE="${PY_IMAGE:-python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}"
 
 # Keep ephemeral E2E workspace strictly under /tmp for Zero-Footprint on the source repo.
-TMP_DIR="/tmp/hostgrid-e2e-$$"
-mkdir -p "$TMP_DIR" "$TMP_DIR/syslog" "$TMP_DIR/rollback" "$TMP_DIR/e2e-pm" "$TMP_DIR/e2e-init"
+TMP_DIR=$(mktemp -d /tmp/hostgrid-e2e.XXXXXX)
+mkdir -p "$TMP_DIR/syslog" "$TMP_DIR/rollback" "$TMP_DIR/e2e-pm" "$TMP_DIR/e2e-init"
 chmod 0700 "$TMP_DIR"
 
 cleanup() {
@@ -45,11 +45,7 @@ detect_arch() {
 ARCH=$(detect_arch)
 AGENT_BIN="$ROOT_DIR/dist/agent/hostgrid-agent-linux-$ARCH"
 if [ ! -x "$AGENT_BIN" ]; then
-    if command -v make >/dev/null 2>&1; then
-        make -C "$ROOT_DIR" build-agent
-    else
-        "$ROOT_DIR/scripts/make-in-docker.sh" build-agent
-    fi
+    make -C "$ROOT_DIR" build-agent
 fi
 
 PKI_DIR="$TMP_DIR/pki"
@@ -63,13 +59,14 @@ docker run --rm --restart=no --init --network none --security-opt=no-new-privile
     --out-dir "$PKI_DIR" --container-readable --force >/dev/null
 
 HOSTGRID_E2E_PG_PASSWORD=$(rand_hex 32)
+HOSTGRID_E2E_APP_DB_PASSWORD=$(rand_hex 32)
 HOSTGRID_E2E_JWT_SECRET=$(rand_hex 32)
 HOSTGRID_E2E_AUDIT_HMAC_KEY=$(rand_hex 32)
 HOSTGRID_E2E_ADMIN_PASSWORD=$(rand_hex 24)
 HOSTGRID_E2E_VAULT_KEYRING_JSON=$(docker run --rm --restart=no --network none --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" "$PY_IMAGE" python3 -c 'import base64, json, secrets; print(json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")}))')
 HOSTGRID_E2E_ED25519_PUB_B64=$(cat "$PKI_DIR/ed25519/bundle-signing.pub.b64")
 HOSTGRID_E2E_ED25519_PRIV_B64=$(cat "$PKI_DIR/ed25519/bundle-signing.priv.b64")
-export HOSTGRID_E2E_PG_PASSWORD HOSTGRID_E2E_JWT_SECRET HOSTGRID_E2E_AUDIT_HMAC_KEY HOSTGRID_E2E_ADMIN_PASSWORD
+export HOSTGRID_E2E_PG_PASSWORD HOSTGRID_E2E_APP_DB_PASSWORD HOSTGRID_E2E_JWT_SECRET HOSTGRID_E2E_AUDIT_HMAC_KEY HOSTGRID_E2E_ADMIN_PASSWORD
 export HOSTGRID_E2E_VAULT_KEYRING_JSON HOSTGRID_E2E_ED25519_PUB_B64 HOSTGRID_E2E_ED25519_PRIV_B64
 export HOSTGRID_E2E_PKI_DIR="$PKI_DIR"
 
@@ -156,9 +153,16 @@ HOSTGRID_E2E_SYSLOG_SIEM_URL="udp://${SYSLOG_CONTAINER}:5140"
 export HOSTGRID_SYSLOG_ADDRESS HOSTGRID_E2E_SYSLOG_SIEM_URL
 
 # Build services sequentially to prevent OOM/CPU spikes (QA-DOCKER-LOOP-01)
+docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build db-migrate
 docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build server
 docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build web
 docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build relay
+
+# Create compose networks/containers first and attach $SYSLOG_CONTAINER to $E2E_NET BEFORE
+# starting server so bootstrap WORM SIEM events resolve DNS and are never dropped.
+E2E_NET="${PROJECT_NAME}_e2e_edge"
+docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" -f "$SYSLOG_COMPOSE_FILE" up --no-start
+docker network connect "$E2E_NET" "$SYSLOG_CONTAINER"
 
 docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" -f "$SYSLOG_COMPOSE_FILE" up -d --wait --wait-timeout 60
 
@@ -171,8 +175,14 @@ for svc in server web relay; do
     fi
 done
 
-E2E_NET="${PROJECT_NAME}_e2e_edge"
-docker network connect "$E2E_NET" "$SYSLOG_CONTAINER"
+# Verify REQ-002 runtime least-privilege PostgreSQL role (`hostgrid_app`)
+DB_ROLE_CHECK_PY=$(printf 'import asyncio, os\nfrom sqlalchemy import text\nfrom app.db.base import create_engine_and_sessionmaker\nasync def main():\n    engine, _ = create_engine_and_sessionmaker(os.environ["DATABASE_URL"])\n    try:\n        async with engine.connect() as conn:\n            print((await conn.execute(text("SELECT current_user"))).scalar_one())\n    finally:\n        await engine.dispose()\nasyncio.run(main())\n')
+DB_RUNTIME_USER=$(docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T server /opt/venv/bin/python3 -c "$DB_ROLE_CHECK_PY" | tr -d '[:space:]')
+if [ "$DB_RUNTIME_USER" != "hostgrid_app" ]; then
+    printf 'Error: server runtime DB current_user is %s (expected hostgrid_app per REQ-002).\n' "$DB_RUNTIME_USER" >&2
+    exit 1
+fi
+
 SERVER_IMAGE=$(docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" images -q server | head -n 1)
 
 # Phase A: Security probes, admin login via Web->mTLS->Server->PG17, signed bundle registration, enrollment token

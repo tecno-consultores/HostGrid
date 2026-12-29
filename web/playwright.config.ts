@@ -21,7 +21,7 @@ export default defineConfig({
   projects: [
     {
       name: "chromium-core",
-      testMatch: /(fleet-host-detail|governance-patching|operations-telemetry-a11y)\.spec\.ts/,
+      testMatch: /(fleet-host-detail|governance-patching|operations-telemetry-a11y)\.spec\.ts|accessibility\.e2e\.ts/,
       use: {
         ...devices["Desktop Chrome"],
         launchOptions: {

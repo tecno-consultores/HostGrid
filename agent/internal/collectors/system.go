@@ -519,14 +519,38 @@ func hasUnsignedAptConfig(rootDir string) bool {
 	if fileMatchesLinePattern(filepath.Join(rootDir, "etc/apt/sources.list"), aptTrustedYesRe) {
 		return true
 	}
-	return dirHasMatchingFile(filepath.Join(rootDir, "etc/apt/sources.list.d"), isAptSourceFile, aptTrustedYesRe)
+	return hasUnsignedAptDir(filepath.Join(rootDir, "etc/apt/sources.list.d"))
 }
 
-func isAptSourceFile(e os.DirEntry) bool {
-	if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+func hasUnsignedAptDir(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return false
 	}
-	return strings.HasSuffix(e.Name(), ".list") || strings.HasSuffix(e.Name(), ".sources")
+	for _, e := range entries {
+		if isUnsignedAptDirEntry(dir, e) {
+			return true
+		}
+	}
+	return false
+}
+
+func isVisibleFile(e os.DirEntry) bool {
+	return !e.IsDir() && !strings.HasPrefix(e.Name(), ".")
+}
+
+func isUnsignedAptDirEntry(dir string, e os.DirEntry) bool {
+	if !isVisibleFile(e) {
+		return false
+	}
+	fullPath := filepath.Join(dir, e.Name())
+	if strings.HasSuffix(e.Name(), ".list") {
+		return fileMatchesLinePattern(fullPath, aptTrustedYesRe)
+	}
+	if strings.HasSuffix(e.Name(), ".sources") {
+		return fileHasUnsignedDeb822Stanza(fullPath)
+	}
+	return false
 }
 
 func hasUnsignedRPMGlobalConfig(rootDir string) bool {
@@ -544,7 +568,195 @@ func hasUnsignedRPMGlobalConfig(rootDir string) bool {
 }
 
 func hasUnsignedRepoDir(dir string) bool {
-	return dirHasMatchingFile(dir, isIniRepoEntry, rpmGPGCheckOffRe)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if isUnsignedIniRepoEntry(dir, e) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsignedIniRepoEntry(dir string, e os.DirEntry) bool {
+	return isIniRepoEntry(e) && fileHasUnsignedIniStanza(filepath.Join(dir, e.Name()))
+}
+
+func fileHasUnsignedIniStanza(path string) bool {
+	f, err := os.Open(path) // #nosec G304 -- reading local host .repo file under validated rootDir
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	return hasUnsignedIniStanza(io.LimitReader(f, maxRepoFileBytes))
+}
+
+type iniRepoStanza struct {
+	disabled   bool
+	gpgOff     bool
+	repoGPGOff bool
+}
+
+func (s *iniRepoStanza) isUnsignedActive() bool {
+	return !s.disabled && (s.gpgOff || s.repoGPGOff)
+}
+
+func (s *iniRepoStanza) reset() {
+	*s = iniRepoStanza{}
+}
+
+func isIniDisabledValue(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "0", "false", "no", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *iniRepoStanza) applyKeyValue(key, val string) {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "enabled":
+		s.disabled = isIniDisabledValue(val)
+	case "gpgcheck":
+		s.gpgOff = isIniDisabledValue(val)
+	case "repo_gpgcheck":
+		s.repoGPGOff = isIniDisabledValue(val)
+	}
+}
+
+func isIniSectionHeader(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")
+}
+
+func isIniCommentOrEmpty(trimmed string) bool {
+	return trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";")
+}
+
+func hasUnsignedIniStanza(r io.Reader) bool {
+	var stanza iniRepoStanza
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		if processIniRepoLine(&stanza, strings.TrimSpace(scanner.Text())) {
+			return true
+		}
+	}
+	return stanza.isUnsignedActive()
+}
+
+func processIniRepoLine(stanza *iniRepoStanza, trimmed string) bool {
+	if isIniCommentOrEmpty(trimmed) {
+		return false
+	}
+	if isIniSectionHeader(trimmed) {
+		unsigned := stanza.isUnsignedActive()
+		stanza.reset()
+		return unsigned
+	}
+	if key, val, ok := strings.Cut(trimmed, "="); ok {
+		stanza.applyKeyValue(key, val)
+	}
+	return false
+}
+
+func fileHasUnsignedDeb822Stanza(path string) bool {
+	f, err := os.Open(path) // #nosec G304 -- reading local host .sources file under validated rootDir
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	return hasUnsignedDeb822Stanza(io.LimitReader(f, maxRepoFileBytes))
+}
+
+type deb822TrustState struct {
+	unsignedFound bool
+	disabled      bool
+	trusted       bool
+	activeField   string
+}
+
+func (s *deb822TrustState) flush() {
+	if !s.disabled && s.trusted {
+		s.unsignedFound = true
+	}
+	s.disabled = false
+	s.trusted = false
+	s.activeField = ""
+}
+
+func applyDeb822Trusted(val string, trusted *bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "yes", "true", "1", "on", "enable", "with":
+		*trusted = true
+	case "no", "false", "0", "off", "disable", "without":
+		*trusted = false
+	}
+}
+
+func isContinuationLine(raw string) bool {
+	return raw[0] == ' ' || raw[0] == '\t'
+}
+
+func (s *deb822TrustState) feedLine(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		s.flush()
+		return
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		return
+	}
+	if isContinuationLine(raw) {
+		s.feedContinuation(trimmed)
+		return
+	}
+	s.feedHeader(raw)
+}
+
+func (s *deb822TrustState) feedContinuation(trimmed string) {
+	switch s.activeField {
+	case "trusted":
+		applyDeb822Trusted(trimmed, &s.trusted)
+	case "enabled":
+		applyDeb822Enabled(trimmed, &s.disabled)
+	}
+}
+
+func (s *deb822TrustState) feedHeader(raw string) {
+	s.activeField = ""
+	key, val, ok := strings.Cut(raw, ":")
+	if !ok {
+		return
+	}
+	val = strings.TrimSpace(val)
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "trusted":
+		s.activeField = "trusted"
+		applyDeb822Trusted(val, &s.trusted)
+	case "enabled":
+		s.activeField = "enabled"
+		applyDeb822Enabled(val, &s.disabled)
+	}
+}
+
+func hasUnsignedDeb822Stanza(r io.Reader) bool {
+	var state deb822TrustState
+	reader := bufio.NewReader(r)
+	firstLine := true
+	for {
+		raw, err := reader.ReadString('\n')
+		if shouldStopReading(raw, err) {
+			break
+		}
+		state.feedLine(cleanDeb822Line(raw, &firstLine))
+		if err == io.EOF {
+			break
+		}
+	}
+	state.flush()
+	return state.unsignedFound
 }
 
 func lineMatchesActivePattern(raw string, re *regexp.Regexp) bool {

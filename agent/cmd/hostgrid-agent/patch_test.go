@@ -6,12 +6,15 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tecno-consultores/HostGrid/agent/internal/config"
+	"github.com/tecno-consultores/HostGrid/agent/internal/probe"
 	"github.com/tecno-consultores/HostGrid/agent/internal/transport"
 	"github.com/tecno-consultores/HostGrid/agent/internal/updater"
 )
@@ -519,5 +522,100 @@ func TestExecuteAndReportPatchJobReportsRolledBackWhenContextCancelled(t *testin
 	}
 	if reportCount.Load() != 1 || captured.Status != string(updater.StatusRolledBack) || !captured.RolledBack {
 		t.Fatalf("expected rolled_back report delivered once, got count=%d body=%+v", reportCount.Load(), captured)
+	}
+}
+
+func TestExecuteAndReportPatchJobFailsClosedOnInvalidMode(t *testing.T) {
+	var reportedCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/agents/h-mode/patch-jobs":
+			_ = json.NewEncoder(w).Encode([]transport.PatchJob{
+				{PlanID: "plan-empty-mode", Title: "BadEmpty", Mode: "", Packages: []string{"curl"}, SafeModeEnabled: true},
+				{PlanID: "plan-typo-mode", Title: "BadTypo", Mode: "dry-run", Packages: []string{"curl"}, SafeModeEnabled: true},
+				{PlanID: "plan-unknown-mode", Title: "BadUnknown", Mode: "force_upgrade", Packages: []string{"curl"}, SafeModeEnabled: true},
+				{PlanID: "plan-ok-dry", Title: "GoodDry", Mode: "dry_run", Packages: []string{"curl"}, SafeModeEnabled: true},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/h-mode/patch-jobs/plan-ok-dry/result":
+			reportedCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.Error(w, "unexpected request: "+r.URL.Path, http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    srv.URL,
+		Credential:   "hg_agent_mode_guard",
+		AgentVersion: "0.3.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applier := &stubPatchApplier{}
+	exec := &updater.Executor{
+		Verifier:      stubPatchVerifier{},
+		Runner:        stubPatchDryRunner{},
+		Applier:       applier,
+		Guard:         stubSafeModeGuard{},
+		AllowMutation: true,
+	}
+
+	err = processPendingPatchJobs(context.Background(), client, "h-mode", exec)
+	if err == nil {
+		t.Fatal("expected errors for invalid patch job modes")
+	}
+	if !strings.Contains(err.Error(), "unsupported patch job mode") {
+		t.Fatalf("expected unsupported patch job mode error, got %v", err)
+	}
+	if applier.applied.Load() != 0 {
+		t.Fatalf("invalid modes must NEVER invoke ApplyPackages even with AllowMutation=true, got %d calls", applier.applied.Load())
+	}
+	if reportedCount.Load() != 1 {
+		t.Fatalf("expected only the valid dry_run job to be reported, got %d", reportedCount.Load())
+	}
+}
+
+func TestCollectActiveReposSanitizesCheckDetailToSingleLine255Runes(t *testing.T) {
+	root := t.TempDir()
+	srcFile := filepath.Join(root, "etc/apt/sources.list")
+	keyFile := filepath.Join(root, "etc/apt/trusted.gpg.d/test.gpg")
+	fakeBin := filepath.Join(root, "fake-apt")
+	for _, p := range []string{srcFile, keyFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(srcFile, []byte("deb https://mirror.internal/debian bookworm main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, []byte("keyring"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	longOut := "E: line one\r\nE: line two\t" + strings.Repeat("Z", 400)
+	script := "#!/bin/sh\nprintf '%s' '" + longOut + "'\nexit 100\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := probe.Env{
+		RootDir: root,
+		LookPath: func(bin string) (string, error) {
+			if bin == "apt-get" {
+				return fakeBin, nil
+			}
+			return "", errors.New("not found")
+		},
+	}
+	repos := collectActiveRepos(context.Background(), env)
+	if repos.AccessOK == nil || *repos.AccessOK {
+		t.Fatalf("expected AccessOK=false on failing repo check, got %+v", repos)
+	}
+	if strings.ContainsAny(repos.CheckDetail, "\r\n\t") {
+		t.Fatalf("CheckDetail must be single-line, got %q", repos.CheckDetail)
+	}
+	if gotLen := len([]rune(repos.CheckDetail)); gotLen > 255 || gotLen == 0 {
+		t.Fatalf("CheckDetail must be 1..255 runes, got len=%d detail=%q", gotLen, repos.CheckDetail)
 	}
 }

@@ -8,24 +8,31 @@ import json
 import os
 import secrets
 import tarfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
 from alembic.config import Config
-from sqlalchemy import text
+from sqlalchemy import func, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from alembic import command
 from app.core.config import Settings
-from app.core.security import hash_password, sha256_hex
+from app.core.security import hash_password, sha256_hex, utc_now
+from app.core.vault import VaultCryptoEnvelope
 from app.db.base import create_engine_and_sessionmaker
-from app.db.models import User
+from app.db.models import AlertDelivery, AlertWebhook, User, WebhookOutbox
+from app.db.role_bootstrap import provision_runtime_pg_role
 from app.db.schema import init_schema
 from app.main import create_app
+from app.services.alerts_service import (
+    ALERT_WEBHOOK_VAULT_PURPOSE,
+    process_due_webhook_outbox,
+)
 from app.services.eol.detector import seed_eol_catalog
 from app.services.rate_limit_store import PostgresRateLimiter, prune_stale_rate_limit_hits
 from app.services.worm import append_audit_log, verify_audit_chain
@@ -896,3 +903,186 @@ def test_postgres_rate_limit_unlogged_and_concurrent(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("DATABASE_URL", pg_url)
     command.upgrade(_alembic_config(), "head")
     asyncio.run(_verify_pg_unlogged_rate_limiter(pg_url))
+
+
+async def _seed_pg_outbox_rows(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    count: int,
+) -> None:
+    vault = VaultCryptoEnvelope.from_settings(settings)
+    now = utc_now()
+    async with session_factory() as session:
+        admin = User(
+            username="pg_outbox_admin",
+            email="outbox@hostgrid.local",
+            password_hash=hash_password(f"PgOutbox-{secrets.token_hex(6)}!1"),
+            role="admin",
+            is_active=True,
+        )
+        session.add(admin)
+        await session.flush()
+        wh_id = uuid4()
+        wh = AlertWebhook(
+            id=wh_id,
+            name="PG17 Concurrent Hook",
+            target_url="https://alerts.example.com/pg-outbox",
+            secret_encrypted=vault.encrypt(
+                b"pg17-outbox-webhook-secret-123456",
+                scope=str(wh_id),
+                purpose=ALERT_WEBHOOK_VAULT_PURPOSE,
+            ),
+            events_json=["cve.critical_exposed"],
+            is_active=True,
+            created_by=admin.id,
+        )
+        session.add(wh)
+        await session.flush()
+        session.add_all(
+            [
+                WebhookOutbox(
+                    webhook_id=wh_id,
+                    event_type="cve.critical_exposed",
+                    payload_json={"seq": idx},
+                    status="pending",
+                    attempts=0,
+                    max_attempts=5,
+                    next_attempt_at=now - timedelta(seconds=5),
+                )
+                for idx in range(count)
+            ]
+        )
+        await session.commit()
+
+
+async def _verify_pg_concurrent_outbox(pg_url: str) -> None:
+    settings = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        DATABASE_URL=pg_url,
+    )
+    engine, session_factory = create_engine_and_sessionmaker(pg_url)
+    try:
+        await _truncate_all_tables(engine)
+        await _seed_pg_outbox_rows(session_factory, settings, count=10)
+
+        delivered_seqs: list[int] = []
+
+        async def _slow_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            delivered_seqs.append(int(body["data"]["seq"]))
+            await asyncio.sleep(0.02)
+            return httpx.Response(status_code=200)
+
+        transport = httpx.MockTransport(_slow_handler)
+
+        async def _worker() -> int:
+            async with session_factory() as session:
+                return await process_due_webhook_outbox(
+                    session,
+                    settings=settings,
+                    limit=6,
+                    transport=transport,
+                )
+
+        c1, c2 = await asyncio.gather(_worker(), _worker())
+        assert c1 + c2 == 10
+        assert len(delivered_seqs) == 10
+        assert set(delivered_seqs) == set(range(10))
+
+        async with session_factory() as session:
+            delivery_total = int(
+                (await session.execute(select(func.count(AlertDelivery.id)))).scalar_one()
+            )
+            statuses = list((await session.execute(select(WebhookOutbox.status))).scalars().all())
+        assert delivery_total == 10
+        assert statuses == ["delivered"] * 10
+    finally:
+        await engine.dispose()
+
+
+def test_postgres_webhook_outbox_concurrent_workers_zero_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PG17 SKIP LOCKED + in_progress lease delivers 10 outbox rows with 0 duplicates."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_concurrent_outbox(pg_url))
+
+
+async def _assert_role_ddl_denials(app_engine: AsyncEngine, seq: int) -> None:
+    denied_queries: tuple[tuple[str, dict[str, int]], ...] = (
+        ("UPDATE audit_logs SET action = 'tampered' WHERE seq_num = :seq", {"seq": seq}),
+        ("DELETE FROM audit_logs WHERE seq_num = :seq", {"seq": seq}),
+        ("TRUNCATE TABLE audit_logs", {}),
+        ("INSERT INTO alembic_version (version_num) VALUES ('forged_rev')", {}),
+    )
+    for sql, params in denied_queries:
+        with pytest.raises(DBAPIError):
+            async with app_engine.begin() as conn:
+                await conn.execute(text(sql), params)
+
+
+async def _verify_pg_role_bootstrap_and_worm(pg_url: str) -> None:
+    # REQ-002: Password containing single quote (') and bind-like token (:param)
+    app_pw = f"hg'app:param_{secrets.token_hex(12)}"
+    hmac_key = secrets.token_hex(24)
+    admin_engine, _ = create_engine_and_sessionmaker(pg_url)
+    try:
+        await _truncate_all_tables(admin_engine)
+        assert await provision_runtime_pg_role(
+            admin_engine, role_name="hostgrid_app", password=app_pw
+        )
+        # Re-run to verify idempotent ALTER ROLE with special chars in password
+        assert await provision_runtime_pg_role(
+            admin_engine, role_name="hostgrid_app", password=app_pw
+        )
+    finally:
+        await admin_engine.dispose()
+
+    app_url = make_url(pg_url).set(username="hostgrid_app", password=app_pw)
+    app_engine, app_factory = create_engine_and_sessionmaker(
+        app_url.render_as_string(hide_password=False),
+        audit_hmac_key=hmac_key,
+    )
+    try:
+        async with app_factory() as session:
+            entry = await append_audit_log(
+                session,
+                actor_id=None,
+                actor_username="hostgrid_app_tester",
+                action="req002.least_privilege_check",
+                resource_type="audit",
+                resource_id="pg-role-1",
+                details={"role": "hostgrid_app"},
+            )
+            await session.commit()
+            seq = entry.seq_num
+            selected: str = (
+                await session.execute(
+                    text("SELECT action FROM audit_logs WHERE seq_num = :seq"),
+                    {"seq": seq},
+                )
+            ).scalar_one()
+            assert selected == "req002.least_privilege_check"
+
+        await _assert_role_ddl_denials(app_engine, seq)
+
+        async with app_factory() as session:
+            ok = await verify_audit_chain(session, hmac_key=hmac_key)
+            bad = await verify_audit_chain(session, hmac_key="wrong-" + hmac_key)
+        assert ok.valid is True and ok.checked_records == 1
+        assert bad.valid is False and bad.broken_at_seq_num == 1
+    finally:
+        await app_engine.dispose()
+
+
+def test_postgres_role_bootstrap_least_privilege_and_worm_hmac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-002: Provision hostgrid_app with ' and :param password; enforce WORM & HMAC on PG17."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_role_bootstrap_and_worm(pg_url))

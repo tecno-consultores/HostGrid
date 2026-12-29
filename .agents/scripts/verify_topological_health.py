@@ -37,6 +37,7 @@ _DOMAIN_RE = re.compile(r"(?:^|/)(?:src/)?(?:models|schemas|core|domain|services
 _TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|e2e)/"
     r"|(?:^|/)(?:test_[^/]+\.py|[^/]+_(?:test|unit|spec|e2e)\.py|"
+    r"[^/]+_test\.(?:go|rs|dart)|"
     r"[^/]+\.(?:unit|spec|test|e2e)\.[cm]?[jt]sx?)$"
 )
 _API_RE = re.compile(r"(?:^|/)(?:src/)?(?:api|controllers|routes|views)/")

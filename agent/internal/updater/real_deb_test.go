@@ -80,6 +80,14 @@ func TestRealDebianAptUpgradeAndSafeModeRollback(t *testing.T) {
 	if status != StatusRolledBack || applyErr == nil {
 		t.Fatalf("expected StatusRolledBack on unhealthy upgrade, got status=%s err=%v report=%+v", status, applyErr, report)
 	}
+	if report.RollbackCoverage != RollbackCoverageFullOffline {
+		t.Fatalf("expected report.RollbackCoverage=full_offline after prefetch, got %q (warnings=%v)", report.RollbackCoverage, report.Warnings)
+	}
+	for _, w := range report.Warnings {
+		if strings.HasPrefix(w, "rollback_coverage=") {
+			t.Fatalf("expected stale rollback_coverage= warning removed when full_offline, got %v", report.Warnings)
+		}
+	}
 	if got := queryInstalledDebVersion(t, "hostgrid-canary-bad"); got != "1.0.0" {
 		t.Fatalf("expected real dpkg rollback to restore 1.0.0, got %s", got)
 	}
@@ -103,9 +111,12 @@ func TestRealDebianAptUpgradeAndSafeModeRollback(t *testing.T) {
 			HealthCheckTimeout:             10 * time.Second,
 		},
 	}
-	okStatus, _, okErr := executor.Apply(ctx, okReq)
+	okStatus, okReport, okErr := executor.Apply(ctx, okReq)
 	if okStatus != StatusCompleted || okErr != nil {
 		t.Fatalf("expected StatusCompleted for healthy upgrade, got status=%s err=%v", okStatus, okErr)
+	}
+	if okReport.RollbackCoverage != RollbackCoverageFullOffline {
+		t.Fatalf("expected okReport.RollbackCoverage=full_offline, got %q (warnings=%v)", okReport.RollbackCoverage, okReport.Warnings)
 	}
 	if got := queryInstalledDebVersion(t, "hostgrid-canary-ok"); got != "2.0.0" {
 		t.Fatalf("expected hostgrid-canary-ok upgraded to 2.0.0, got %s", got)

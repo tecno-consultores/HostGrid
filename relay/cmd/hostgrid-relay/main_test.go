@@ -9,12 +9,15 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -264,5 +267,241 @@ func TestRelayTLS13AndMTLSEndToEndAndHealthcheck(t *testing.T) {
 		"--client-key", cliKey,
 	}); err != nil {
 		t.Fatalf("expected TLS 1.3 mTLS healthcheck to pass, got %v", err)
+	}
+}
+
+func TestParseRelayArgsMaxCacheQuotaD02OptA(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("HOSTGRID_RELAY_MAX_CACHE_MB", "")
+		t.Setenv("HOSTGRID_RELAY_MAX_CACHE_BYTES", "")
+	}
+
+	t.Run("default_512MiB_when_unset", func(t *testing.T) {
+		clearEnv(t)
+		cfg, err := parseRelayArgs(nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.maxCacheBytes != 512*bytesPerMiB {
+			t.Fatalf("expected 512 MiB default, got %d", cfg.maxCacheBytes)
+		}
+	})
+
+	t.Run("explicit_max_cache_bytes_does_not_conflict_with_default_mb", func(t *testing.T) {
+		clearEnv(t)
+		cfg, err := parseRelayArgs([]string{"--max-cache-bytes=1048576"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.maxCacheBytes != 1048576 {
+			t.Fatalf("expected 1048576 bytes, got %d", cfg.maxCacheBytes)
+		}
+	})
+
+	t.Run("explicit_max_cache_mb_does_not_conflict_with_default_bytes", func(t *testing.T) {
+		clearEnv(t)
+		cfg, err := parseRelayArgs([]string{"--max-cache-mb=128"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.maxCacheBytes != 128*bytesPerMiB {
+			t.Fatalf("expected 128 MiB, got %d", cfg.maxCacheBytes)
+		}
+	})
+
+	t.Run("env_vars_and_same_knob_cli_override", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("HOSTGRID_RELAY_MAX_CACHE_MB", "64")
+		cfg, err := parseRelayArgs(nil)
+		if err != nil || cfg.maxCacheBytes != 64*bytesPerMiB {
+			t.Fatalf("expected 64 MiB from env, got bytes=%d err=%v", cfg.maxCacheBytes, err)
+		}
+		cfgOverride, err := parseRelayArgs([]string{"--max-cache-mb=32"})
+		if err != nil || cfgOverride.maxCacheBytes != 32*bytesPerMiB {
+			t.Fatalf("expected CLI --max-cache-mb to override env, got bytes=%d err=%v", cfgOverride.maxCacheBytes, err)
+		}
+
+		clearEnv(t)
+		t.Setenv("HOSTGRID_RELAY_MAX_CACHE_BYTES", "2097152")
+		cfgBytes, err := parseRelayArgs(nil)
+		if err != nil || cfgBytes.maxCacheBytes != 2097152 {
+			t.Fatalf("expected 2097152 from env, got bytes=%d err=%v", cfgBytes.maxCacheBytes, err)
+		}
+		cfgBytesOverride, err := parseRelayArgs([]string{"--max-cache-bytes=4096"})
+		if err != nil || cfgBytesOverride.maxCacheBytes != 4096 {
+			t.Fatalf("expected CLI --max-cache-bytes to override env, got bytes=%d err=%v", cfgBytesOverride.maxCacheBytes, err)
+		}
+	})
+
+	t.Run("matching_explicit_mb_and_bytes_agree", func(t *testing.T) {
+		clearEnv(t)
+		cfg, err := parseRelayArgs([]string{"--max-cache-mb=2", "--max-cache-bytes=2097152"})
+		if err != nil || cfg.maxCacheBytes != 2097152 {
+			t.Fatalf("expected matching mb and bytes to succeed, got bytes=%d err=%v", cfg.maxCacheBytes, err)
+		}
+	})
+
+	t.Run("explicit_conflicts_fail_closed", func(t *testing.T) {
+		conflictCases := []struct {
+			name     string
+			envMB    string
+			envBytes string
+			args     []string
+		}{
+			{"both_flags_conflict", "", "", []string{"--max-cache-mb=2", "--max-cache-bytes=1048576"}},
+			{"both_envs_conflict", "2", "1048576", nil},
+			{"env_mb_vs_flag_bytes", "2", "", []string{"--max-cache-bytes=1048576"}},
+			{"env_bytes_vs_flag_mb", "", "1048576", []string{"--max-cache-mb=2"}},
+		}
+		for _, tc := range conflictCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				if tc.envMB != "" {
+					t.Setenv("HOSTGRID_RELAY_MAX_CACHE_MB", tc.envMB)
+				}
+				if tc.envBytes != "" {
+					t.Setenv("HOSTGRID_RELAY_MAX_CACHE_BYTES", tc.envBytes)
+				}
+				if _, err := parseRelayArgs(tc.args); err == nil || !strings.Contains(err.Error(), "conflicting") {
+					t.Fatalf("expected conflict error, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("non_numeric_non_positive_and_overflow_fail_closed", func(t *testing.T) {
+		overflowMB := fmt.Sprintf("%d", (math.MaxInt64/(1024*1024))+1)
+		badCases := []struct {
+			name     string
+			envMB    string
+			envBytes string
+			args     []string
+		}{
+			{"flag_mb_zero", "", "", []string{"--max-cache-mb=0"}},
+			{"flag_mb_negative", "", "", []string{"--max-cache-mb=-10"}},
+			{"flag_mb_non_numeric", "", "", []string{"--max-cache-mb=abc"}},
+			{"flag_mb_overflow", "", "", []string{"--max-cache-mb=" + overflowMB}},
+			{"flag_bytes_zero", "", "", []string{"--max-cache-bytes=0"}},
+			{"flag_bytes_negative", "", "", []string{"--max-cache-bytes=-1"}},
+			{"flag_bytes_non_numeric", "", "", []string{"--max-cache-bytes=10MB"}},
+			{"env_mb_zero", "0", "", nil},
+			{"env_mb_negative", "-5", "", nil},
+			{"env_mb_non_numeric", "notanumber", "", nil},
+			{"env_mb_overflow", overflowMB, "", nil},
+			{"env_bytes_zero", "", "0", nil},
+			{"env_bytes_negative", "", "-1", nil},
+			{"env_bytes_non_numeric", "", "xyz", nil},
+			{"env_bytes_int64_overflow", "", "9223372036854775808", nil},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				if tc.envMB != "" {
+					t.Setenv("HOSTGRID_RELAY_MAX_CACHE_MB", tc.envMB)
+				}
+				if tc.envBytes != "" {
+					t.Setenv("HOSTGRID_RELAY_MAX_CACHE_BYTES", tc.envBytes)
+				}
+				if _, err := parseRelayArgs(tc.args); err == nil {
+					t.Fatalf("expected fail-closed error for %s", tc.name)
+				}
+			})
+		}
+
+		if _, _, err := buildServer(relayConfig{
+			listenAddr:        "127.0.0.1:8443",
+			upstreamURL:       "https://127.0.0.1:8443",
+			allowInsecureHTTP: true,
+			maxCacheMB:        (math.MaxInt64 / (1024 * 1024)) + 1,
+		}); err == nil {
+			t.Fatal("expected buildServer to reject overflowing maxCacheMB")
+		}
+		if _, _, err := buildServer(relayConfig{
+			listenAddr:        "127.0.0.1:8443",
+			upstreamURL:       "https://127.0.0.1:8443",
+			allowInsecureHTTP: true,
+			maxCacheBytes:     -1,
+		}); err == nil {
+			t.Fatal("expected buildServer to reject negative maxCacheBytes")
+		}
+	})
+}
+
+func TestBuildServerWriteTimeoutSupportsSlowBundleDownloads(t *testing.T) {
+	srv, _, err := buildServer(relayConfig{
+		listenAddr:        "127.0.0.1:8443",
+		upstreamURL:       "https://127.0.0.1:8443",
+		allowInsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("buildServer failed: %v", err)
+	}
+	if srv.ReadHeaderTimeout != 10*time.Second {
+		t.Fatalf("expected ReadHeaderTimeout=10s for slow-header protection, got %v", srv.ReadHeaderTimeout)
+	}
+	if srv.WriteTimeout < 5*time.Minute {
+		t.Fatalf("expected WriteTimeout >= 5m (> 2m coalescedUpstreamTimeout + stream window), got %v", srv.WriteTimeout)
+	}
+}
+
+func TestRelayMainHelpersAndCLIErrorExits(t *testing.T) {
+	// mibToCacheBytes rejects <= 0
+	if _, err := mibToCacheBytes(0); err == nil {
+		t.Fatal("expected mibToCacheBytes(0) error")
+	}
+	if _, err := mibToCacheBytes(-5); err == nil {
+		t.Fatal("expected mibToCacheBytes(-5) error")
+	}
+
+	// resolveServerMaxCacheBytes with positive maxCacheMB and conflict check
+	got, err := resolveServerMaxCacheBytes(relayConfig{maxCacheMB: 4})
+	if err != nil || got != 4*bytesPerMiB {
+		t.Fatalf("expected 4 MiB, got %d err=%v", got, err)
+	}
+	if _, err := resolveServerMaxCacheBytes(relayConfig{maxCacheMB: 4, maxCacheBytes: 1024}); err == nil {
+		t.Fatal("expected conflict error in resolveServerMaxCacheBytes")
+	}
+
+	// parsePositiveEnvInt64 when environment variable is completely unset
+	unsetKey := "HOSTGRID_RELAY_TEST_DEFINITELY_UNSET_QUOTA"
+	_ = os.Unsetenv(unsetKey)
+	if v, set, err := parsePositiveEnvInt64(unsetKey); err != nil || set || v != 0 {
+		t.Fatalf("expected (0, false, nil) for unset env, got (%d, %v, %v)", v, set, err)
+	}
+
+	// buildServer propagates attachInboundTLS client CA read failure
+	if _, _, err := buildServer(relayConfig{
+		listenAddr:  "127.0.0.1:8443",
+		upstreamURL: "https://127.0.0.1:8443",
+		tlsCert:     "/tmp/dummy.crt",
+		tlsKey:      "/tmp/dummy.key",
+		clientCA:    "/nonexistent/missing-client-ca.pem",
+	}); err == nil {
+		t.Fatal("expected buildServer to fail on missing client CA PEM")
+	}
+
+	// main() fails closed with exit code 2 on invalid args and invalid server config
+	origArgs := os.Args
+	origExit := exitProcess
+	t.Cleanup(func() {
+		os.Args = origArgs
+		exitProcess = origExit
+	})
+	var gotCode int
+	exitProcess = func(code int) { gotCode = code }
+
+	os.Args = []string{"hostgrid-relay", "--max-cache-mb=0"}
+	gotCode = 0
+	main()
+	if gotCode != 2 {
+		t.Fatalf("expected exit code 2 on invalid flag, got %d", gotCode)
+	}
+
+	os.Args = []string{"hostgrid-relay", "--upstream", "http://remote.example.com:8443"}
+	gotCode = 0
+	main()
+	if gotCode != 2 {
+		t.Fatalf("expected exit code 2 on invalid server config, got %d", gotCode)
 	}
 }

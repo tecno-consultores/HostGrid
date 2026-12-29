@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase
 
+AUDIT_HMAC_SESSION_KEY = "hostgrid_audit_hmac_key"
+
 
 class Base(DeclarativeBase):
     """Declarative base for all HostGrid ORM models."""
@@ -27,8 +29,22 @@ def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) 
         cursor.close()
 
 
+def _build_session_class(audit_hmac_key: str | None) -> type[AsyncSession]:
+    if audit_hmac_key is None:
+        return AsyncSession
+
+    class _BoundAsyncSession(AsyncSession):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.info[AUDIT_HMAC_SESSION_KEY] = audit_hmac_key
+
+    return _BoundAsyncSession
+
+
 def create_engine_and_sessionmaker(
     database_url: str,
+    *,
+    audit_hmac_key: str | None = None,
 ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
     """Build an async SQLAlchemy engine and session factory for PG or SQLite."""
     connect_args: dict[str, Any] = {}
@@ -43,7 +59,7 @@ def create_engine_and_sessionmaker(
         event.listen(engine.sync_engine, "connect", _enable_sqlite_foreign_keys)
     session_factory = async_sessionmaker(
         bind=engine,
-        class_=AsyncSession,
+        class_=_build_session_class(audit_hmac_key),
         expire_on_commit=False,
         autoflush=False,
     )

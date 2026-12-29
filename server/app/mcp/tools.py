@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import ActorContext
+from app.db.base import AUDIT_HMAC_SESSION_KEY
 from app.mcp.schemas import (
     EmptyArgs,
     ExportReportArgs,
@@ -139,7 +140,12 @@ async def _run_list_eol_catalog(
 async def _run_verify_worm_audit(
     session: AsyncSession, actor: ActorContext, _args: EmptyArgs
 ) -> dict[str, Any]:
-    return _as_dict(await verify_audit_chain(session, actor=actor))
+    bound_key = (
+        str(session.info[AUDIT_HMAC_SESSION_KEY])
+        if AUDIT_HMAC_SESSION_KEY in session.info
+        else None
+    )
+    return _as_dict(await verify_audit_chain(session, actor=actor, hmac_key=bound_key))
 
 
 async def _run_list_patch_plans(
@@ -254,7 +260,7 @@ MCP_TOOLS: tuple[McpToolSpec, ...] = (
     ),
     McpToolSpec(
         name="verify_worm_audit",
-        description="Verify full SHA-256 hash-chain integrity of the WORM audit log.",
+        description="Verify full HMAC/SHA-256 hash-chain integrity of the WORM audit log.",
         input_model=EmptyArgs,
         read_only=True,
         destructive=False,

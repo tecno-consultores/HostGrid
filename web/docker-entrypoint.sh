@@ -134,9 +134,6 @@ server {
     index index.html;
 
     client_max_body_size 55m;
-EOF
-  printf '    include %s;\n' "$headers_out"
-  cat <<'EOF'
 
     location = /api/v1/auth/login {
         limit_req zone=hostgrid_auth burst=10 nodelay;
@@ -190,6 +187,9 @@ EOF
     }
 
     location / {
+EOF
+  printf '        include %s;\n' "$headers_out"
+  cat <<'EOF'
         try_files $uri $uri/ /index.html;
     }
 }

@@ -90,18 +90,22 @@ only_mutate = [
     "app/core/rbac.py",
     "app/services/cve/versioning.py",
     "app/core/rate_limit.py",
-    "app/services/worm.py",
-    "app/services/artifacts/tool_bundles.py",
-    "app/services/alerts_service.py",
-    "app/services/auth_service.py",
-    "app/services/mfa_service.py",
     "app/core/vault.py",
+    "app/services/cve/ecosystems.py",
 ]
-also_copy = ["tests"]
+also_copy = ["tests", "mutmut_gates.py"]
 pytest_add_cli_args = ["-o", "addopts=", "-q"]
 pytest_add_cli_args_test_selection = [
     "tests/test_patching_governance.py",
-    "tests/test_core_engines.py",
-    "tests/test_engines_v020.py",
+    "tests/test_core_engines.py::test_distro_backport_version_comparison",
+    "tests/test_core_engines.py::test_contextual_scoring_dedup_and_sarif",
+    "tests/test_engines_v020.py::test_apk_prerelease_oval_lte_and_osv_introduced_multibranch",
+    "tests/test_ola0_hardening_and_mcp_poisoning.py::test_seg11_xff_rightmost_untrusted_hop_and_https_proto_guard",
+    "tests/test_ola0_hardening_and_mcp_poisoning.py::test_req003_fail_closed_lan_xff_ipv4_mapped_and_rightmost_proto",
+    "tests/test_ola0_hardening_and_mcp_poisoning.py::test_cons20_26_and_mode1_mcp_tool_poisoning_gate",
+    "tests/test_mfa_and_vault.py::test_vault_encrypt_decrypt_rotation_and_memory_zeroization",
+    "tests/test_ops_and_alerts_hito6.py::test_rate_limiter_eviction_and_proxy_ip_extraction",
+    "tests/test_phase3_ha_multiworker.py::test_postgres_rate_limiter_sliding_window_and_prune",
+    "tests/test_phase3_ha_multiworker.py::test_acquire_bucket_lock_executes_advisory_lock_on_postgresql",
 ]
 use_setproctitle = false

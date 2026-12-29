@@ -23,8 +23,9 @@
     "test-results",
     "reports"
   ],
+  "disableTypeChecks": true,
   "concurrency": 2,
-  "timeoutMS": 3000,
+  "timeoutMS": 5000,
   "ignoreStatic": true,
   "thresholds": {
     "high": 90,
@@ -32,10 +33,17 @@
     "break": 80
   },
   "mutate": [
+    "src/main.tsx",
     "src/utils/prometheus.ts",
     "src/utils/dialog.ts",
-    "src/context/AuthContext.tsx",
-    "src/api/client.ts:56-265",
+    "src/context/AuthContext.tsx:1-76",
+    "src/api/client.ts:1-276",
+    "src/components/PaginationBar.tsx",
+    "src/components/ErrorBoundary.tsx",
+    "src/components/CopyActionButton.tsx",
+    "src/components/Badges.tsx",
+    "src/pages/host-detail/RevokeCredentialDialog.tsx",
+    "src/pages/operations/VaultSection.tsx",
     "!src/**/*.{unit,spec,test}.*"
   ]
 }

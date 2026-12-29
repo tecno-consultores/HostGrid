@@ -24,6 +24,7 @@ from fastapi import FastAPI
 from sqlalchemy import func, select
 
 from app.core.config import Settings
+from app.core.errors import DomainError
 from app.core.security import utc_now
 from app.core.syslog_sink import (
     SyslogSiemSink,
@@ -46,7 +47,12 @@ from app.db.models import (
     User,
     WebhookOutbox,
 )
-from app.services.alerts_service import dispatch_alert_event, process_due_webhook_outbox
+from app.services.alerts_service import (
+    _post_signed_payload,
+    dispatch_alert_event,
+    process_due_webhook_outbox,
+    validate_webhook_target_url,
+)
 from app.services.jobs_service import (
     JOB_TYPE_RETENTION_PRUNE,
     enqueue_background_job,
@@ -488,6 +494,76 @@ async def test_webhook_outbox_backoff_dlq_and_recovery(
         assert n4 == 1
         await session.refresh(inactive_item)
         assert inactive_item.status == "dead_letter"
+
+        # Active in_progress lease is skipped; stale in_progress lease (>120s) is reclaimed
+        wh_obj.is_active = True
+        fresh_lease = WebhookOutbox(
+            webhook_id=wh_id,
+            event_type="cve.critical_exposed",
+            payload_json={"lease": "fresh"},
+            status="in_progress",
+            attempts=0,
+            max_attempts=5,
+            next_attempt_at=utc_now() - timedelta(seconds=10),
+            updated_at=utc_now(),
+        )
+        stale_lease = WebhookOutbox(
+            webhook_id=wh_id,
+            event_type="cve.critical_exposed",
+            payload_json={"lease": "stale"},
+            status="in_progress",
+            attempts=0,
+            max_attempts=5,
+            next_attempt_at=utc_now() - timedelta(seconds=200),
+            updated_at=utc_now() - timedelta(seconds=180),
+        )
+        session.add_all([fresh_lease, stale_lease])
+        await session.commit()
+        n5 = await process_due_webhook_outbox(
+            session,
+            settings=app_instance.state.settings,
+            transport=ok_transport,
+        )
+        assert n5 == 1
+        await session.refresh(fresh_lease)
+        await session.refresh(stale_lease)
+        assert fresh_lease.status == "in_progress"
+        assert stale_lease.status == "delivered"
+
+
+async def test_webhook_invalid_port_and_idna_sni_encoding(
+    app_instance: FastAPI,
+) -> None:
+    """REQ-005: Reject invalid parsed.port with 422 SSRF error and encode IDN SNI via idna."""
+    settings = app_instance.state.settings
+    for bad_url in (
+        "https://alerts.example.com:99999/hook",
+        "https://alerts.example.com:notaport/hook",
+    ):
+        with pytest.raises(DomainError) as exc_info:
+            validate_webhook_target_url(bad_url, settings=settings)
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.error_type == "urn:hostgrid:error:webhook_ssrf_blocked"
+
+    captured_sni: list[bytes | None] = []
+
+    def _capture_sni(req: httpx.Request) -> httpx.Response:
+        captured_sni.append(req.extensions.get("sni_hostname"))
+        return httpx.Response(status_code=200)
+
+    status, http_status, err = await _post_signed_payload(
+        request_url="https://93.184.216.34:443/hook",
+        host_header="xn--bcher-kva.example",
+        sni_hostname="b\u00fccher.example",
+        event_type="ops.test",
+        timestamp="2026-01-01T00:00:00Z",
+        signature="sha256=deadbeef",
+        body_bytes=b"{}",
+        timeout_sec=2.0,
+        transport=httpx.MockTransport(_capture_sni),
+    )
+    assert status == "delivered" and http_status == 200 and err is None
+    assert captured_sni == [b"xn--bcher-kva.example"]
 
 
 async def test_async_cve_rescan_job_lifecycle_worker_and_rbac(

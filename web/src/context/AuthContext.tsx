@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ApiError,
   getStoredToken,
   hostGridApi,
   registerUnauthorizedHandler,
@@ -20,12 +21,42 @@ import type { MfaChallengeResponse, TokenResponse, UserProfile } from "../types/
 export const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 export const PRIVILEGED_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 export const REFRESH_BEFORE_EXPIRY_MS = 3 * 60 * 1000;
+export const REFRESH_RETRY_BASE_MS = 15 * 1000;
+export const REFRESH_RETRY_MAX_MS = 60 * 1000;
+export const MAX_REFRESH_RETRIES = 4;
 const FALLBACK_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 const MIN_REFRESH_DELAY_MS = 30 * 1000;
 const IDLE_CHECK_INTERVAL_MS = 15 * 1000;
 
 export function resolveIdleTimeoutMs(role: string | undefined): number {
   return role === "admin" || role === "approver" ? PRIVILEGED_IDLE_TIMEOUT_MS : IDLE_TIMEOUT_MS;
+}
+
+export function decodeJwtExpiresAtIso(token: string): string | null {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) {
+    return null;
+  }
+  try {
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padLen = (4 - (base64.length % 4)) % 4;
+    const padded = base64 + "=".repeat(padLen);
+    const parsed: unknown = JSON.parse(globalThis.atob(padded));
+    if (!parsed || typeof parsed !== "object") {
+      return null;
+    }
+    const exp = (parsed as { exp?: unknown }).exp;
+    if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= 0) {
+      return null;
+    }
+    return new Date(exp * 1000).toISOString();
+  } catch {
+    return null;
+  }
+}
+
+export function computeRefreshRetryDelayMs(retryCount: number): number {
+  return Math.min(REFRESH_RETRY_MAX_MS, REFRESH_RETRY_BASE_MS * 2 ** Math.max(0, retryCount - 1));
 }
 
 function purgeClientStorage(): void {
@@ -54,7 +85,7 @@ interface AuthContextValue {
   readonly clearIdleNotice: () => void;
   readonly login: (username: string, password: string) => Promise<MfaChallengeResponse | null>;
   readonly verifyMfa: (challengeToken: string, code: string) => Promise<void>;
-  readonly logout: () => void;
+  readonly logout: () => Promise<void>;
   readonly applySession: (resp: TokenResponse) => void;
 }
 
@@ -76,7 +107,13 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [idleNotice, setIdleNotice] = useState<string | null>(null);
+  const [refreshRetryTick, setRefreshRetryTick] = useState<number>(0);
   const lastActivityRef = useRef<number>(Date.now());
+  const activeSessionKeyRef = useRef<string | null>(null);
+  const logoutInFlightRef = useRef<Promise<void> | null>(null);
+
+  const userId = user?.id;
+  const userRole = user?.role;
 
   const clearIdleNotice = useCallback(() => {
     setIdleNotice(null);
@@ -85,22 +122,39 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   const clearSession = useCallback(() => {
     setStoredToken(null);
     purgeClientStorage();
+    activeSessionKeyRef.current = null;
+    setRefreshRetryTick(0);
     setUser(null);
     setExpiresAt(null);
   }, []);
 
-  const logout = useCallback(() => {
-    const token = getStoredToken();
-    if (token) {
-      // Initiate server-side revocation synchronously before clearing client storage.
-      void hostGridApi.logout().catch(() => undefined);
+  const logout = useCallback(async (): Promise<void> => {
+    if (logoutInFlightRef.current) {
+      return logoutInFlightRef.current;
     }
-    clearSession();
+    const pending = (async () => {
+      const token = getStoredToken();
+      try {
+        if (token) {
+          // REQ-007: Await server-side revocation before purging browser storage.
+          await hostGridApi.logout();
+        }
+      } catch {
+        // Always purge client storage even if server revocation fails.
+      } finally {
+        clearSession();
+        logoutInFlightRef.current = null;
+      }
+    })();
+    logoutInFlightRef.current = pending;
+    return pending;
   }, [clearSession]);
 
   const applySession = useCallback((resp: TokenResponse) => {
     lastActivityRef.current = Date.now();
+    activeSessionKeyRef.current = `${resp.user.id}:${resp.user.role}`;
     setIdleNotice(null);
+    setRefreshRetryTick(0);
     setStoredToken(resp.access_token);
     setExpiresAt(resp.expires_at ?? null);
     setUser(resp.user);
@@ -110,20 +164,30 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     const token = getStoredToken();
     if (!token) {
       setLoading(false);
-      return;
+      return undefined;
     }
+    let cancelled = false;
     hostGridApi
       .me()
       .then((profile) => {
+        if (cancelled) return;
         lastActivityRef.current = Date.now();
+        setExpiresAt(decodeJwtExpiresAtIso(token));
         setUser(profile);
       })
       .catch(() => {
-        setStoredToken(null);
-        setUser(null);
+        if (cancelled) return;
+        clearSession();
       })
-      .finally(() => setLoading(false));
-  }, []);
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [clearSession]);
 
   const login = useCallback(
     async (username: string, password: string): Promise<MfaChallengeResponse | null> => {
@@ -150,10 +214,18 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     return () => registerUnauthorizedHandler(null);
   }, [clearSession]);
 
-  // STIG V6R5: Track user activity & enforce automatic 15-minute idle session termination
+  // STIG V6R5 (REQ-007): Track user activity & enforce automatic 10-minute privileged / 15-minute standard idle session termination.
+  // Keyed on userId (user?.id) & userRole (user?.role) instead of the user object so sliding JWT refreshes never reset lastActivityRef.
   useEffect(() => {
-    if (!user) return undefined;
-    lastActivityRef.current = Date.now();
+    if (!userId) {
+      activeSessionKeyRef.current = null;
+      return undefined;
+    }
+    const sessionKey = `${userId}:${userRole}`;
+    if (activeSessionKeyRef.current !== sessionKey) {
+      activeSessionKeyRef.current = sessionKey;
+      lastActivityRef.current = Date.now();
+    }
 
     const markActive = () => {
       lastActivityRef.current = Date.now();
@@ -169,14 +241,14 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       window.addEventListener(ev, markActive, { passive: true });
     }
 
-    const timeoutMs = resolveIdleTimeoutMs(user.role);
+    const timeoutMs = resolveIdleTimeoutMs(userRole);
     const timeoutMin = Math.round(timeoutMs / 60000);
     const idleInterval = window.setInterval(() => {
       if (Date.now() - lastActivityRef.current >= timeoutMs) {
         setIdleNotice(
           `Sesión cerrada automáticamente tras ${timeoutMin} minutos de inactividad (DISA STIG).`
         );
-        logout();
+        void logout();
       }
     }, IDLE_CHECK_INTERVAL_MS);
 
@@ -186,15 +258,18 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       }
       window.clearInterval(idleInterval);
     };
-  }, [user, logout]);
+  }, [userId, userRole, logout]);
 
-  // Sliding JWT session refresh while user remains active within the STIG 15m idle window
+  // Sliding JWT session refresh while user remains active within the STIG 10-minute privileged / 15-minute standard idle window
   useEffect(() => {
-    if (!user) return undefined;
+    if (!userId) return undefined;
     let cancelled = false;
-    const delayMs = computeRefreshDelayMs(expiresAt);
+    const delayMs =
+      refreshRetryTick > 0
+        ? computeRefreshRetryDelayMs(refreshRetryTick)
+        : computeRefreshDelayMs(expiresAt);
 
-    const timeoutMs = resolveIdleTimeoutMs(user.role);
+    const timeoutMs = resolveIdleTimeoutMs(userRole);
     const timerId = window.setTimeout(() => {
       if (cancelled) return;
       if (Date.now() - lastActivityRef.current >= timeoutMs) {
@@ -204,13 +279,18 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
         .refreshSession()
         .then((refreshed) => {
           if (!cancelled) {
+            setRefreshRetryTick(0);
             setStoredToken(refreshed.access_token);
             setExpiresAt(refreshed.expires_at ?? null);
             setUser(refreshed.user);
           }
         })
-        .catch(() => {
-          // 401 is handled by registerUnauthorizedHandler; transient network errors retry on next expiry cycle.
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          if (err instanceof ApiError && err.status === 401) {
+            return;
+          }
+          setRefreshRetryTick((prev) => (prev < MAX_REFRESH_RETRIES ? prev + 1 : prev));
         });
     }, delayMs);
 
@@ -218,7 +298,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       cancelled = true;
       window.clearTimeout(timerId);
     };
-  }, [user, expiresAt]);
+  }, [userId, userRole, expiresAt, refreshRetryTick]);
 
   return (
     <AuthContext.Provider

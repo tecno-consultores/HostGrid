@@ -36,5 +36,5 @@ async def verify_audit(
     return await verify_audit_chain(
         session,
         actor=actor,
-        hmac_key=settings.hostgrid_audit_hmac_key or None,
+        hmac_key=settings.hostgrid_audit_hmac_key,
     )

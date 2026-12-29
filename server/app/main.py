@@ -68,8 +68,8 @@ def _is_https_request(request: Request, settings: Settings | None = None) -> boo
     if not is_trusted_proxy_peer(peer_ip, resolved.trusted_proxy_networks):
         return False
     forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    first_proto = forwarded_proto.split(",", 1)[0].strip().lower()
-    return first_proto == "https"
+    last_proto = forwarded_proto.rsplit(",", 1)[-1].strip().lower()
+    return last_proto == "https"
 
 
 def _apply_security_headers(request: Request, response: Response) -> None:
@@ -280,7 +280,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         resolved_settings.hostgrid_syslog_siem_url,
         ca_cert=resolved_settings.hostgrid_syslog_ca_cert,
     )
-    engine, session_factory = create_engine_and_sessionmaker(resolved_settings.database_url)
+    engine, session_factory = create_engine_and_sessionmaker(
+        resolved_settings.database_url,
+        audit_hmac_key=resolved_settings.hostgrid_audit_hmac_key,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:

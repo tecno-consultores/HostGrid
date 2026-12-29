@@ -9,8 +9,10 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.core.errors import DomainError
 from app.core.rbac import ActorContext
+from app.db.base import AUDIT_HMAC_SESSION_KEY
 from app.mcp.schemas import McpJsonRpcRequest, McpToolCallParams
 from app.mcp.tools import MCP_TOOL_BY_NAME, MCP_TOOLS, McpToolSpec
 
@@ -159,13 +161,20 @@ async def _dispatch_notification(
     return None
 
 
+def _bind_mcp_session_settings(session: AsyncSession, settings: Settings | None) -> None:
+    if settings is not None:
+        session.info[AUDIT_HMAC_SESSION_KEY] = settings.hostgrid_audit_hmac_key
+
+
 async def dispatch_mcp_request(
     session: AsyncSession,
     *,
     actor: ActorContext,
     raw_payload: dict[str, Any],
+    settings: Settings | None = None,
 ) -> dict[str, Any] | None:
     """Validate and execute one MCP JSON-RPC 2.0 request under service-layer RBAC."""
+    _bind_mcp_session_settings(session, settings)
     is_notification = "id" not in raw_payload
     safe_id = _extract_safe_id(raw_payload)
     try:

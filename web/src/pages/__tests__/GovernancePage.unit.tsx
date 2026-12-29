@@ -3,7 +3,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { hostGridApi, setStoredToken } from "../../api/client";
+import { ApiError, hostGridApi, setStoredToken } from "../../api/client";
 import { AuthProvider } from "../../context/AuthContext";
 import type { PatchPlanItem } from "../../types/api";
 import { GovernancePage } from "../GovernancePage";
@@ -470,5 +470,109 @@ describe("GovernancePage and subcomponents", () => {
     expect(await screen.findByText(/Error cancelando plan de parcheo/i)).toBeInTheDocument();
     await user.selectOptions(screen.getByLabelText(/Filtrar planes por estado/i), "COMPLETED");
     await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+  });
+
+  it("covers GovernancePage ApiError handler branches, missing list fallbacks, and PatchPlanQueue/WormAuditTable edge shapes", async () => {
+    setStoredToken("jwt-adm-2");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "adm",
+      email: "adm@hostgrid.local",
+      role: "admin",
+      is_active: true,
+      mfa_enabled: false,
+    });
+    const plans: PatchPlanItem[] = [
+      { ...SAMPLE_PLAN, id: "a-dry", status: "DRY_RUN_READY" },
+      { ...SAMPLE_PLAN, id: "a-pend", status: "PENDING_APPROVAL", created_by: "u-other" },
+      { ...SAMPLE_PLAN, id: "a-appr", status: "APPROVED" },
+      {
+        ...SAMPLE_PLAN,
+        id: "a-roll",
+        status: "ROLLOUT_IN_PROGRESS",
+        active_wave_number: null,
+        waves: [{ wave_number: 2, is_canary: false, host_ids: ["h1"] }],
+        policy: { safe_mode_enabled: false },
+      },
+      { ...SAMPLE_PLAN, id: "a-unk", status: "UNKNOWN_STATUS" as never, waves: [] },
+    ];
+    vi.spyOn(hostGridApi, "listPatchPlans")
+      .mockRejectedValueOnce(new ApiError(500, "Cola API error"))
+      .mockResolvedValueOnce({ items: undefined as never, total: undefined as never, limit: 25, offset: 0 })
+      .mockResolvedValue({ items: plans, total: plans.length, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "listHosts")
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 20, offset: 0 })
+      .mockResolvedValueOnce({ items: undefined as never, total: undefined as never, limit: 20, offset: 0 })
+      .mockResolvedValue({ items: [], total: 0, limit: 20, offset: 0 });
+    vi.spyOn(hostGridApi, "listAuditLogs")
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: undefined as never, total: undefined as never, limit: 25, offset: 0 })
+      .mockResolvedValue({
+        items: [
+          {
+            seq_num: 2,
+            id: "aud-2",
+            occurred_at: "2026-12-04T20:00:00.000Z",
+            actor_id: "u1",
+            actor_username: "adm",
+            action: "auth.login",
+            resource_type: "user",
+            resource_id: "u1",
+            details: undefined as never,
+            prev_record_hash: "0".repeat(64),
+            record_hash: "e".repeat(64),
+          },
+        ],
+        total: 1,
+        limit: 25,
+        offset: 0,
+      });
+    vi.spyOn(hostGridApi, "getPatchPlan").mockRejectedValueOnce(new ApiError(404, "Plan no hallado"));
+    vi.spyOn(hostGridApi, "submitPatchDryRun").mockRejectedValueOnce(new ApiError(400, "Dry-run API fail"));
+    vi.spyOn(hostGridApi, "decidePatchPlan").mockRejectedValueOnce(new ApiError(403, "Decision API fail"));
+    vi.spyOn(hostGridApi, "cancelPatchPlan").mockRejectedValueOnce(new ApiError(409, "Cancel API fail"));
+    vi.spyOn(hostGridApi, "startCanaryExecution").mockRejectedValueOnce(new ApiError(409, "Canary API fail"));
+    vi.spyOn(hostGridApi, "reportWaveHealth").mockRejectedValueOnce(new ApiError(400, "Wave API fail"));
+
+    const user = userEvent.setup();
+    render(
+      <AuthProvider>
+        <GovernancePage />
+      </AuthProvider>
+    );
+
+    expect(await screen.findByText(/Cola API error/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+    expect(await screen.findByText(/No existen planes de parcheo todavía/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+
+    expect(await screen.findAllByRole("button", { name: /Detalle/i })).toHaveLength(5);
+    expect(screen.getByText(/Safe Mode:\s*OFF/i)).toBeInTheDocument();
+    expect(screen.getByText(/Ola 2:\s*1 host\(s\)/i)).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: /Detalle/i })[0]!);
+    expect(await screen.findByText(/Plan no hallado/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Registrar Dry-Run Verificado/i }));
+    expect(await screen.findByText(/Dry-run API fail/i)).toBeInTheDocument();
+
+    // Reject without typing rationale first (hits empty rationale/stepUp nullish defaults) then with rationale
+    await user.click(screen.getByRole("button", { name: /Rechazar/i }));
+    expect(await screen.findByText(/mínimo 3 caracteres/i)).toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText(/Justificación auditable para WORM/i), "Rechazo API");
+    await user.click(screen.getByRole("button", { name: /Rechazar/i }));
+    expect(await screen.findByText(/Decision API fail/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Iniciar Oleada Canario/i }));
+    expect(await screen.findByText(/Canary API fail/i)).toBeInTheDocument();
+
+    // Clear healthy input to trigger Number("") || 0 fallback on active_wave_number=null plan
+    const healthyIn = screen.getByLabelText(/^Saludables$/i);
+    await user.clear(healthyIn);
+    await user.click(screen.getByRole("button", { name: /Reportar Conteos Ola #1/i }));
+    expect(await screen.findByText(/Wave API fail/i)).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: /Cancelar Plan/i })[0]!);
+    expect(await screen.findByText(/Cancel API fail/i)).toBeInTheDocument();
   });
 });

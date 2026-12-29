@@ -59,6 +59,7 @@ export function AlertWebhooksSection({
   const [editUrl, setEditUrl] = useState("");
   const [editActive, setEditActive] = useState(true);
   const [editEvents, setEditEvents] = useState<readonly AlertEventType[]>([]);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AlertWebhookItem | null>(null);
@@ -118,27 +119,40 @@ export function AlertWebhooksSection({
         (SUBSCRIBABLE_EVENTS as readonly string[]).includes(e)
       )
     );
+    setEditError(null);
     openModalDialog(editDialogRef.current);
   };
 
   const handleSaveEdit = async (evt: FormEvent<HTMLFormElement>) => {
     evt.preventDefault();
     if (!editTarget) return;
-    setHookBusy(true);
+    setEditError(null);
     setHookError(null);
     setHookNotice(null);
+    if (
+      editName.trim().length < 3 ||
+      !editUrl.trim().startsWith("https://") ||
+      editEvents.length === 0
+    ) {
+      setEditError(
+        "Indica un nombre (>= 3 caracteres), URL https:// y al menos un evento suscrito."
+      );
+      return;
+    }
+    setHookBusy(true);
     try {
       const updated = await hostGridApi.updateAlertWebhook(editTarget.id, {
         name: editName.trim(),
         target_url: editUrl.trim(),
-        events: editEvents.length > 0 ? editEvents : ["cve.critical_exposed"],
+        events: editEvents,
         is_active: editActive,
       });
       setHookNotice(`Webhook "${updated.name}" actualizado.`);
       closeModalDialog(editDialogRef.current);
+      setEditTarget(null);
       await onReload();
     } catch (err) {
-      setHookError(err instanceof ApiError ? err.detail : "Error actualizando webhook.");
+      setEditError(err instanceof ApiError ? err.detail : "Error actualizando webhook.");
     } finally {
       setHookBusy(false);
     }
@@ -211,7 +225,7 @@ export function AlertWebhooksSection({
               type="button"
               disabled={pruneBusy}
               onClick={() => void handlePruneAuthMaintenance(true)}
-              className="inline-flex min-h-7 items-center gap-1.5 rounded border border-sky-800 bg-sky-950 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-sky-800 bg-sky-950 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             >
               <span>Simular retención</span>
             </button>
@@ -219,7 +233,7 @@ export function AlertWebhooksSection({
               type="button"
               disabled={pruneBusy}
               onClick={() => void handlePruneAuthMaintenance(false)}
-              className="inline-flex min-h-7 items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{pruneBusy ? "Purgando..." : "Purgar tokens y desafíos expirados"}</span>
@@ -356,7 +370,7 @@ export function AlertWebhooksSection({
                       aria-label={`Editar webhook ${wh.name}`}
                       disabled={hookBusy}
                       onClick={() => openEditWebhook(wh)}
-                      className="inline-flex min-h-6 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                      className="inline-flex min-h-6 pointer-coarse:min-h-[44px] items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                     >
                       <Pencil className="h-3 w-3" aria-hidden="true" />
                       <span>Editar</span>
@@ -366,7 +380,7 @@ export function AlertWebhooksSection({
                       aria-label={`Probar webhook ${wh.name}`}
                       disabled={hookBusy}
                       onClick={() => void handleTestWebhook(wh)}
-                      className="inline-flex min-h-6 items-center gap-1 rounded border border-sky-700 bg-sky-950 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50"
+                      className="inline-flex min-h-6 pointer-coarse:min-h-[44px] items-center gap-1 rounded border border-sky-700 bg-sky-950 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50"
                     >
                       <Send className="h-3 w-3" aria-hidden="true" />
                       <span>Probar</span>
@@ -379,7 +393,7 @@ export function AlertWebhooksSection({
                         setDeleteTarget(wh);
                         openModalDialog(deleteDialogRef.current);
                       }}
-                      className="inline-flex min-h-6 items-center gap-1 rounded border border-red-700 bg-red-950 px-2.5 py-1 text-[11px] font-medium text-red-200 hover:bg-red-900 disabled:opacity-50"
+                      className="inline-flex min-h-6 pointer-coarse:min-h-[44px] items-center gap-1 rounded border border-red-700 bg-red-950 px-2.5 py-1 text-[11px] font-medium text-red-200 hover:bg-red-900 disabled:opacity-50"
                     >
                       <Trash2 className="h-3 w-3" aria-hidden="true" />
                       <span>Eliminar</span>
@@ -402,8 +416,11 @@ export function AlertWebhooksSection({
 
       <dialog
         ref={editDialogRef}
-        onClose={() => setEditTarget(null)}
-        aria-labelledby="edit-webhook-title"
+        onClose={() => {
+          setEditTarget(null);
+          setEditError(null);
+        }}
+        aria-labelledby={editTarget ? "edit-webhook-title" : undefined}
         className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
         {editTarget && (
@@ -411,7 +428,12 @@ export function AlertWebhooksSection({
             <h1 id="edit-webhook-title" className="text-base font-semibold text-slate-50">
               Editar webhook {editTarget.name}
             </h1>
-            <form method="post" onSubmit={(e) => void handleSaveEdit(e)} className="mt-4 space-y-3">
+            <form method="post" noValidate onSubmit={(e) => void handleSaveEdit(e)} className="mt-4 space-y-3">
+              {editError && (
+                <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-xs text-red-200">
+                  {editError}
+                </div>
+              )}
               <div>
                 <label htmlFor="edit-wh-name" className="mb-1 block text-xs text-slate-300">
                   Editar nombre del webhook
@@ -447,7 +469,8 @@ export function AlertWebhooksSection({
                 />
                 <span>Suscripción activa</span>
               </label>
-              <div className="flex flex-wrap gap-2">
+              <fieldset className="flex flex-wrap gap-2">
+                <legend className="sr-only">Eventos suscritos del webhook</legend>
                 {SUBSCRIBABLE_EVENTS.map((ev) => (
                   <label key={ev} className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-300">
                     <input
@@ -458,22 +481,23 @@ export function AlertWebhooksSection({
                     <span>{ev}</span>
                   </label>
                 ))}
-              </div>
+              </fieldset>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => {
                     closeModalDialog(editDialogRef.current);
                     setEditTarget(null);
+                    setEditError(null);
                   }}
-                  className="min-h-7 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200"
+                  className="min-h-7 pointer-coarse:min-h-[44px] rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={hookBusy}
-                  className="min-h-7 rounded bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                  className="min-h-7 pointer-coarse:min-h-[44px] rounded bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
                 >
                   Guardar webhook
                 </button>
@@ -486,7 +510,7 @@ export function AlertWebhooksSection({
       <dialog
         ref={deleteDialogRef}
         onClose={() => setDeleteTarget(null)}
-        aria-labelledby="delete-webhook-title"
+        aria-labelledby={deleteTarget ? "delete-webhook-title" : undefined}
         className="w-full max-w-md rounded-lg border border-red-800 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
         {deleteTarget && (

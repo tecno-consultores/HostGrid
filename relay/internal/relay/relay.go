@@ -36,6 +36,8 @@ const (
 	// DefaultAuthCacheTTL caps how long an upstream-verified Bearer token hash remains cached.
 	DefaultAuthCacheTTL      = 30 * time.Second
 	coalescedUpstreamTimeout = 2 * time.Minute
+	forwardWriteTimeout      = 60 * time.Second
+	bundleWriteTimeout       = 5 * time.Minute
 	maxAuthCacheEntries      = 4096
 )
 
@@ -74,9 +76,14 @@ type Handler struct {
 	maxCacheBytes  int64
 	authCacheTTL   time.Duration
 	mu             sync.RWMutex
+	pinnedCache    map[string]int
 	authMu         sync.RWMutex
 	authCache      map[string]time.Time
 	flights        flightGroup
+}
+
+func blockRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // NewHandler constructs a hardened DMZ Relay HTTP handler enforcing TLS 1.3 upstream.
@@ -96,31 +103,52 @@ func NewHandler(opts Options) (*Handler, error) {
 	timeout := defaultDuration(opts.Timeout, 30*time.Second)
 	return &Handler{
 		upstream:       parsed,
-		client:         &http.Client{Timeout: timeout, Transport: tr},
-		downloadClient: &http.Client{Timeout: 0, Transport: tr},
+		client:         &http.Client{Timeout: timeout, Transport: tr, CheckRedirect: blockRedirects},
+		downloadClient: &http.Client{Timeout: 0, Transport: tr, CheckRedirect: blockRedirects},
 		cacheDir:       opts.CacheDir,
 		maxForwardSize: defaultInt64(opts.MaxForwardSize, DefaultMaxForwardBytes),
 		maxBundleSize:  defaultInt64(opts.MaxBundleSize, DefaultMaxBundleBytes),
 		maxCacheBytes:  defaultInt64(opts.MaxCacheBytes, DefaultMaxCacheBytes),
 		authCacheTTL:   defaultDuration(opts.AuthCacheTTL, DefaultAuthCacheTTL),
+		pinnedCache:    make(map[string]int),
 		authCache:      make(map[string]time.Time),
 	}, nil
 }
 
 func isPermittedUpstreamScheme(parsed *url.URL) bool {
-	return parsed.Scheme == "https" || isLoopbackHost(parsed.Hostname())
+	if parsed.Scheme == "https" {
+		return true
+	}
+	return parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname())
+}
+
+func validateRawUpstream(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return errors.New("upstream URL is required")
+	}
+	if hasControlBytes(raw) {
+		return errors.New("invalid upstream URL: control characters are not allowed")
+	}
+	return nil
+}
+
+func checkParsedUpstream(parsed *url.URL, parseErr error) error {
+	if parseErr != nil || parsed.Host == "" {
+		return errors.New("invalid upstream URL")
+	}
+	if !isPermittedUpstreamScheme(parsed) {
+		return errors.New("HTTPS is mandatory for non-loopback Control Plane upstream URLs")
+	}
+	return nil
 }
 
 func parseAndValidateUpstream(raw string) (*url.URL, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, errors.New("upstream URL is required")
+	if err := validateRawUpstream(raw); err != nil {
+		return nil, err
 	}
 	parsed, err := url.Parse(strings.TrimRight(raw, "/"))
-	if err != nil || parsed.Host == "" {
-		return nil, errors.New("invalid upstream URL")
-	}
-	if !isPermittedUpstreamScheme(parsed) {
-		return nil, errors.New("HTTPS is mandatory for non-loopback Control Plane upstream URLs")
+	if err := checkParsedUpstream(parsed, err); err != nil {
+		return nil, err
 	}
 	return parsed, nil
 }
@@ -393,7 +421,24 @@ func buildBundleCacheKey(tool, version, arch, action string) string {
 	return fmt.Sprintf("%s__%s.%s", tool, version, action)
 }
 
+func setHandlerWriteDeadline(w http.ResponseWriter, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d))
+}
+
+func (h *Handler) forwardWriteDeadline() time.Duration {
+	if h.client != nil && h.client.Timeout > 0 {
+		if d := h.client.Timeout + 30*time.Second; d > forwardWriteTimeout {
+			return d
+		}
+	}
+	return forwardWriteTimeout
+}
+
 func (h *Handler) handleBundleRequest(w http.ResponseWriter, r *http.Request, tool, version, action string) {
+	setHandlerWriteDeadline(w, bundleWriteTimeout)
 	token, hasToken := extractBearerToken(r.Header.Get("Authorization"))
 	if !hasToken {
 		writeProblem(w, r, http.StatusUnauthorized, "Unauthorized", "Missing or empty agent Bearer token.")
@@ -405,6 +450,16 @@ func (h *Handler) handleBundleRequest(w http.ResponseWriter, r *http.Request, to
 		return
 	}
 	h.serveOrFetchBundle(w, r, token, tool, version, arch, action)
+}
+
+type bundleFetchParams struct {
+	token     string
+	arch      string
+	action    string
+	cacheKey  string
+	cachePath string
+	shaPath   string
+	cacheable bool
 }
 
 func (h *Handler) serveOrFetchBundle(
@@ -420,7 +475,15 @@ func (h *Handler) serveOrFetchBundle(
 	if cacheable && h.isAuthVerified(token) && h.tryServeCachedBundle(w, r, action, cacheKey, cachePath, shaPath) {
 		return
 	}
-	h.fetchAndServeUpstreamBundle(w, r, token, arch, action, cacheKey, cachePath, shaPath, cacheable)
+	h.fetchAndServeUpstreamBundle(w, r, bundleFetchParams{
+		token:     token,
+		arch:      arch,
+		action:    action,
+		cacheKey:  cacheKey,
+		cachePath: cachePath,
+		shaPath:   shaPath,
+		cacheable: cacheable,
+	})
 }
 
 func (h *Handler) tryServeCachedBundle(
@@ -437,57 +500,90 @@ func (h *Handler) tryServeCachedBundle(
 	return true
 }
 
-func (h *Handler) fetchAndServeUpstreamBundle(
-	w http.ResponseWriter,
-	r *http.Request,
-	token, arch, action, cacheKey, cachePath, shaPath string,
-	cacheable bool,
-) {
-	var res bundleFetchResult
-	if cacheable {
-		flightKey := h.buildFlightKey(token, cacheKey)
-		res = h.flights.Do(flightKey, func() bundleFetchResult {
-			return h.executeCoalescedBundleFetch(r, token, arch, action, cachePath, shaPath)
-		})
-	} else {
-		res = h.executeUpstreamBundleFetch(r.Context(), r, token, arch, action, cachePath, shaPath, false)
+func (h *Handler) pinCacheBase(baseName string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pinnedCache == nil {
+		h.pinnedCache = make(map[string]int)
 	}
-	h.writeBundleFetchResult(w, r, action, cacheKey, res)
+	h.pinnedCache[baseName]++
 }
 
-func (h *Handler) executeCoalescedBundleFetch(
-	r *http.Request,
-	token, arch, action, cachePath, shaPath string,
-) bundleFetchResult {
+func (h *Handler) unpinCacheBase(baseName string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pinnedCache[baseName] <= 1 {
+		delete(h.pinnedCache, baseName)
+		h.evictCacheToQuotaLocked(baseName)
+		return
+	}
+	h.pinnedCache[baseName]--
+}
+
+func shouldRetryPoisonedFlight(isFollower, isVerifiedFlight bool, statusCode int) bool {
+	return isFollower && isVerifiedFlight && isAuthFailureStatus(statusCode)
+}
+
+func (h *Handler) fetchAndServeUpstreamBundle(w http.ResponseWriter, r *http.Request, p bundleFetchParams) {
+	if p.cacheable {
+		h.pinCacheBase(p.cacheKey)
+		defer h.unpinCacheBase(p.cacheKey)
+	}
+	res, waitErr := h.resolveUpstreamBundleFetch(r, p)
+	if waitErr != nil {
+		writeProblem(w, r, http.StatusGatewayTimeout, "Gateway Timeout", "Request canceled while waiting for upstream bundle.")
+		return
+	}
+	h.writeBundleFetchResult(w, r, p.action, p.cacheKey, res)
+}
+
+func (h *Handler) resolveUpstreamBundleFetch(r *http.Request, p bundleFetchParams) (bundleFetchResult, error) {
+	if !p.cacheable {
+		return h.executeUpstreamBundleFetch(r.Context(), r, p, false), nil
+	}
+	flightKey, isVerifiedFlight := h.buildFlightKey(p.token, p.cacheKey)
+	res, isFollower, err := h.flights.Do(r.Context(), flightKey, func() bundleFetchResult {
+		return h.executeCoalescedBundleFetch(r, p)
+	})
+	if err != nil {
+		return bundleFetchResult{}, err
+	}
+	if shouldRetryPoisonedFlight(isFollower, isVerifiedFlight, res.statusCode) {
+		return h.executeUpstreamBundleFetch(r.Context(), r, p, true), nil
+	}
+	return res, nil
+}
+
+func (h *Handler) executeCoalescedBundleFetch(r *http.Request, p bundleFetchParams) bundleFetchResult {
 	upCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), coalescedUpstreamTimeout)
 	defer cancel()
-	return h.executeUpstreamBundleFetch(upCtx, r, token, arch, action, cachePath, shaPath, true)
+	return h.executeUpstreamBundleFetch(upCtx, r, p, true)
 }
 
-func (h *Handler) buildFlightKey(token, cacheKey string) string {
+func (h *Handler) buildFlightKey(token, cacheKey string) (string, bool) {
 	if h.isAuthVerified(token) {
-		return "verified|" + cacheKey
+		return "verified|" + cacheKey, true
 	}
-	return authTokenHash(token) + "|" + cacheKey
+	return authTokenHash(token) + "|" + cacheKey, false
 }
 
 func (h *Handler) executeUpstreamBundleFetch(
 	upCtx context.Context,
 	r *http.Request,
-	token, arch, action, cachePath, shaPath string,
+	p bundleFetchParams,
 	cacheable bool,
 ) bundleFetchResult {
-	resp, err := h.doUpstreamBundleRequest(upCtx, r, arch)
+	resp, err := h.doUpstreamBundleRequest(upCtx, r, p.arch)
 	if err != nil {
 		return bundleFetchResult{statusCode: http.StatusBadGateway, problemText: err.Error()}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return h.handleNonOKBundleResponse(token, resp)
+		return h.handleNonOKBundleResponse(p.token, resp)
 	}
-	h.markAuthVerified(token)
-	return h.streamAndValidateBundle(resp, action, cachePath, shaPath, cacheable)
+	h.markAuthVerified(p.token)
+	return h.streamAndValidateBundle(resp, p.action, p.cachePath, p.shaPath, cacheable)
 }
 
 func (h *Handler) doUpstreamBundleRequest(upCtx context.Context, r *http.Request, arch string) (*http.Response, error) {
@@ -582,18 +678,25 @@ func (h *Handler) writeBundleFetchResult(
 	h.streamBundleFileResult(w, r, action, cacheKey, res)
 }
 
+func (h *Handler) openFetchedBundleFile(res bundleFetchResult) (*os.File, error) {
+	if res.cachePath != "" {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		return os.Open(res.cachePath) // #nosec G304 -- path created inside validated cacheDir
+	}
+	return os.Open(res.tempPath) // #nosec G304 -- path created inside validated TempDir
+}
+
 func (h *Handler) streamBundleFileResult(
 	w http.ResponseWriter,
 	r *http.Request,
 	action, cacheKey string,
 	res bundleFetchResult,
 ) {
-	path := res.cachePath
-	if path == "" {
-		path = res.tempPath
-		defer func() { _ = os.Remove(path) }()
+	if res.cachePath == "" && res.tempPath != "" {
+		defer func() { _ = os.Remove(res.tempPath) }()
 	}
-	f, err := os.Open(path) // #nosec G304 -- path created inside validated cacheDir/TempDir
+	f, err := h.openFetchedBundleFile(res)
 	if err != nil {
 		writeProblem(w, r, http.StatusBadGateway, "Bad Gateway", "Cached bundle unavailable.")
 		return
@@ -629,6 +732,7 @@ func (h *Handler) readForwardPayload(r *http.Request) (io.Reader, int, string) {
 }
 
 func (h *Handler) forwardRequest(w http.ResponseWriter, r *http.Request) {
+	setHandlerWriteDeadline(w, h.forwardWriteDeadline())
 	bodyReader, errStatus, errMsg := h.readForwardPayload(r)
 	if errStatus != 0 {
 		writeProblem(w, r, errStatus, http.StatusText(errStatus), errMsg)

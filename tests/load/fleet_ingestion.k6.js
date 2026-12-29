@@ -20,6 +20,7 @@ export const options = {
   thresholds: {
     http_req_failed: ["rate<0.01"],
     checks: ["rate>0.99"],
+    "checks{phase:teardown}": ["rate==1"],
     "http_req_duration{endpoint:heartbeat}": ["p(95)<500"],
     "http_req_duration{endpoint:snapshot}": ["p(95)<2500"],
     "http_req_duration{endpoint:audit_verify}": ["p(95)<1500"],
@@ -113,10 +114,15 @@ export function setup() {
     JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
     { headers: { "Content-Type": "application/json" } }
   );
-  check(loginRes, {
-    "fleet setup login succeeded": (r) => r.status === 200 && Boolean(r.json("access_token")),
+  const adminToken = loginRes.status === 200 ? loginRes.json("access_token") : null;
+  const loginOk = check(loginRes, {
+    "fleet setup login succeeded": (r) => r.status === 200 && Boolean(adminToken),
   });
-  const adminToken = loginRes.json("access_token");
+  if (!loginOk || !adminToken) {
+    throw new Error(
+      `fleet setup admin login failed: status=${loginRes.status} body=${String(loginRes.body || "").slice(0, 200)}`
+    );
+  }
   const adminHeaders = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${adminToken}`,
@@ -129,16 +135,22 @@ export function setup() {
       JSON.stringify({ label: `k6-fleet-${i}`, environment: "prod", ttl_minutes: 30 }),
       { headers: adminHeaders }
     );
-    check(tokenRes, {
-      "fleet setup token created": (r) => r.status === 201 && Boolean(r.json("enrollment_token")),
+    const enrollmentToken = tokenRes.status === 201 ? tokenRes.json("enrollment_token") : null;
+    const tokenOk = check(tokenRes, {
+      "fleet setup token created": (r) => r.status === 201 && Boolean(enrollmentToken),
     });
+    if (!tokenOk || !enrollmentToken) {
+      throw new Error(
+        `fleet setup enrollment token failed for agent ${i}: status=${tokenRes.status} body=${String(tokenRes.body || "").slice(0, 200)}`
+      );
+    }
 
     const hostname = `k6-fleet-node-${String(i).padStart(3, "0")}`;
     const machineIdHash = makeMachineIdHash(i + 1);
     const regRes = http.post(
       `${BASE_URL}/api/v1/enrollments/register`,
       JSON.stringify({
-        enrollment_token: tokenRes.json("enrollment_token"),
+        enrollment_token: enrollmentToken,
         hostname,
         machine_id_hash: machineIdHash,
         os_family: "debian",
@@ -152,13 +164,20 @@ export function setup() {
       }),
       { headers: { "Content-Type": "application/json" } }
     );
-    check(regRes, {
+    const hostId = regRes.status === 201 ? regRes.json("host_id") : null;
+    const agentCred = regRes.status === 201 ? regRes.json("agent_credential") : null;
+    const regOk = check(regRes, {
       "fleet setup agent enrolled": (r) =>
-        r.status === 201 && Boolean(r.json("host_id")) && Boolean(r.json("agent_credential")),
+        r.status === 201 && Boolean(hostId) && Boolean(agentCred),
     });
+    if (!regOk || !hostId || !agentCred) {
+      throw new Error(
+        `fleet setup agent enrollment failed for ${hostname}: status=${regRes.status} body=${String(regRes.body || "").slice(0, 200)}`
+      );
+    }
     agents.push({
-      host_id: regRes.json("host_id"),
-      agent_credential: regRes.json("agent_credential"),
+      host_id: hostId,
+      agent_credential: agentCred,
       hostname,
       machine_id_hash: machineIdHash,
     });
@@ -212,34 +231,51 @@ export function teardown(data) {
     headers: adminHeaders,
     tags: { endpoint: "hosts_list" },
   });
-  check(hostsRes, {
-    "teardown fleet hosts persisted": (r) =>
-      r.status === 200 && Number(r.json("total")) >= data.agents.length,
-  });
+  check(
+    hostsRes,
+    {
+      "teardown fleet hosts persisted": (r) =>
+        r.status === 200 && Number(r.json("total")) >= data.agents.length,
+    },
+    { phase: "teardown" }
+  );
 
   const wormRes = http.get(`${BASE_URL}/api/v1/audit/verify`, {
     headers: adminHeaders,
     tags: { endpoint: "audit_verify" },
   });
-  check(wormRes, {
-    "teardown WORM audit chain intact under concurrent fleet load": (r) =>
-      r.status === 200 && r.json("valid") === true,
-  });
+  const wormValid = wormRes.status === 200 && wormRes.json("valid") === true;
+  check(
+    wormRes,
+    {
+      "teardown WORM audit chain intact under concurrent fleet load": () => wormValid,
+    },
+    { phase: "teardown" }
+  );
+  if (!wormValid) {
+    throw new Error(
+      `WORM audit chain verification failed in teardown: status=${wormRes.status} body=${String(wormRes.body || "").slice(0, 300)}`
+    );
+  }
 
   const metricsRes = http.get(`${BASE_URL}/api/v1/ops/metrics`, {
     headers: adminHeaders,
     tags: { endpoint: "metrics" },
   });
   const metricsBody = String(metricsRes.body || "");
-  const metricsOk = check(metricsRes, {
-    "teardown Prometheus metrics aggregated cleanly": (r) =>
-      r.status === 200 &&
-      metricsBody.includes("hostgrid_hosts_total") &&
-      metricsBody.includes("hostgrid_audit_logs_total") &&
-      metricsBody.includes("hostgrid_http_requests_total") &&
-      metricsBody.includes('path="/snapshots"') &&
-      metricsBody.includes('path="/agents/{host_id}/heartbeat"'),
-  });
+  const metricsOk = check(
+    metricsRes,
+    {
+      "teardown Prometheus metrics aggregated cleanly": (r) =>
+        r.status === 200 &&
+        metricsBody.includes("hostgrid_hosts_total") &&
+        metricsBody.includes("hostgrid_audit_logs_total") &&
+        metricsBody.includes("hostgrid_http_requests_total") &&
+        metricsBody.includes('path="/snapshots"') &&
+        metricsBody.includes('path="/agents/{host_id}/heartbeat"'),
+    },
+    { phase: "teardown" }
+  );
   if (!metricsOk) {
     console.error(`metrics check failed status=${metricsRes.status} sample=${metricsBody.slice(0, 600)}`);
   }

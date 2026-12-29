@@ -59,7 +59,7 @@ export function HostDetailPage() {
         setHost(hostRes);
         setSnapshots(snapRes.items ?? []);
         setSnapshotsTotal(snapRes.total ?? (snapRes.items ?? []).length);
-        const initialSnap = hostRes.latest_snapshot_id ?? snapRes.items?.[0]?.id ?? "";
+        const initialSnap = hostRes?.latest_snapshot_id ?? snapRes.items?.[0]?.id ?? "";
         setSelectedSnapshotId(initialSnap);
       })
       .catch((err) => {

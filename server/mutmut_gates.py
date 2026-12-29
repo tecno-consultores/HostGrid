@@ -13,10 +13,17 @@ from pathlib import Path
 MIN_MSI_PCT = 80.0
 
 
-def evaluate_mutmut_results(killed: int, survived: int, timeout: int, suspicious: int) -> float:
-    """Compute Mutation Score Indicator (MSI) percentage; fail closed on zero mutants."""
-    total = killed + survived + timeout + suspicious
-    if total == 0:
+def evaluate_mutmut_results(
+    killed: int,
+    survived: int,
+    timeout: int,
+    suspicious: int,
+    no_tests: int = 0,
+    not_checked: int = 0,
+) -> float:
+    """Compute Mutation Score Indicator (MSI) percentage; fail closed on zero/untested mutants."""
+    total = killed + survived + timeout + suspicious + no_tests + not_checked
+    if total == 0 or no_tests > 0 or not_checked > 0:
         return 0.0
     return ((killed + timeout) / total) * 100.0
 
@@ -38,6 +45,8 @@ def _load_cicd_stats(stats_path: Path) -> dict[str, int]:
         "survived": int(raw.get("survived", 0)),
         "timeout": int(raw.get("timeout", 0)),
         "suspicious": int(raw.get("suspicious", 0)),
+        "no_tests": int(raw.get("no_tests", 0)),
+        "not_checked": int(raw.get("not_checked", 0)),
     }
 
 
@@ -60,18 +69,25 @@ def _write_summary(report_path: Path, counts: dict[str, int], msi: float) -> Non
     report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     sys.stdout.write(
         f"Mutmut MSI: {msi:.2f}% (killed={counts['killed']}, survived={counts['survived']}, "
-        f"timeout={counts['timeout']}, suspicious={counts['suspicious']}, total={total})\n"
+        f"timeout={counts['timeout']}, suspicious={counts['suspicious']}, "
+        f"no_tests={counts['no_tests']}, not_checked={counts['not_checked']}, total={total})\n"
     )
 
 
+def _run_self_check() -> int:
+    ok = (
+        evaluate_mutmut_results(0, 0, 0, 0) == 0.0
+        and evaluate_mutmut_results(8, 2, 0, 0) == MIN_MSI_PCT
+        and evaluate_mutmut_results(10, 0, 0, 0, no_tests=1) == 0.0
+        and evaluate_mutmut_results(10, 0, 0, 0, not_checked=1) == 0.0
+    )
+    return 0 if ok else 1
+
+
 def main() -> int:
-    """Execute real mutmut suite and enforce MSI >= 80.0% (fail-closed on 0 mutants)."""
+    """Execute real mutmut suite and enforce MSI >= 80.0% (fail-closed on 0/untested mutants)."""
     if len(sys.argv) > 1 and sys.argv[1] == "--check-self":
-        ok = (
-            evaluate_mutmut_results(0, 0, 0, 0) == 0.0
-            and evaluate_mutmut_results(8, 2, 0, 0) == MIN_MSI_PCT
-        )
-        return 0 if ok else 1
+        return _run_self_check()
 
     default_report = str(Path(tempfile.gettempdir()) / "mutmut-summary.json")
     report_path = Path(os.environ.get("MUTMUT_REPORT_PATH", default_report))
@@ -87,8 +103,16 @@ def main() -> int:
         counts["survived"],
         counts["timeout"],
         counts["suspicious"],
+        no_tests=counts["no_tests"],
+        not_checked=counts["not_checked"],
     )
     _write_summary(report_path, counts, msi)
+    if counts["no_tests"] > 0 or counts["not_checked"] > 0:
+        sys.stderr.write(
+            f"Fail-closed: untested mutants detected "
+            f"(no_tests={counts['no_tests']}, not_checked={counts['not_checked']})\n"
+        )
+        return 1
     if msi < MIN_MSI_PCT:
         sys.stderr.write(f"Mutation score {msi:.2f}% below threshold {MIN_MSI_PCT:.1f}%\n")
         return 1

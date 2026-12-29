@@ -11,10 +11,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tecno-consultores/HostGrid/agent/internal/tools"
 )
@@ -212,5 +215,131 @@ func TestInstallVerifiedBundleRejectsTamperAndZipSlip(t *testing.T) {
 	symManifest := makeSignedManifest(t, priv, symArchive)
 	if _, err := tools.InstallVerifiedBundle(symManifest, pubB64, bytes.NewReader(symArchive), t.TempDir()); err == nil {
 		t.Fatal("expected symlink rejection, got nil")
+	}
+
+	// Tar archive exceeding maxTarEntries (2000) MUST be rejected during extraction.
+	manyEntries := make(map[string]struct {
+		content  string
+		typeflag byte
+		mode     int64
+	}, 2002)
+	manyEntries["lynis"] = struct {
+		content  string
+		typeflag byte
+		mode     int64
+	}{content: "#!/bin/sh\n"}
+	for i := 0; i < 2001; i++ {
+		manyEntries[fmt.Sprintf("include/f-%04d", i)] = struct {
+			content  string
+			typeflag byte
+			mode     int64
+		}{content: "x", mode: 0o600}
+	}
+	bombArchive := buildTestTarGz(t, manyEntries)
+	bombManifest := makeSignedManifest(t, priv, bombArchive)
+	if _, err := tools.InstallVerifiedBundle(bombManifest, pubB64, bytes.NewReader(bombArchive), t.TempDir()); err == nil || !strings.Contains(err.Error(), "entry count") {
+		t.Fatalf("expected tar entry count cap error, got %v", err)
+	}
+}
+
+func TestBundleIntegrityCoversIncludesPluginsAndFailsOnContextTimeout(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	fakeLynis := "#!/bin/sh\n" +
+		"REPORT=\"\"\n" +
+		"while [ \"$#\" -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"--report-file\" ]; then shift; REPORT=\"$1\"; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"printf 'lynis_version=3.1.4\\n' > \"$REPORT\"\n"
+
+	archive := buildTestTarGz(t, map[string]struct {
+		content  string
+		typeflag byte
+		mode     int64
+	}{
+		"lynis":            {content: fakeLynis, mode: 0o700},
+		"include/consts":   {content: "CONST=1\n", mode: 0o600},
+		"plugins/plugin_a": {content: "PLUGIN=1\n", mode: 0o600},
+	})
+	manifest := makeSignedManifest(t, priv, archive)
+	toolsDir := t.TempDir()
+
+	installedDir, err := tools.InstallVerifiedBundle(manifest, pubB64, bytes.NewReader(archive), toolsDir)
+	if err != nil {
+		t.Fatalf("InstallVerifiedBundle failed: %v", err)
+	}
+
+	assertTamperRejected := func(label string, tamper func(), restore func()) {
+		t.Helper()
+		tamper()
+		if _, hit, err := tools.ResolveCachedBundle(manifest, pubB64, toolsDir); err != nil || hit {
+			t.Fatalf("%s: expected ResolveCachedBundle miss, got hit=%v err=%v", label, hit, err)
+		}
+		if found := tools.FindLatestInstalledTool(toolsDir, "lynis"); found != "" {
+			t.Fatalf("%s: expected FindLatestInstalledTool empty, got %q", label, found)
+		}
+		if _, err := tools.RunIsolatedLynis(context.Background(), installedDir); err == nil {
+			t.Fatalf("%s: expected RunIsolatedLynis to reject tampered bundle", label)
+		}
+		restore()
+	}
+
+	includePath := filepath.Join(installedDir, "include", "consts")
+	pluginPath := filepath.Join(installedDir, "plugins", "plugin_a")
+	roguePath := filepath.Join(installedDir, "plugins", "rogue.sh")
+
+	assertTamperRejected("tamper include/*",
+		func() { _ = os.WriteFile(includePath, []byte("CONST=PWNED\n"), 0o600) },
+		func() { _ = os.WriteFile(includePath, []byte("CONST=1\n"), 0o600) },
+	)
+	assertTamperRejected("tamper plugins/*",
+		func() { _ = os.WriteFile(pluginPath, []byte("PLUGIN=PWNED\n"), 0o600) },
+		func() { _ = os.WriteFile(pluginPath, []byte("PLUGIN=1\n"), 0o600) },
+	)
+	assertTamperRejected("drop rogue file in plugins/",
+		func() { _ = os.WriteFile(roguePath, []byte("evil\n"), 0o600) },
+		func() { _ = os.Remove(roguePath) },
+	)
+	assertTamperRejected("delete include/*",
+		func() { _ = os.Remove(includePath) },
+		func() { _ = os.WriteFile(includePath, []byte("CONST=1\n"), 0o600) },
+	)
+	assertTamperRejected("replace plugin with symlink",
+		func() {
+			_ = os.Remove(pluginPath)
+			_ = os.Symlink(includePath, pluginPath)
+		},
+		func() {
+			_ = os.Remove(pluginPath)
+			_ = os.WriteFile(pluginPath, []byte("PLUGIN=1\n"), 0o600)
+		},
+	)
+
+	// Slow lynis writing a partial report then sleeping past context deadline MUST fail (Executed: false).
+	slowDir := t.TempDir()
+	slowScript := "#!/bin/sh\n" +
+		"REPORT=\"\"\n" +
+		"while [ \"$#\" -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"--report-file\" ]; then shift; REPORT=\"$1\"; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"printf 'lynis_version=3.1.4\\n' > \"$REPORT\"\n" +
+		"sleep 5\n"
+	if err := os.WriteFile(filepath.Join(slowDir, "lynis"), []byte(slowScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	payload, runErr := tools.RunIsolatedLynis(timeoutCtx, slowDir)
+	if runErr == nil || !errors.Is(runErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on timed-out lynis, got payload=%+v err=%v", payload, runErr)
+	}
+	if payload.Executed {
+		t.Fatalf("timed-out lynis must NOT return Executed=true, got %+v", payload)
 	}
 }

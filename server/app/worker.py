@@ -38,7 +38,10 @@ async def run_standalone_worker() -> None:
         ca_cert=settings.hostgrid_syslog_ca_cert,
     )
     metrics = MetricsRegistry(multiproc_dir=settings.hostgrid_metrics_multiproc_dir)
-    engine, session_factory = create_engine_and_sessionmaker(settings.database_url)
+    engine, session_factory = create_engine_and_sessionmaker(
+        settings.database_url,
+        audit_hmac_key=settings.hostgrid_audit_hmac_key,
+    )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

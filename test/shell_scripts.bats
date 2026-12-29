@@ -400,44 +400,30 @@ EOF
   chmod 0755 "$tmpdir/bin/logger"
   printf '{"host_id":"test"}\n' > "$tmpdir/agent.json"
 
-  run env PATH="$tmpdir/bin:$PATH" \
-    NAME="fake-agent" \
-    DAEMON="$tmpdir/bin/fake-agent" \
-    CONFIG="$tmpdir/agent.json" \
-    PIDFILE="$tmpdir/agent.pid" \
-    LOGFILE="$tmpdir/agent.log" \
-    HOSTGRID_SYSLOG=1 \
-    sh deploy/sysvinit/hostgrid-agent start
+  run_sysv() {
+    env PATH="$tmpdir/bin:$PATH" \
+      NAME="fake-agent" \
+      DAEMON="$tmpdir/bin/fake-agent" \
+      CONFIG="$tmpdir/agent.json" \
+      PIDFILE="$tmpdir/agent.pid" \
+      LOGFILE="$tmpdir/agent.log" \
+      HOSTGRID_SYSLOG=1 \
+      sh deploy/sysvinit/hostgrid-agent "$1"
+  }
+
+  run run_sysv start
   [ "$status" -eq 0 ]
   [ -f "$tmpdir/agent.pid" ]
 
-  run env PATH="$tmpdir/bin:$PATH" \
-    NAME="fake-agent" \
-    DAEMON="$tmpdir/bin/fake-agent" \
-    CONFIG="$tmpdir/agent.json" \
-    PIDFILE="$tmpdir/agent.pid" \
-    HOSTGRID_SYSLOG=1 \
-    sh deploy/sysvinit/hostgrid-agent status
+  run run_sysv status
   [ "$status" -eq 0 ]
 
-  run env PATH="$tmpdir/bin:$PATH" \
-    NAME="fake-agent" \
-    DAEMON="$tmpdir/bin/fake-agent" \
-    CONFIG="$tmpdir/agent.json" \
-    PIDFILE="$tmpdir/agent.pid" \
-    HOSTGRID_SYSLOG=1 \
-    sh deploy/sysvinit/hostgrid-agent stop
+  run run_sysv stop
   [ "$status" -eq 0 ]
   [ ! -e "$tmpdir/agent.pid.pipe" ]
   grep -Fq "agent started" "$tmpdir/syslog.out"
 
-  run env PATH="$tmpdir/bin:$PATH" \
-    NAME="fake-agent" \
-    DAEMON="$tmpdir/bin/fake-agent" \
-    CONFIG="$tmpdir/agent.json" \
-    PIDFILE="$tmpdir/agent.pid" \
-    HOSTGRID_SYSLOG=1 \
-    sh deploy/sysvinit/hostgrid-agent status
+  run run_sysv status
   [ "$status" -eq 3 ]
   rm -rf "$tmpdir"
 }
@@ -577,16 +563,65 @@ EOF
   rm -rf "$tmpdir"
 }
 
-@test "backup-postgres.sh and restore-postgres.sh validate flags and reject missing inputs cleanly" {
-  run sh scripts/backup-postgres.sh --help
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"Usage"* || "$output" == *"backup"* || "$output" == *"Uso"* ]]
-
-  run sh scripts/restore-postgres.sh --help
-  [ "$status" -eq 0 ]
-
+@test "scripts/restore-postgres.sh enforces .sha256, WORM broken-link failure vs pass, and hostgrid_app grant re-application" {
   run sh scripts/restore-postgres.sh --file /nonexistent/hostgrid-missing.dump
   [ "$status" -ne 0 ]
+
+  tmpdir="$(mktemp -d /tmp/hostgrid-restore-test.XXXXXX)"
+  mkdir -p "$tmpdir/bin"
+  printf 'PGDMP' > "$tmpdir/test.dump"
+
+  cat > "$tmpdir/bin/docker" <<'EOF'
+#!/bin/sh
+printf 'DOCKER_CALL:%s\n' "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"psql "*)
+    printf '%s\n' "${MOCK_WORM_STATUS:-5|0}"
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$tmpdir/bin/docker"
+
+  # Missing .sha256 file must fail closed with exit 2
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/docker.log" \
+    sh scripts/restore-postgres.sh --file "$tmpdir/test.dump" \
+    --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"missing checksum file"* ]]
+
+  printf '0000000000000000000000000000000000000000000000000000000000000000  test.dump\n' > "$tmpdir/test.dump.sha256"
+
+  # WORM broken-link 1|1 must fail non-zero
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/docker.log" MOCK_WORM_STATUS="1|1" \
+    sh scripts/restore-postgres.sh --file "$tmpdir/test.dump" \
+    --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"broken links"* ]]
+
+  # WORM intact 5|0 must succeed and re-apply hostgrid_app least-privilege grants
+  : > "$tmpdir/docker.log"
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/docker.log" MOCK_WORM_STATUS="5|0" \
+    sh scripts/restore-postgres.sh --file "$tmpdir/test.dump" \
+    --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"registros WORM audit_logs=5, enlaces rotos=0"* ]]
+  grep -Fq -- '--cap-drop=ALL' "$tmpdir/docker.log"
+  grep -Fq -- '--cpus=2' "$tmpdir/docker.log"
+  grep -Fq -- '--memory=1g' "$tmpdir/docker.log"
+  grep -Fq -- '--pids-limit=256' "$tmpdir/docker.log"
+  grep -Fq 'postgres:17-alpine@sha256:' "$tmpdir/docker.log"
+  grep -Fq "rolname = 'hostgrid_app'" "$tmpdir/docker.log"
+  grep -Fq 'REVOKE CREATE ON SCHEMA public' "$tmpdir/docker.log"
+  grep -Fq 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public' "$tmpdir/docker.log"
+  grep -Fq 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs' "$tmpdir/docker.log"
+  grep -Fq 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE alembic_version' "$tmpdir/docker.log"
+
+  grep -Fq 'umask 0077' scripts/backup-postgres.sh
+  grep -Fq 'umask 0077' scripts/restore-postgres.sh
+  grep -Fq 'postgres:17-alpine@sha256:' scripts/backup-postgres.sh
+  rm -rf "$tmpdir"
 }
 
 @test "scripts/test-patching-real-distros.sh orchestrates offline Go build and real Debian container run" {
@@ -704,19 +739,581 @@ EOF
   rm -rf "$tmpdir"
 }
 
-@test "Ola 0 hardening: zero docker.sock mounts, pinned Dockerfiles, and socketless chaos-proxy" {
+@test "Ola 0 hardening (REQ-001/REQ-002): zero docker.sock mounts, pinned Dockerfiles, and hardened socketless chaos-proxy" {
   ! grep -Fq '/var/run/docker.sock' docker-compose.qa.yml
   ! grep -Fq '/var/run/docker.sock' scripts/make-in-docker.sh
+  ! grep -Fq -- '--network host' Makefile
   grep -Fq 'chaos-proxy:' docker-compose.qa.yml
+  grep -Fq 'res.headersSent' docker-compose.qa.yml
+  grep -Fq "process.on('SIGTERM'" docker-compose.qa.yml
   grep -Fq '@sha256:' deploy/Dockerfile.make
   grep -Fq '@sha256:' deploy/Dockerfile.packager
   grep -Fq 'db-migrate:' deploy/docker-compose.yml
+  grep -Fq 'db-migrate:' deploy/docker-compose.integration.yml
   grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY' deploy/docker-compose.yml
   grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY' deploy/docker-compose.integration.yml
+  grep -Fq 'HOSTGRID_RUN_MIGRATIONS=false' deploy/.env.example
   grep -Fq -- '-v "$TMP_DIR:$TMP_DIR"' scripts/integration-e2e.sh
 }
 
-@test "HostGrid CI keeps PR gate only and forbids GitHub Actions release/package publishing" {
+@test "REQ-001 / D-04 OPT-A: scripts/make-in-docker.sh fails closed (exit 2) on Docker targets when host make is absent" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-makeindocker.XXXXXX)"
+  mkdir -p "$tmpdir/bin"
+  for tool in sh bash dirname id; do
+    tool_path="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tool_path" ] && ln -sf "$tool_path" "$tmpdir/bin/$tool"
+  done
+  cat > "$tmpdir/bin/docker" <<EOF
+#!/bin/sh
+printf 'docker %s\n' "\$*" >> "$tmpdir/docker.log"
+exit 0
+EOF
+  chmod 0755 "$tmpdir/bin/docker"
+
+  # Disallowed Docker-orchestrating target must exit 2 BEFORE calling docker (POSIX sh + bash kcov)
+  run env PATH="$tmpdir/bin" /bin/sh scripts/make-in-docker.sh lint-agent
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"host 'make' is required"* ]]
+  [[ "$output" == *"REQ-001"* ]]
+  [ ! -e "$tmpdir/docker.log" ]
+
+  run env PATH="$tmpdir/bin" bash scripts/make-in-docker.sh lint-agent
+  [ "$status" -eq 2 ]
+  [ ! -e "$tmpdir/docker.log" ]
+
+  # Explicit read-only target `help` is allowed via socketless --network none container
+  run env PATH="$tmpdir/bin" bash scripts/make-in-docker.sh help
+  [ "$status" -eq 0 ]
+  grep -Fq -- '--network none' "$tmpdir/docker.log"
+  ! grep -Fq '/var/run/docker.sock' "$tmpdir/docker.log"
+  rm -rf "$tmpdir"
+}
+
+@test "agentless/collect_posix.sh handles CentOS 6.10 redhat-release, os-release without VERSION_ID, and BSD netstat -an IP preservation" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-legacy.XXXXXX)"
+
+  # CentOS 6.10 via /etc/redhat-release (no /etc/os-release)
+  mkdir -p "$tmpdir/centos6/etc" "$tmpdir/centos6/proc/sys/kernel"
+  printf 'centos6-legacy\n' > "$tmpdir/centos6/proc/sys/kernel/hostname"
+  printf 'CentOS release 6.10 (Final)\n' > "$tmpdir/centos6/etc/redhat-release"
+  run env HOSTGRID_ROOT_DIR="$tmpdir/centos6" HOSTGRID_DISABLE_HOST_BINARIES=1 sh agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"os_family":"centos"'* ]]
+  [[ "$output" == *'"os_version":"6.10"'* ]]
+
+  # /etc/redhat-release without numeric version falls back to unknown under bash (kcov-traced)
+  mkdir -p "$tmpdir/rhel-nodigit/etc" "$tmpdir/rhel-nodigit/proc/sys/kernel"
+  printf 'rhel-custom\n' > "$tmpdir/rhel-nodigit/proc/sys/kernel/hostname"
+  printf 'Red Hat Enterprise Linux Server\n' > "$tmpdir/rhel-nodigit/etc/redhat-release"
+  run env HOSTGRID_ROOT_DIR="$tmpdir/rhel-nodigit" HOSTGRID_DISABLE_HOST_BINARIES=1 bash agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"os_family":"rhel"'* ]]
+  [[ "$output" == *'"os_version":"unknown"'* ]]
+
+  # /etc/os-release lacking VERSION_ID must not abort under set -eu
+  mkdir -p "$tmpdir/noversion/etc" "$tmpdir/noversion/proc/sys/kernel"
+  printf 'debian-rolling\n' > "$tmpdir/noversion/proc/sys/kernel/hostname"
+  printf 'ID=debian\nNAME="Debian GNU/Linux"\n' > "$tmpdir/noversion/etc/os-release"
+  run env HOSTGRID_ROOT_DIR="$tmpdir/noversion" HOSTGRID_DISABLE_HOST_BINARIES=1 sh agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"os_family":"debian"'* ]]
+  [[ "$output" == *'"os_version":"unknown"'* ]]
+
+  # BSD netstat -an fallback preserves full IPv4 (127.0.0.1) and IPv6 (::1) addresses
+  mkdir -p "$tmpdir/bsd-bin"
+  for tool in sh awk tr sed sha256sum shasum openssl date uname cat cut basename; do
+    tool_path="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tool_path" ] && ln -sf "$tool_path" "$tmpdir/bsd-bin/$tool"
+  done
+  cat > "$tmpdir/bsd-bin/netstat" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-tulnp" ]; then
+  exit 1
+fi
+printf 'Proto Recv-Q Send-Q Local Address          Foreign Address        (state)\n'
+printf 'tcp4       0      0 127.0.0.1.5432         *.*                    LISTEN\n'
+printf 'tcp6       0      0 ::1:8443               *:*                    LISTEN\n'
+EOF
+  chmod 0755 "$tmpdir/bsd-bin/netstat"
+
+  run env PATH="$tmpdir/bsd-bin" HOSTGRID_ROOT_DIR="$tmpdir/centos6" HOSTGRID_DISABLE_HOST_BINARIES=0 /bin/sh agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"proto":"tcp","local_addr":"127.0.0.1","port":5432'* ]]
+  [[ "$output" == *'"proto":"tcp6","local_addr":"::1","port":8443'* ]]
+  rm -rf "$tmpdir"
+}
+
+@test "tools-packaging/build_linux_packages.sh generated .deb prerm skips stop on upgrade, stops on remove, and ensures hostgrid group" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-pkg-prerm.XXXXXX)"
+  mkdir -p "$tmpdir/bin" "$tmpdir/run-systemd"
+  sed -n '/^write_service_prerm()/,/^}/p' tools-packaging/build_linux_packages.sh > "$tmpdir/funcs.sh"
+  sed -n '/^write_relay_postinst()/,/^}/p' tools-packaging/build_linux_packages.sh >> "$tmpdir/funcs.sh"
+
+  sh -c '. "$1"; write_service_prerm hostgrid-agent "$2"; write_relay_postinst "$3"' _ \
+    "$tmpdir/funcs.sh" "$tmpdir/prerm" "$tmpdir/postinst"
+  run sh -n "$tmpdir/prerm"
+  [ "$status" -eq 0 ]
+  run sh -n "$tmpdir/postinst"
+  [ "$status" -eq 0 ]
+
+  cat > "$tmpdir/bin/systemctl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$tmpdir/systemctl.log"
+EOF
+  chmod 0755 "$tmpdir/bin/systemctl"
+
+  # .deb upgrade MUST NOT stop or disable the running service
+  run env HOSTGRID_SYSTEMD_RUN_DIR="$tmpdir/run-systemd" PATH="$tmpdir/bin:$PATH" \
+    sh "$tmpdir/prerm" upgrade 0.3.3
+  [ "$status" -eq 0 ]
+  [ ! -s "$tmpdir/systemctl.log" ]
+
+  # .deb remove MUST stop and disable the service
+  run env HOSTGRID_SYSTEMD_RUN_DIR="$tmpdir/run-systemd" PATH="$tmpdir/bin:$PATH" \
+    sh "$tmpdir/prerm" remove
+  [ "$status" -eq 0 ]
+  grep -Fq "stop hostgrid-agent.service" "$tmpdir/systemctl.log"
+  grep -Fq "disable hostgrid-agent.service" "$tmpdir/systemctl.log"
+
+  # Relay postinst and deploy/install-host.sh must create group hostgrid before chown
+  grep -Fq 'getent group hostgrid' "$tmpdir/postinst"
+  grep -Fq 'groupadd --system hostgrid' "$tmpdir/postinst"
+  grep -Fq 'useradd --system -g hostgrid' "$tmpdir/postinst"
+  grep -Fq 'getent group hostgrid' deploy/install-host.sh
+  grep -Fq 'groupadd --system hostgrid' deploy/install-host.sh
+  grep -Fq 'useradd --system -g hostgrid' deploy/install-host.sh
+  rm -rf "$tmpdir"
+}
+
+@test "deploy/generate-pki.sh generates valid mTLS PEM certificates and Ed25519 keys with strict 0700/0600 permissions" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-pki-real.XXXXXX)"
+  run sh deploy/generate-pki.sh --out-dir "$tmpdir/certs" --days 30
+  [ "$status" -eq 0 ]
+
+  [ "$(stat -c '%a' "$tmpdir/certs")" = "700" ]
+  [ "$(stat -c '%a' "$tmpdir/certs/ca")" = "700" ]
+  [ "$(stat -c '%a' "$tmpdir/certs/ed25519")" = "700" ]
+  [ "$(stat -c '%a' "$tmpdir/certs/ca/ca.key")" = "600" ]
+  [ "$(stat -c '%a' "$tmpdir/certs/server/server.key")" = "600" ]
+  [ "$(stat -c '%a' "$tmpdir/certs/ed25519/bundle-signing.key")" = "600" ]
+  [ "$(stat -c '%a' "$tmpdir/certs/ed25519/bundle-signing.priv.b64")" = "600" ]
+
+  run openssl x509 -in "$tmpdir/certs/ca/ca.crt" -noout -subject
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"HostGrid Internal Root CA"* ]]
+
+  run openssl verify -CAfile "$tmpdir/certs/ca/ca.crt" "$tmpdir/certs/server/server.crt"
+  [ "$status" -eq 0 ]
+
+  run openssl pkey -in "$tmpdir/certs/ed25519/bundle-signing.key" -pubout -noout
+  [ "$status" -eq 0 ]
+
+  # Overwrite without --force must fail closed
+  run sh deploy/generate-pki.sh --out-dir "$tmpdir/certs" --days 30
+  [ "$status" -ne 0 ]
+  rm -rf "$tmpdir"
+}
+
+@test "tools-packaging/build_lynis_bundle.sh creates verifiable Ed25519-signed tarball, 0600 key, and rejects symlinks" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-lynis-real.XXXXXX)"
+  mkdir -p "$tmpdir/src" "$tmpdir/out" "$tmpdir/keys"
+  printf '#!/bin/sh\necho lynis-ok\n' > "$tmpdir/src/lynis"
+  chmod 0755 "$tmpdir/src/lynis"
+  printf '# profile\n' > "$tmpdir/src/default.prf"
+
+  run env KEY_DIR="$tmpdir/keys" sh tools-packaging/build_lynis_bundle.sh \
+    --source-dir "$tmpdir/src" --version 3.1.4 --out-dir "$tmpdir/out" --generate-key
+  [ "$status" -eq 0 ]
+  [ -f "$tmpdir/out/lynis-3.1.4-portable.tar.gz" ]
+  [ -f "$tmpdir/out/lynis-3.1.4-portable.manifest.json" ]
+  [ -f "$tmpdir/out/lynis-3.1.4-portable.manifest.sig" ]
+  [ "$(stat -c '%a' "$tmpdir/keys")" = "700" ]
+  [ "$(stat -c '%a' "$tmpdir/keys/hostgrid-bundle-ed25519.key")" = "600" ]
+
+  tar -tzf "$tmpdir/out/lynis-3.1.4-portable.tar.gz" | grep -Fq 'lynis'
+  base64 -d "$tmpdir/out/lynis-3.1.4-portable.manifest.sig" > "$tmpdir/manifest.sig.bin"
+  run openssl pkeyutl -verify -pubin \
+    -inkey "$tmpdir/keys/hostgrid-bundle-ed25519.pub" \
+    -rawin \
+    -in "$tmpdir/out/lynis-3.1.4-portable.manifest.json" \
+    -sigfile "$tmpdir/manifest.sig.bin"
+  [ "$status" -eq 0 ]
+
+  # Symlink inside source tree MUST be rejected
+  ln -s /etc "$tmpdir/src/include"
+  run env KEY_DIR="$tmpdir/keys" sh tools-packaging/build_lynis_bundle.sh \
+    --source-dir "$tmpdir/src" --version 3.1.4 --out-dir "$tmpdir/out" --generate-key
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"symlink"* ]]
+  rm -rf "$tmpdir"
+}
+
+@test "tools-packaging/build_sbom.sh emits valid CycloneDX 1.5 JSON and verified SHA256SUMS" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-sbom-real.XXXXXX)"
+  run sh tools-packaging/build_sbom.sh --version 0.3.2 --out-dir "$tmpdir/sbom"
+  [ "$status" -eq 0 ]
+  [ -f "$tmpdir/sbom/hostgrid-sbom.cdx.json" ]
+  [ -f "$tmpdir/sbom/SHA256SUMS" ]
+
+  run python3 -c 'import json, sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["bomFormat"]=="CycloneDX" and d["specVersion"]=="1.5" and d["metadata"]["component"]["name"]=="HostGrid" and len(d["components"])>10' "$tmpdir/sbom/hostgrid-sbom.cdx.json"
+  [ "$status" -eq 0 ]
+
+  run sh -c 'cd "$1" && sha256sum -c SHA256SUMS' _ "$tmpdir/sbom"
+  [ "$status" -eq 0 ]
+  rm -rf "$tmpdir"
+}
+
+@test "scripts/verificar-secretos.sh enforces gitignored .env 0600 vs 0644 and blocks tracked .env" {
+  repo_root="$(pwd -P)"
+  tmpdir="$(mktemp -d /tmp/hostgrid-sec-real.XXXXXX)"
+  git -C "$tmpdir" init -q
+  git -C "$tmpdir" config user.email "qa@example.com"
+  git -C "$tmpdir" config user.name "QA Bot"
+  printf '.env\n' > "$tmpdir/.gitignore"
+  printf 'hello=world\n' > "$tmpdir/app.txt"
+  git -C "$tmpdir" add .gitignore app.txt
+  git -C "$tmpdir" commit -qm "init"
+
+  # Gitignored .env with chmod 0600 passes
+  printf 'APP_MODE=prod\n' > "$tmpdir/.env"
+  chmod 0600 "$tmpdir/.env"
+  run bash -c 'cd "$1" && QA11X_INSIDE_DOCKER=1 bash "$2/scripts/verificar-secretos.sh"' _ "$tmpdir" "$repo_root"
+  [ "$status" -eq 0 ]
+
+  # Gitignored .env with chmod 0644 fails SEG-01 check
+  chmod 0644 "$tmpdir/.env"
+  run bash -c 'cd "$1" && QA11X_INSIDE_DOCKER=1 bash "$2/scripts/verificar-secretos.sh"' _ "$tmpdir" "$repo_root"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"0600"* ]]
+
+  # Tracked .env fails even with chmod 0600
+  chmod 0600 "$tmpdir/.env"
+  git -C "$tmpdir" add -f .env
+  run bash -c 'cd "$1" && QA11X_INSIDE_DOCKER=1 bash "$2/scripts/verificar-secretos.sh"' _ "$tmpdir" "$repo_root"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"trackeado en Git"* ]]
+  rm -rf "$tmpdir"
+}
+
+@test "scripts/actualizar-grafos-graphify.sh is_active_code_stack recognizes Go stacks (agent/ and relay/) and scripts/build.sh pins BINFMT_IMAGE" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-graphify-go.XXXXXX)"
+  mkdir -p "$tmpdir/empty" "$tmpdir/go-only"
+  printf 'package main\n' > "$tmpdir/go-only/main.go"
+
+  sed -n '/^is_active_code_stack()/,/^}/p' scripts/actualizar-grafos-graphify.sh > "$tmpdir/fn.sh"
+  run bash -c 'source "$1"; is_active_code_stack agent && is_active_code_stack relay && is_active_code_stack "$2" && ! is_active_code_stack "$3"' _ \
+    "$tmpdir/fn.sh" "$tmpdir/go-only" "$tmpdir/empty"
+  [ "$status" -eq 0 ]
+
+  grep -Eq '^BINFMT_IMAGE="\$\{BINFMT_IMAGE:-tonistiigi/binfmt:qemu-v9\.2\.2@sha256:[0-9a-f]{64}\}"$' scripts/build.sh
+  grep -Fq 'server/Dockerfile web/Dockerfile relay/Dockerfile' scripts/build.sh
+  rm -rf "$tmpdir"
+}
+
+@test "HostGrid CI enforces PR-only gate, SHA-40 pins, persist-credentials false, direct make (D-04), and full quality gates" {
   [ -f .github/workflows/ci.yml ]
   [ ! -e .github/workflows/release.yml ]
+
+  # Every uses: entry must be pinned to a 40-char lowercase hex SHA
+  uses_lines="$(grep -E '^[[:space:]]*-?[[:space:]]*uses:' .github/workflows/ci.yml)"
+  [ -n "$uses_lines" ]
+  while IFS= read -r line; do
+    [[ "$line" =~ @[0-9a-f]{40}([[:space:]]|$) ]]
+  done <<< "$uses_lines"
+
+  # Every checkout step must disable credential persistence
+  checkout_count="$(grep -c 'actions/checkout@' .github/workflows/ci.yml)"
+  persist_count="$(grep -c 'persist-credentials: false' .github/workflows/ci.yml)"
+  [ "$checkout_count" -ge 1 ]
+  [ "$checkout_count" -eq "$persist_count" ]
+
+  # D-04 OPT-A: direct make invocations, zero make-in-docker.sh wrappers
+  ! grep -Fq 'make-in-docker.sh' .github/workflows/ci.yml
+  ! grep -Fq 'via containerized make' .github/workflows/ci.yml
+
+  # Required CI gates
+  grep -Fq 'make qa-contracts' .github/workflows/ci.yml
+  grep -Fq 'verify_docs_invariants.py' .github/workflows/ci.yml
+  grep -Fq './scripts/build.sh --check-version-only' .github/workflows/ci.yml
+  grep -Fq 'make sbom' .github/workflows/ci.yml
+  grep -Fq 'make qa-bdd' .github/workflows/ci.yml
+  grep -Fq 'make test-patching-real' .github/workflows/ci.yml
+}
+
+@test "scripts/build.sh version coherence detects mismatches and missing compose/Dockerfile versions and runs pre-validation" {
+  # Explicit wrong version fails coherence checks across compose and Dockerfiles
+  run bash scripts/build.sh --check-version-only 9.9.9
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"deploy/docker-compose.yml"* ]]
+  [[ "$output" == *"server/Dockerfile"* ]]
+
+  # Missing and mismatched compose entries and Dockerfile ARG VERSION in synthetic repo root
+  tmpdir="$(mktemp -d /tmp/hostgrid-build-neg.XXXXXX)"
+  mkdir -p "$tmpdir/repo/server" "$tmpdir/repo/web" "$tmpdir/repo/relay" "$tmpdir/repo/deploy" "$tmpdir/bin"
+  printf 'version = "0.3.2"\n' > "$tmpdir/repo/server/pyproject.toml"
+  printf '{"version": "0.3.2"}\n' > "$tmpdir/repo/web/package.json"
+  printf 'VERSION ?= 0.3.2\n' > "$tmpdir/repo/Makefile"
+  printf 'HOSTGRID_IMAGE_TAG=0.3.2\n' > "$tmpdir/repo/deploy/.env.example"
+  cat > "$tmpdir/repo/deploy/docker-compose.yml" <<'EOF'
+services:
+  web:
+    image: sinfallas/hostgrid-web:${HOSTGRID_IMAGE_TAG:-0.3.1}
+  relay:
+    image: sinfallas/hostgrid-relay:${HOSTGRID_IMAGE_TAG:-0.3.2}
+EOF
+  printf 'FROM scratch\n' > "$tmpdir/repo/server/Dockerfile"
+  printf 'FROM scratch\nARG VERSION="0.3.1"\n' > "$tmpdir/repo/web/Dockerfile"
+  printf 'FROM scratch\nARG VERSION="0.3.2"\n' > "$tmpdir/repo/relay/Dockerfile"
+
+  run env HOSTGRID_REPO_ROOT="$tmpdir/repo" bash scripts/build.sh --check-version-only
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"No se encontró sinfallas/hostgrid-server"* ]]
+  [[ "$output" == *"Incoherencia en deploy/docker-compose.yml(web#1)"* ]]
+  [[ "$output" == *"No se encontró ARG VERSION en server/Dockerfile"* ]]
+  [[ "$output" == *"Incoherencia en web/Dockerfile(#1)"* ]]
+
+  # Pre-validation branch (without --skip-validation) invokes direct make validate-compose lint-shell
+  cat > "$tmpdir/bin/make" <<EOF
+#!/bin/sh
+printf 'make %s\n' "\$*" >> "$tmpdir/make.log"
+exit 0
+EOF
+  cat > "$tmpdir/bin/docker" <<'EOF'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    type=oci,tar=false,dest=*)
+      dest="${a#*dest=}"
+      dest="${dest%%,*}"
+      mkdir -p "$dest"
+      printf '{"schemaVersion":2,"manifests":[]}\n' > "$dest/index.json"
+      ;;
+  esac
+done
+exit 0
+EOF
+  chmod 0755 "$tmpdir/bin/make" "$tmpdir/bin/docker"
+  run env PATH="$tmpdir/bin:$PATH" QA11X_INSIDE_DOCKER=1 PLATFORMS="linux/amd64" bash scripts/build.sh --dry-run
+  [ "$status" -eq 0 ]
+  grep -Fq "validate-compose lint-shell" "$tmpdir/make.log"
+  rm -rf "$tmpdir"
+}
+
+@test "POSIX operational scripts (web entrypoint, backup/restore PG, install-host, integration-e2e) satisfy hardened contracts under bash kcov" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-ops.XXXXXX)"
+  mkdir -p "$tmpdir/bin" "$tmpdir/backup" "$tmpdir/nginx"
+
+  # 1. web/docker-entrypoint.sh scopes security headers to SPA/static locations only (never server{} or /api/)
+  run env HOSTGRID_NGINX_CONF_OUT="$tmpdir/nginx/default.conf" \
+    HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/nginx/headers.conf" \
+    bash web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 0 ]
+  [ -f "$tmpdir/nginx/default.conf" ]
+  [ -f "$tmpdir/nginx/headers.conf" ]
+  ! grep -Fq "    include $tmpdir/nginx/headers.conf;" "$tmpdir/nginx/default.conf"
+  grep -Fq "        include $tmpdir/nginx/headers.conf;" "$tmpdir/nginx/default.conf"
+
+  # 2. scripts/backup-postgres.sh and scripts/restore-postgres.sh (--pg-url with/without --network + invalid role)
+  cat > "$tmpdir/bin/docker" <<'EOF'
+#!/bin/sh
+printf 'DOCKER:%s\n' "$*" >> "$MOCK_LOG"
+case "$*" in
+  *"pg_dump "*)
+    out_dir=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "-v" ]; then
+        case "$a" in *:/backup) out_dir="${a%:/backup}" ;; esac
+      fi
+      prev="$a"
+    done
+    # Last arg is dump tmp filename
+    for last in "$@"; do :; done
+    [ -n "$out_dir" ] && printf 'PGDMP-DATA' > "$out_dir/$last"
+    exit 0
+    ;;
+  *"sha256sum "*)
+    out_dir=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "-v" ]; then
+        case "$a" in *:/backup*) out_dir="${a%:/backup*}" ;; esac
+      fi
+      prev="$a"
+    done
+    for last in "$@"; do :; done
+    if printf '%s' "$*" | grep -Fq '> "$1.sha256"' && [ -n "$out_dir" ]; then
+      printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$last" > "$out_dir/$last.sha256"
+    fi
+    exit 0
+    ;;
+  *"psql "*)
+    printf '%s\n' "${MOCK_WORM_STATUS:-5|0}"
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$tmpdir/bin/docker"
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/bk1.log" \
+    bash scripts/backup-postgres.sh --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid" --out-dir "$tmpdir/backup"
+  [ "$status" -eq 0 ]
+  grep -Fq -- '--cap-drop=ALL' "$tmpdir/bk1.log"
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/bk2.log" \
+    bash scripts/backup-postgres.sh --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid" --network "hg_net" --out-dir "$tmpdir/backup"
+  [ "$status" -eq 0 ]
+  grep -Fq -- '--network hg_net' "$tmpdir/bk2.log"
+
+  dump_file="$(find "$tmpdir/backup" -name '*.dump' | head -n 1)"
+  [ -f "$dump_file" ]
+  [ "$(stat -c '%a' "$dump_file")" = "600" ]
+  [ "$(stat -c '%a' "${dump_file}.sha256")" = "600" ]
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs_bad.log" HOSTGRID_APP_DB_USER="INVALID-ROLE" \
+    bash scripts/restore-postgres.sh --file "$dump_file" --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid"
+  [ "$status" -eq 2 ]
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs1.log" \
+    bash scripts/restore-postgres.sh --file "$dump_file" --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid"
+  [ "$status" -eq 0 ]
+  grep -Fq "rolname = 'hostgrid_app'" "$tmpdir/rs1.log"
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs2.log" \
+    bash scripts/restore-postgres.sh --file "$dump_file" --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid" --network "hg_net"
+  [ "$status" -eq 0 ]
+  grep -Fq -- '--network hg_net' "$tmpdir/rs2.log"
+  rm -rf "$tmpdir"
+}
+
+@test "deploy/install-host.sh ensure_relay_user creates hostgrid group and user across GNU and Alpine toolsets" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-install-relay.XXXXXX)"
+  printf '#!/bin/sh\nexit 0\n' > "$tmpdir/fake-relay"
+  chmod 0755 "$tmpdir/fake-relay"
+
+  for mode in gnu alpine_with_group alpine_no_group; do
+    mb="$tmpdir/inst-$mode"
+    mkdir -p "$mb"
+    for tool in sh bash dirname mkdir chmod cp chown sed; do
+      tp="$(command -v "$tool" 2>/dev/null || true)"
+      [ -n "$tp" ] && ln -sf "$tp" "$mb/$tool"
+    done
+    cat > "$mb/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-u" ] && [ "${2:-}" = "hostgrid" ]; then exit 1; fi
+printf '0\n'
+EOF
+    chmod 0755 "$mb/id"
+
+    if [ "$mode" = "gnu" ]; then
+      printf '#!/bin/sh\nexit 2\n' > "$mb/getent"
+      printf '#!/bin/sh\nexit 0\n' > "$mb/groupadd"
+      printf '#!/bin/sh\nexit 0\n' > "$mb/useradd"
+      chmod 0755 "$mb/getent" "$mb/groupadd" "$mb/useradd"
+    elif [ "$mode" = "alpine_with_group" ]; then
+      cat > "$mb/getent" <<EOF
+#!/bin/sh
+if [ -f "$mb/getent.seen" ]; then exit 0; fi
+: > "$mb/getent.seen"
+exit 2
+EOF
+      printf '#!/bin/sh\nexit 0\n' > "$mb/addgroup"
+      printf '#!/bin/sh\nexit 0\n' > "$mb/adduser"
+      chmod 0755 "$mb/getent" "$mb/addgroup" "$mb/adduser"
+    else
+      printf '#!/bin/sh\nexit 2\n' > "$mb/getent"
+      printf '#!/bin/sh\nexit 0\n' > "$mb/adduser"
+      chmod 0755 "$mb/getent" "$mb/adduser"
+    fi
+
+    run env PATH="$mb" bash deploy/install-host.sh --role relay --binary "$tmpdir/fake-relay" --init none --dry-run
+    [ "$status" -eq 0 ]
+    if [ "$mode" = "gnu" ]; then
+      [[ "$output" == *"[dry-run] groupadd --system hostgrid"* ]]
+      [[ "$output" == *"[dry-run] useradd --system -g hostgrid"* ]]
+    elif [ "$mode" = "alpine_with_group" ]; then
+      [[ "$output" == *"[dry-run] addgroup --system hostgrid"* ]]
+      [[ "$output" == *"[dry-run] adduser --system --ingroup hostgrid"* ]]
+    else
+      [[ "$output" == *"[dry-run] adduser --system --group"* ]]
+    fi
+  done
+  rm -rf "$tmpdir"
+}
+
+@test "scripts/integration-e2e.sh orchestrates mktemp, db-migrate, pre-attached syslog, and REQ-002 hostgrid_app guard" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-e2e-orch.XXXXXX)"
+  mkdir -p "$tmpdir/e2e-bin"
+  cat > "$tmpdir/e2e-bin/make" <<'EOF'
+#!/bin/sh
+printf 'make %s\n' "$*" >> "$E2E_LOG"
+exit 0
+EOF
+  cat > "$tmpdir/e2e-bin/docker" <<'EOF'
+#!/bin/sh
+printf 'docker %s\n' "$*" >> "$E2E_LOG"
+case "$*" in
+  *"generate-pki.sh"*)
+    out=""
+    prev=""
+    for a in "$@"; do
+      [ "$prev" = "--out-dir" ] && out="$a"
+      prev="$a"
+    done
+    mkdir -p "$out/ed25519"
+    printf 'PUBB64\n' > "$out/ed25519/bundle-signing.pub.b64"
+    printf 'PRIVB64\n' > "$out/ed25519/bundle-signing.priv.b64"
+    exit 0
+    ;;
+  *"token_bytes(32)"*)
+    printf '{"k1":"QUFBQQ=="}\n'
+    exit 0
+    ;;
+  *":/syslog"*)
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "-v" ]; then
+        case "$a" in *:/syslog) printf 'ok\n' > "${a%:/syslog}/ready" ;; esac
+      fi
+      prev="$a"
+    done
+    exit 0
+    ;;
+  *"exec -T"*"id -u"*)
+    printf '1000\n'
+    exit 0
+    ;;
+  *"SELECT current_user"*)
+    printf '%s\n' "${MOCK_DB_USER:-hostgrid}"
+    exit 0
+    ;;
+  *"images -q server"*)
+    printf 'mock-server-img\n'
+    exit 0
+    ;;
+  *"probe-a"*)
+    exit 99
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$tmpdir/e2e-bin/make" "$tmpdir/e2e-bin/docker"
+
+  # Fail closed when runtime DB user is superuser instead of hostgrid_app
+  run env PATH="$tmpdir/e2e-bin:$PATH" E2E_LOG="$tmpdir/e2e-fail.log" MOCK_DB_USER="hostgrid" \
+    bash scripts/integration-e2e.sh
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"expected hostgrid_app per REQ-002"* ]]
+  grep -Fq "build db-migrate" "$tmpdir/e2e-fail.log"
+  grep -Fq "up --no-start" "$tmpdir/e2e-fail.log"
+  grep -Fq "network connect" "$tmpdir/e2e-fail.log"
+
+  # Pass hostgrid_app verification and proceed to Phase A probe
+  run env PATH="$tmpdir/e2e-bin:$PATH" E2E_LOG="$tmpdir/e2e-ok.log" MOCK_DB_USER="hostgrid_app" \
+    bash scripts/integration-e2e.sh
+  [ "$status" -eq 99 ]
+  grep -Fq "probe-a" "$tmpdir/e2e-ok.log"
+
+  rm -rf "$tmpdir"
 }

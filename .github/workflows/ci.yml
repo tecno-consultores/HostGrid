@@ -15,45 +15,42 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint, Governance & Static Checks
+    name: Lint, Governance, Contracts & Static Checks
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run linters, workflow check, CALM, secrets, and compose validation via containerized make
+      - name: Run linters, contracts, version coherence, CALM, secrets, and docs invariants
         run: |
-          ./scripts/verificar-secretos.sh
-          ./scripts/make-in-docker.sh lint-agent
-          ./scripts/make-in-docker.sh lint-relay
-          ./scripts/make-in-docker.sh lint-server
-          ./scripts/make-in-docker.sh lint-web
-          ./scripts/make-in-docker.sh lint-shell
-          ./scripts/make-in-docker.sh validate-compose
-          ./scripts/make-in-docker.sh qa-calm
+          make qa-lint
+          make qa-calm
+          make qa-contracts
+          ./scripts/build.sh --check-version-only
           docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new-privileges:true \
             -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$(pwd):/app:ro" -w /app \
             sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d \
-            python3 .agents/scripts/lint_workflows.py --workspace /app
+            python3 .agents/scripts/verify_docs_invariants.py
 
   unit-tests:
-    name: Unit, Component & BATS Suites
+    name: Unit, Component, BATS & SBOM
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run unit tests, BATS, and frontend build via containerized make
+      - name: Run unit tests, BATS, frontend build, and CycloneDX SBOM
         run: |
-          ./scripts/make-in-docker.sh test-agent
-          ./scripts/make-in-docker.sh test-relay
-          ./scripts/make-in-docker.sh test-server
-          ./scripts/make-in-docker.sh test-web
-          ./scripts/make-in-docker.sh test-bats
-          ./scripts/make-in-docker.sh build-web
+          make test-agent
+          make test-relay
+          make test-server
+          make test-web
+          make test-bats
+          make build-web
+          make sbom
 
   postgres-integration:
     name: PostgreSQL 17 Integration & ORM Parity
@@ -64,8 +61,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run PostgreSQL 17 integration suite via containerized make
-        run: ./scripts/make-in-docker.sh test-pg
+      - name: Run PostgreSQL 17 integration suite
+        run: make test-pg
+
+  bdd-karate:
+    name: Karate Labs API & Web BDD Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Karate Labs API and Web business flow contracts
+        run: make qa-bdd
+
+  patching-real-distros:
+    name: Real Debian apt-get/dpkg Patching & Rollback
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [lint, unit-tests]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run real Debian apt-get/dpkg patching and rollback test
+        run: make test-patching-real
 
   e2e-stack-mtls:
     name: Full-Stack Docker TLS 1.3 + mTLS + Syslog E2E
@@ -78,8 +99,8 @@ jobs:
           persist-credentials: false
       - name: Build static binaries, Linux packages, and run full-stack mTLS + Patching + Syslog E2E
         run: |
-          ./scripts/make-in-docker.sh package-linux
-          ./scripts/make-in-docker.sh test-e2e-stack
+          make package-linux
+          make test-e2e-stack
 
   e2e-browser-playwright:
     name: Real Chromium E2E & WCAG 2.2 AA Accessibility
@@ -90,8 +111,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run Playwright Chromium + axe-core WCAG 2.2 AA suite via containerized make
-        run: ./scripts/make-in-docker.sh qa-e2e-browser
+      - name: Run Playwright Chromium + axe-core WCAG 2.2 AA suite
+        run: make qa-e2e-browser
 
   security-trivy:
     name: Trivy IaC, Secret & Vulnerability Scan
@@ -102,5 +123,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run Trivy security scan via containerized make
-        run: ./scripts/make-in-docker.sh scan-trivy
+      - name: Run Trivy security scan
+        run: make scan-trivy

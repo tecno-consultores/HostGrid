@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, hostGridApi, setStoredToken } from "../../api/client";
@@ -293,30 +293,113 @@ describe("OperationsPage and subcomponents", () => {
     await user.click(screen.getByRole("button", { name: /Registrar Webhook/i }));
     expect(await screen.findByText(/URL privada bloqueada/i)).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Editar webhook SOC Hook/i }));
-    await user.type(screen.getByLabelText(/Editar nombre del webhook/i), " v2");
-    await user.clear(screen.getByLabelText(/URL destino \(https:\/\/\)/i, { selector: "#edit-wh-url" }));
-    await user.type(
-      screen.getByLabelText(/URL destino \(https:\/\/\)/i, { selector: "#edit-wh-url" }),
-      "https://siem2.example.com/hook"
+    // Closed webhook edit/delete dialogs must NOT have dangling aria-labelledby
+    const allDialogs = Array.from(document.querySelectorAll("dialog"));
+    const closedWebhookDialogs = allDialogs.filter(
+      (d) => d.getAttribute("aria-labelledby") === "edit-webhook-title" ||
+        d.getAttribute("aria-labelledby") === "delete-webhook-title"
     );
-    await user.click(screen.getByLabelText(/Suscripción activa/i));
-    await user.click(screen.getByRole("button", { name: /Guardar webhook/i }));
-    expect(await screen.findByText(/Error editando webhook/i)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Cancelar/i }));
+    expect(closedWebhookDialogs).toHaveLength(0);
 
-    vi.spyOn(hostGridApi, "testAlertWebhook").mockRejectedValueOnce(new Error("test err"));
+    await user.click(screen.getByRole("button", { name: /Editar webhook SOC Hook/i }));
+    const editDialog = document.querySelector('dialog[aria-labelledby="edit-webhook-title"]') as HTMLElement;
+    expect(editDialog).not.toBeNull();
+    const editScope = within(editDialog);
+
+    // Reject empty event selection inside <dialog> without silent fallback overwrite
+    const updateWhSpy = vi.mocked(hostGridApi.updateAlertWebhook);
+    await user.click(editScope.getByLabelText("cve.critical_exposed"));
+    await user.click(editScope.getByRole("button", { name: /Guardar webhook/i }));
+    expect(editScope.getByRole("alert")).toHaveTextContent(/al menos un evento suscrito/i);
+    expect(updateWhSpy).not.toHaveBeenCalled();
+
+    // Re-check event, test short name & non-https URL validation inside <dialog>
+    await user.click(editScope.getByLabelText("cve.critical_exposed"));
+    const editNameIn = editScope.getByLabelText(/Editar nombre del webhook/i);
+    await user.clear(editNameIn);
+    await user.type(editNameIn, "ab");
+    await user.click(editScope.getByRole("button", { name: /Guardar webhook/i }));
+    expect(editScope.getByRole("alert")).toHaveTextContent(/nombre \(>= 3 caracteres\)/i);
+    expect(updateWhSpy).not.toHaveBeenCalled();
+
+    await user.clear(editNameIn);
+    await user.type(editNameIn, "SOC Hook v2");
+    const editUrlIn = editScope.getByLabelText(/URL destino \(https:\/\/\)/i);
+    await user.clear(editUrlIn);
+    await user.type(editUrlIn, "http://plain.example.com/hook");
+    await user.click(editScope.getByRole("button", { name: /Guardar webhook/i }));
+    expect(editScope.getByRole("alert")).toHaveTextContent(/URL https:\/\//i);
+    expect(updateWhSpy).not.toHaveBeenCalled();
+
+    // Valid edit hitting API error renders modal-scoped alert INSIDE <dialog>
+    await user.clear(editUrlIn);
+    await user.type(editUrlIn, "https://siem2.example.com/hook");
+    await user.click(editScope.getByLabelText(/Suscripción activa/i));
+    await user.click(editScope.getByRole("button", { name: /Guardar webhook/i }));
+    expect(await editScope.findByRole("alert")).toHaveTextContent(/Error editando webhook/i);
+
+    // Non-ApiError update fallback also stays inside <dialog>
+    updateWhSpy.mockRejectedValueOnce(new Error("network"));
+    await user.click(editScope.getByRole("button", { name: /Guardar webhook/i }));
+    expect(await editScope.findByRole("alert")).toHaveTextContent(/Error actualizando webhook/i);
+    await user.click(editScope.getByRole("button", { name: /Cancelar/i }));
+
+    // Native <dialog> close event (e.g. Escape key) clears editTarget and editError cleanly
+    await user.click(screen.getByRole("button", { name: /Editar webhook SOC Hook/i }));
+    const editDialogOnClose = document.querySelector(
+      'dialog[aria-labelledby="edit-webhook-title"]'
+    ) as HTMLElement;
+    expect(editDialogOnClose).not.toBeNull();
+    fireEvent(editDialogOnClose, new Event("close"));
+    expect(document.querySelector('dialog[aria-labelledby="edit-webhook-title"]')).toBeNull();
+
+    vi.spyOn(hostGridApi, "testAlertWebhook")
+      .mockRejectedValueOnce(new Error("test err"))
+      .mockRejectedValueOnce(new ApiError(502, "Gateway timeout"))
+      .mockResolvedValueOnce({
+        id: "del-1",
+        webhook_id: "wh-1",
+        event_type: "ops.test",
+        payload_sha256: "a".repeat(64),
+        status: "delivered",
+        http_status: 200,
+        error_detail: null,
+        delivered_at: "2026-12-21T18:00:00Z",
+      })
+      .mockResolvedValueOnce({
+        id: "del-2",
+        webhook_id: "wh-1",
+        event_type: "ops.test",
+        payload_sha256: "b".repeat(64),
+        status: "skipped_ssrf",
+        http_status: null,
+        error_detail: "blocked",
+        delivered_at: "2026-12-21T18:01:00Z",
+      });
     await user.click(screen.getByRole("button", { name: /Probar webhook SOC Hook/i }));
     expect(await screen.findByText(/Error enviando prueba de webhook/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Probar webhook SOC Hook/i }));
+    expect(await screen.findByText(/Gateway timeout/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Probar webhook SOC Hook/i }));
+    expect(await screen.findByText(/HTTP 200/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Probar webhook SOC Hook/i }));
+    expect(await screen.findByText(/estado skipped_ssrf\./i)).toBeInTheDocument();
 
-    // Toggle create event checkbox
-    await user.click(screen.getByLabelText("hardening.score_drop"));
+    // Toggle create event checkbox on and off
+    const scoreDropCb = screen.getByLabelText("hardening.score_drop");
+    await user.click(scoreDropCb);
+    await user.click(scoreDropCb);
 
     await user.click(screen.getByRole("button", { name: /Eliminar webhook SOC Hook/i }));
+    expect(document.querySelector('dialog[aria-labelledby="delete-webhook-title"]')).not.toBeNull();
     await user.click(screen.getByRole("button", { name: /Cancelar/i }));
     await user.click(screen.getByRole("button", { name: /Eliminar webhook SOC Hook/i }));
     await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
     expect(await screen.findByText(/Error borrando webhook/i)).toBeInTheDocument();
+    vi.spyOn(hostGridApi, "deleteAlertWebhook").mockRejectedValueOnce(new Error("raw del err"));
+    await user.click(screen.getByRole("button", { name: /Eliminar webhook SOC Hook/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
+    expect(await screen.findByText(/Error eliminando webhook/i)).toBeInTheDocument();
 
     // ToolBundles blur/input branches
     const toolInput = screen.getByLabelText(/^Herramienta$/i);
@@ -372,18 +455,267 @@ describe("OperationsPage and subcomponents", () => {
     await user.click(screen.getByRole("button", { name: /Registrar Bundle Portable/i }));
     expect(await screen.findByText(/Selecciona el archivo \.tar\.gz del bundle portable/i)).toBeInTheDocument();
 
-    // Retention dry-run simulation notice with snapshot/delivery/idempotency counters
-    vi.spyOn(hostGridApi, "pruneExpiredAuthArtifacts").mockResolvedValueOnce({
-      pruned_revoked_tokens: 1,
-      pruned_mfa_challenges: 2,
-      pruned_snapshots: 4,
-      pruned_alert_deliveries: 3,
-      pruned_idempotency_records: 5,
-      dry_run: true,
-      executed_at: "2026-12-21T18:00:00Z",
-    });
+    // Retention dry-run simulation notice with snapshot/delivery/idempotency counters & non-ApiError prune
+    vi.spyOn(hostGridApi, "pruneExpiredAuthArtifacts")
+      .mockResolvedValueOnce({
+        pruned_revoked_tokens: 1,
+        pruned_mfa_challenges: 2,
+        pruned_snapshots: 4,
+        pruned_alert_deliveries: 3,
+        pruned_idempotency_records: 5,
+        dry_run: true,
+        executed_at: "2026-12-21T18:00:00Z",
+      })
+      .mockResolvedValueOnce({
+        pruned_revoked_tokens: 0,
+        pruned_mfa_challenges: 0,
+        dry_run: false,
+        executed_at: "2026-12-21T18:01:00Z",
+      })
+      .mockRejectedValueOnce(new Error("raw prune err"));
     await user.click(screen.getByRole("button", { name: /Simular retención/i }));
     expect(await screen.findByText(/Simulación de retención: 1 tokens JWT/i)).toBeInTheDocument();
     expect(screen.getByText(/4 snapshots, 3 entregas y 5 registros/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Purgar tokens y desafíos expirados/i }));
+    expect(await screen.findByText(/Mantenimiento completado: 0 tokens JWT/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Purgar tokens y desafíos expirados/i }));
+    expect(await screen.findByText(/Error ejecutando purga de mantenimiento/i)).toBeInTheDocument();
+  });
+
+  it("covers remaining OperationsPage admin error, EnrollmentTokens, ToolBundles, and UsersRbac edge branches", async () => {
+    const user = userEvent.setup({ delay: null });
+    setStoredToken("jwt-adm-ops");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "admin",
+      email: "a@hostgrid.local",
+      role: "admin",
+      is_active: true,
+      mfa_enabled: false,
+    });
+    vi.spyOn(hostGridApi, "listUsers").mockRejectedValueOnce(new ApiError(500, "Error RBAC API"));
+    vi.spyOn(hostGridApi, "getVaultStatus").mockRejectedValueOnce(new Error("vault err"));
+    vi.spyOn(hostGridApi, "listAlertWebhooks").mockRejectedValueOnce(new Error("wh err"));
+    vi.spyOn(hostGridApi, "listEnrollmentTokens").mockRejectedValueOnce(new Error("tok list err"));
+    vi.spyOn(hostGridApi, "listToolBundles").mockRejectedValueOnce(new Error("bundle list err"));
+    vi.spyOn(hostGridApi, "getOpsMetrics").mockResolvedValue("");
+    vi.spyOn(hostGridApi, "listAlertDeliveries").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 25,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "listOpsJobs").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 10,
+      offset: 0,
+    });
+
+    const { unmount } = render(
+      <AuthProvider>
+        <OperationsPage />
+      </AuthProvider>
+    );
+    expect(await screen.findByText(/Error RBAC API/i)).toBeInTheDocument();
+    unmount();
+
+    // Subcomponents edge branches: control-char URL, invalid TTL submit, DMZ token command, >50MB bundle, non-ApiError fallbacks
+    vi.spyOn(hostGridApi, "listEnrollmentTokens").mockResolvedValue({
+      items: [
+        {
+          id: "tok-used",
+          label: "used-node",
+          environment: "dmz",
+          created_by: "u1",
+          created_at: "2026-12-04T19:00:00.000Z",
+          expires_at: "2026-12-04T20:00:00.000Z",
+          used_at: "2026-12-04T19:30:00.000Z",
+          used_by_host_id: "h-1",
+          status: "used",
+        },
+      ],
+      total: undefined as unknown as number,
+      limit: 25,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "createEnrollmentToken")
+      .mockRejectedValueOnce(new Error("raw tok err"))
+      .mockResolvedValueOnce({
+        id: "tok-dmz",
+        enrollment_token: "hg_tok_dmz_123",
+        label: "dmz-relay",
+        environment: "dmz",
+        expires_at: "2026-12-05T00:00:00.000Z",
+      });
+    vi.spyOn(hostGridApi, "deleteEnrollmentToken").mockRejectedValueOnce(new Error("raw revoke err"));
+    vi.spyOn(hostGridApi, "listToolBundles").mockResolvedValue({
+      items: [
+        {
+          id: "b-2",
+          tool_name: "lynis",
+          version: "3.1.5",
+          arch: "amd64",
+          filename: "lynis-3.1.5.tar.gz",
+          sha256: "b".repeat(64),
+          size_bytes: 2048,
+          is_active: false,
+          published_at: "2026-12-04T19:00:00.000Z",
+          download_url: "/api/v1/bundles/lynis/3.1.5/download?arch=amd64",
+        },
+      ],
+      total: undefined as unknown as number,
+      limit: 25,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "registerToolBundle").mockRejectedValueOnce(new Error("raw reg err"));
+    vi.spyOn(hostGridApi, "downloadToolBundle").mockRejectedValueOnce(new Error("raw dl err"));
+    vi.spyOn(hostGridApi, "updateToolBundle").mockRejectedValueOnce(new Error("raw upd err"));
+    vi.spyOn(hostGridApi, "createUser").mockRejectedValueOnce(new Error("raw create user"));
+    vi.spyOn(hostGridApi, "updateUser")
+      .mockResolvedValueOnce({
+        id: "u-3",
+        username: "op3",
+        email: "op3@hostgrid.local",
+        role: "operator",
+        is_active: true,
+        mfa_enabled: true,
+      })
+      .mockRejectedValueOnce(new Error("raw unlock err"));
+    vi.spyOn(hostGridApi, "resetUserMfa").mockRejectedValueOnce(new Error("raw mfa reset"));
+    vi.spyOn(hostGridApi, "resetUserPassword").mockRejectedValueOnce(new Error("raw pw reset"));
+    vi.spyOn(hostGridApi, "createAlertWebhook").mockRejectedValueOnce(new Error("raw wh create"));
+
+    render(
+      <AuthProvider>
+        <EnrollmentTokensSection onAnnounce={() => undefined} />
+        <ToolBundlesSection isAdmin={true} onAnnounce={() => undefined} />
+        <UsersRbacSection
+          currentUser={{
+            id: "u-adm",
+            username: "admin",
+            email: "a@hostgrid.local",
+            role: "admin",
+            is_active: true,
+          }}
+          isAdmin={true}
+          users={[
+            {
+              id: "u-3",
+              username: "op3",
+              email: "op3@hostgrid.local",
+              role: "operator",
+              is_active: false,
+              mfa_enabled: true,
+            },
+          ]}
+          usersTotal={1}
+          usersLimit={25}
+          usersOffset={0}
+          loading={false}
+          error={null}
+          onReload={async () => undefined}
+          onPageChange={() => undefined}
+          onAnnounce={() => undefined}
+        />
+        <AlertWebhooksSection
+          isAdmin={true}
+          webhooks={[]}
+          total={0}
+          limit={25}
+          offset={0}
+          onPageChange={() => undefined}
+          onReload={async () => undefined}
+          onTelemetryRefresh={() => undefined}
+        />
+      </AuthProvider>
+    );
+
+    // EnrollmentTokensSection: invalid TTL submit, control char URL, create error -> DMZ success, revoke non-ApiError
+    await user.type(screen.getByLabelText(/Etiqueta del token/i), "dmz-relay");
+    const ttlField = screen.getByLabelText(/Vigencia TTL/i);
+    await user.clear(ttlField);
+    await user.type(ttlField, "2");
+    await user.click(screen.getByRole("button", { name: /Emitir Token de Enrolamiento/i }));
+    expect(ttlField).toHaveFocus();
+
+    await user.clear(ttlField);
+    await user.type(ttlField, "60");
+    const serverUrlField = screen.getByLabelText(/URL HTTPS del Control Plane/i);
+    fireEvent.change(serverUrlField, { target: { value: "https://cp.local/\x07bad" } });
+    await user.click(screen.getByRole("button", { name: /Emitir Token de Enrolamiento/i }));
+    expect(serverUrlField).toHaveFocus();
+
+    fireEvent.change(serverUrlField, { target: { value: "https://cp.local:8443" } });
+    await user.selectOptions(screen.getByLabelText(/Entorno objetivo/i), "dmz");
+    await user.click(screen.getByRole("button", { name: /Emitir Token de Enrolamiento/i }));
+    expect(await screen.findByText(/Error emitiendo token de enrolamiento/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Emitir Token de Enrolamiento/i }));
+    expect(await screen.findByText(/--mode relay --env dmz/i)).toBeInTheDocument();
+
+    await user.click(await screen.findByRole("button", { name: /Revocar token used-node/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar revocación de token/i }));
+    expect(await screen.findByText(/Error revocando token/i)).toBeInTheDocument();
+
+    // ToolBundlesSection: bad tool submit, empty file, >50MB file, register/download/toggle non-ApiError
+    const toolField = screen.getByLabelText(/^Herramienta$/i);
+    await user.clear(toolField);
+    await user.type(toolField, "bad..tool");
+    await user.click(screen.getByRole("button", { name: /Registrar Bundle Portable/i }));
+    expect(toolField).toHaveFocus();
+
+    await user.clear(toolField);
+    await user.type(toolField, "lynis");
+    await user.type(screen.getByLabelText(/^Versión$/i), "3.1.5");
+    const bundleFileInput = screen.getByLabelText(/Archivo portable/i);
+    fireEvent.change(bundleFileInput, { target: { files: [] } });
+    const hugeBundle = new File(["x"], "huge.tar.gz", { type: "application/gzip" });
+    Object.defineProperty(hugeBundle, "size", { value: 51 * 1024 * 1024 });
+    fireEvent.change(bundleFileInput, { target: { files: [hugeBundle] } });
+    expect(screen.getByText(/límite máximo permitido de 50 MB/i)).toBeInTheDocument();
+
+    const goodBundle = new File(["gz"], "lynis-3.1.5.tar.gz", { type: "application/gzip" });
+    fireEvent.change(bundleFileInput, { target: { files: [goodBundle] } });
+    await user.click(screen.getByRole("button", { name: /Registrar Bundle Portable/i }));
+    expect(await screen.findByText(/Error registrando bundle portable firmado/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Descargar lynis 3\.1\.5/i }));
+    expect(await screen.findByText(/Error descargando bundle portable/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Activar bundle lynis 3\.1\.5/i }));
+    expect(await screen.findByText(/Error actualizando estado del bundle/i)).toBeInTheDocument();
+
+    // UsersRbacSection: invalid email focus, createUser/unlock/resetMfa/resetPassword non-ApiError + activate user
+    await user.type(screen.getByLabelText(/Usuario/i, { selector: "#new-user-username" }), "validuser");
+    const emailField = screen.getByLabelText(/Correo/i);
+    await user.type(emailField, "not-an-email");
+    await user.click(screen.getByRole("button", { name: /Crear Usuario/i }));
+    expect(emailField).toHaveFocus();
+
+    await user.clear(emailField);
+    await user.type(emailField, "valid@hostgrid.local");
+    await user.type(screen.getByLabelText(/Contraseña inicial/i), "StrongPassword15Chars!");
+    await user.click(screen.getByRole("button", { name: /Crear Usuario/i }));
+    expect(await screen.findByText(/Error creando cuenta de usuario/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Activar cuenta de op3/i }));
+    expect(await screen.findByText(/Cuenta "op3" activada/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Desbloquear/i }));
+    expect(await screen.findByText(/Error desbloqueando cuenta/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Reiniciar MFA/i }));
+    expect(await screen.findByText(/Error reiniciando MFA del usuario/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Restablecer clave de op3/i }));
+    await user.type(screen.getByLabelText(/Nueva contraseña \(mín\. 15 caracteres\)/i), "StrongResetPass15!!");
+    await user.click(screen.getByRole("button", { name: /Confirmar restablecimiento/i }));
+    expect(await screen.findByText(/Error restableciendo contraseña/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Cancelar$/i }));
+
+    // AlertWebhooksSection create generic error
+    await user.type(screen.getByLabelText(/Nombre del webhook/i), "SIEM2");
+    await user.type(screen.getByLabelText(/URL destino/i), "https://siem.example.com/b");
+    await user.type(screen.getByLabelText(/Secreto HMAC/i), "super-secret-hmac-key-2026");
+    await user.click(screen.getByRole("button", { name: /Registrar Webhook/i }));
+    expect(await screen.findByText(/Error registrando webhook de alerta/i)).toBeInTheDocument();
   });
 });

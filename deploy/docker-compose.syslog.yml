@@ -15,6 +15,8 @@ x-syslog-logging: &hostgrid-syslog
 services:
   db:
     logging: *hostgrid-syslog
+  db-migrate:
+    logging: *hostgrid-syslog
   server:
     logging: *hostgrid-syslog
   worker:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import secrets
@@ -53,7 +54,16 @@ def test_rate_limiter_eviction_and_proxy_ip_extraction() -> None:
         "client": ("127.0.0.1", 12345),
     }
     req = Request(scope)
-    assert extract_client_ip(req, trust_proxy_headers=True) == "203.0.113.9"
+    trusted_cidrs = (
+        ipaddress.ip_network("127.0.0.0/8"),
+        ipaddress.ip_network("10.0.0.0/8"),
+    )
+    assert (
+        extract_client_ip(req, trust_proxy_headers=True, trusted_proxy_cidrs=trusted_cidrs)
+        == "203.0.113.9"
+    )
+    # Fail-closed default: empty trusted_proxy_cidrs trusts only loopback, NOT private 10.0.0.1
+    assert extract_client_ip(req, trust_proxy_headers=True) == "10.0.0.1"
     assert extract_client_ip(req, trust_proxy_headers=False) == "127.0.0.1"
 
 

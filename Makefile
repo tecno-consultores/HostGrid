@@ -88,7 +88,7 @@ lint-agent: ## Ejecuta gofmt, go vet y golangci-lint (CC <= 5) sobre el agente G
 
 test-agent: ## Ejecuta pruebas unitarias y cobertura del agente Go en contenedor efímero
 	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
-	@rm -f "$(CURDIR)/.agents/.cache/coverage/agent.cover"
+	@rm -f "$(CURDIR)/.agents/.cache/coverage/agent.out"
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
@@ -141,7 +141,7 @@ lint-relay: ## Ejecuta gofmt, go vet y golangci-lint (CC <= 5) sobre el nodo Rel
 
 test-relay: ## Ejecuta pruebas unitarias y cobertura del nodo Relay DMZ en contenedor efímero
 	@mkdir -p "$(CURDIR)/.agents/.cache/coverage"
-	@rm -f "$(CURDIR)/.agents/.cache/coverage/relay.cover"
+	@rm -f "$(CURDIR)/.agents/.cache/coverage/relay.out"
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e GOCACHE=/tmp/go-build \
@@ -252,7 +252,7 @@ test-bats: ## Ejecuta pruebas BATS para scripts shell con cobertura kcov en cont
 		-v "$(CURDIR):/app:ro" \
 		-v "$(CURDIR)/.agents/.cache/coverage:/coverage" \
 		-w /app \
-		"$(BASH_QA_IMAGE)" bash -c 'set -euo pipefail; kcov --bash-method=PS4 --include-path=/app/scripts,/app/agentless,/app/deploy,/app/tools-packaging,/app/server /tmp/kcov-out bats test/shell_scripts.bats; xml_file=$$(find /tmp/kcov-out -name cobertura.xml | head -n 1); if [ -n "$$xml_file" ]; then grep -v "^<!DOCTYPE " "$$xml_file" > /coverage/bash-cobertura.xml; fi'
+		"$(BASH_QA_IMAGE)" bash -c 'set -euo pipefail; kcov --bash-method=PS4 --include-path=/app/scripts,/app/agentless,/app/deploy,/app/tools-packaging,/app/server,/app/web /tmp/kcov-out bats test/shell_scripts.bats; xml_file=$$(find /tmp/kcov-out -name cobertura.xml | head -n 1); if [ -n "$$xml_file" ]; then grep -v "^<!DOCTYPE " "$$xml_file" > /coverage/bash-cobertura.xml; fi'
 
 build-web: ## Compila bundle de producción del frontend en contenedor Node efímero
 	@mkdir -p "$(WEB_DIR)/dist"
@@ -382,6 +382,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	HOSTGRID_SYSLOG_ADDRESS=udp://127.0.0.1:514 \
 	docker compose --profile relay --profile worker -f "$(COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
 	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
+	HOSTGRID_E2E_APP_DB_PASSWORD=ephemeral_e2e_app_db_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
 	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
@@ -390,6 +391,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	HOSTGRID_E2E_PKI_DIR=/tmp/ephemeral-pki \
 	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" config --quiet
 	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
+	HOSTGRID_E2E_APP_DB_PASSWORD=ephemeral_e2e_app_db_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
 	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
@@ -399,6 +401,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	HOSTGRID_SYSLOG_ADDRESS=udp://127.0.0.1:514 \
 	docker compose -f "$(INTEGRATION_COMPOSE_FILE)" -f "$(SYSLOG_COMPOSE_FILE)" config --quiet
 	HOSTGRID_E2E_PG_PASSWORD=ephemeral_e2e_validation_only \
+	HOSTGRID_E2E_APP_DB_PASSWORD=ephemeral_e2e_app_db_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
 	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
@@ -414,7 +417,14 @@ publish-images: ## Compila multi-arch (amd64, arm64), escanea con Trivy y public
 	@"$(CURDIR)/scripts/build.sh" "$(VERSION)" --push
 
 qa-lint: lint-agent lint-relay lint-server lint-web lint-shell validate-compose ## Compuerta QA-11X L01-L02 (linters, tipado estricto, secretos e IaC)
-	@"$(CURDIR)/scripts/verificar-secretos.sh" .
+	@"$(CURDIR)/scripts/verificar-secretos.sh"
+	@"$(CURDIR)/scripts/auditar-infra.sh" --static-only
+	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-e PYTHONDONTWRITEBYTECODE=1 \
+		-v "$(CURDIR):/app:ro" \
+		-w /app \
+		"$(PY_UV_IMAGE)" python3 .agents/scripts/lint_workflows.py --workspace /app
 
 qa-unit: test-server test-agent test-relay test-web test-bats ## Compuerta QA-11X L03 (pruebas unitarias, cobertura y BATS)
 
@@ -428,17 +438,20 @@ qa-orphans: ## Compuerta QA-11X L05 (verificación topológica y cero vistas UI 
 		-w /app \
 		"$(PY_UV_IMAGE)" bash -c 'python3 .agents/scripts/verify_topological_health.py --metrics && python3 .agents/scripts/verify_zero_orphan_vue_components.py'
 
-qa-contracts: qa-orphans ## Compuerta QA-11X L05 (paridad API <-> UI y ORM <-> Alembic)
+qa-contracts: qa-orphans ## Compuerta QA-11X L05 (paridad API <-> UI, ORM <-> Alembic, PG17 migrations y specs)
+	@mkdir -p "$(CURDIR)/.agents/.cache"
 	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e PYTHONDONTWRITEBYTECODE=1 \
 		-v "$(CURDIR):/app:ro" \
+		-v "$(CURDIR)/.agents/.cache:/app/.agents/.cache" \
 		-w /app \
-		"$(PY_UV_IMAGE)" bash -c 'python3 .agents/scripts/verify_alembic_orm_parity.py && python3 .agents/scripts/verify_no_orphan_api_endpoints.py'
+		"$(PY_UV_IMAGE)" bash -c 'set -euo pipefail; python3 .agents/scripts/verify_alembic_orm_parity.py && python3 .agents/scripts/verify_no_orphan_api_endpoints.py && python3 .agents/scripts/verify_pg_migration_safety.py --workspace /app --exit-skipped-code 0 && python3 .agents/scripts/verify_spec_conformance.py --workspace /app --exit-skipped-code 0'
 
-qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD contra Control Plane efímero)
+qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD API + Web contra Control Plane efímero)
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd down -v --remove-orphans' EXIT INT TERM; \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 90 api && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd build web && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd up -d --wait --wait-timeout 120 api web && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile bdd run --rm -T karatelabs
 
 qa-e2e-browser: ## Compuerta QA-11X L07 (Playwright Chromium real + @axe-core/playwright WCAG 2.2 AA)
@@ -469,7 +482,11 @@ qa-dast: ## Compuerta QA-11X L11 (OWASP ZAP OpenAPI + baseline contra Control Pl
 	@mkdir -p "$(CURDIR)/reports"
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile dast down -v --remove-orphans' EXIT INT TERM; \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast up -d --wait --wait-timeout 90 api && \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast run --rm -T zap
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile dast run --rm -T zap && \
+	docker run $(DOCKER_HARDEN) --network none --cap-drop=ALL $(DOCKER_USER) \
+		-e HOME=/tmp \
+		-v "$(CURDIR)/reports:/reports:ro" \
+		"$(PY_IMAGE)" python3 -c 'import json, pathlib, sys; p = pathlib.Path("/reports/zap-report.json"); assert p.is_file(), "missing zap-report.json"; data = json.loads(p.read_text(encoding="utf-8")); sites = data.get("site") or []; high = [a for s in sites for a in (s.get("alerts") or []) if int(a.get("riskcode", 0)) >= 3]; print(f"ZAP DAST alerts checked: high_or_critical={len(high)}"); sys.exit(1 if high else 0)'
 
 qa-perf: ## Compuerta QA-11X L10 (k6 smoke/load autenticado contra Control Plane efímero)
 	@mkdir -p "$(CURDIR)/reports"
@@ -493,7 +510,7 @@ qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos socketless c
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos down -v --remove-orphans' EXIT INT TERM; \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos up -d --wait --wait-timeout 90 api prometheus chaos-proxy && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T -e API_BASE_URL=http://chaos-proxy:18080 k6-smoke && \
-	docker run $(DOCKER_HARDEN) --network host $(DOCKER_USER) -e HOME=/tmp "$(PY_IMAGE)" python3 -c 'import json, urllib.request; d=json.loads(urllib.request.urlopen("http://127.0.0.1:19090/api/v1/query?query=up%7Bjob%3D%22hostgrid_qa%22%7D", timeout=5).read()); assert d["status"]=="success" and d["data"]["result"] and d["data"]["result"][0]["value"][1]=="1", d; print("Prometheus scrape up==1 verified post-chaos")'
+	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T --no-deps --entrypoint python3 api -c 'import json, urllib.request; d=json.loads(urllib.request.urlopen("http://prometheus:9090/api/v1/query?query=up%7Bjob%3D%22hostgrid_qa%22%7D", timeout=5).read()); assert d["status"]=="success" and d["data"]["result"] and d["data"]["result"][0]["value"][1]=="1", d; print("Prometheus scrape up==1 verified post-chaos")'
 
 qa-calm: ## Valida arquitectura FINOS CALM y controles obligatorios
 	@"$(CURDIR)/.agents/scripts/validate_calm_architecture.sh" --arch architecture/hostgrid.calm.json --profile generic
@@ -517,17 +534,23 @@ up: ## Levanta el stack de Control Plane + DB + Frontend con Docker Compose
 
 down: ## Detiene los servicios de HostGrid
 	@if [ -f "$(ENV_FILE)" ]; then \
-		docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" down; \
+		docker compose --env-file "$(ENV_FILE)" --profile relay --profile worker -f "$(COMPOSE_FILE)" down; \
 	else \
-		POSTGRES_PASSWORD=unused HOSTGRID_JWT_SECRET=unused_placeholder_secret_for_down_only \
-			docker compose -f "$(COMPOSE_FILE)" down; \
+		POSTGRES_PASSWORD=unused \
+		HOSTGRID_APP_DB_PASSWORD=unused_placeholder_for_down_only \
+		HOSTGRID_AUDIT_HMAC_KEY=unused_placeholder_audit_hmac_key_012345 \
+		HOSTGRID_JWT_SECRET=unused_placeholder_secret_for_down_only \
+			docker compose --profile relay --profile worker -f "$(COMPOSE_FILE)" down; \
 	fi
 
 logs: ## Muestra logs en vivo de los servicios de HostGrid
 	@if [ -f "$(ENV_FILE)" ]; then \
 		docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" logs -f --tail=100; \
 	else \
-		POSTGRES_PASSWORD=unused HOSTGRID_JWT_SECRET=unused_placeholder_secret_for_logs_only \
+		POSTGRES_PASSWORD=unused \
+		HOSTGRID_APP_DB_PASSWORD=unused_placeholder_for_down_only \
+		HOSTGRID_AUDIT_HMAC_KEY=unused_placeholder_audit_hmac_key_012345 \
+		HOSTGRID_JWT_SECRET=unused_placeholder_secret_for_logs_only \
 			docker compose -f "$(COMPOSE_FILE)" logs -f --tail=100; \
 	fi
 

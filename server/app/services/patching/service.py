@@ -64,6 +64,16 @@ def _parse_plan_meta(plan: PatchPlan) -> dict[str, Any]:
     return dict(raw) if isinstance(raw, dict) else {}
 
 
+def _strict_bool_fail_safe(val: Any, default: bool = True) -> bool:
+    """Fail-safe strict boolean parser: only an explicit bool overrides the safe default."""
+    return val if isinstance(val, bool) else default
+
+
+def _strict_bool_true(val: Any) -> bool:
+    """Fail-closed strict boolean parser: returns True only for literal boolean True."""
+    return val is True
+
+
 def _validate_idempotency_key(raw_key: str | None) -> str | None:
     if raw_key is None or not raw_key.strip():
         return None
@@ -252,9 +262,11 @@ def _cached_plan_fingerprint(plan: PatchPlanResponse) -> dict[str, Any]:
         "packages": list(plan.packages),
         "canary_percent": int(pol.get("canary_percent", plan.canary_percent)),
         "max_wave_percent": int(pol.get("max_wave_percent", 50)),
-        "safe_mode_enabled": bool(pol.get("safe_mode_enabled", True)),
+        "safe_mode_enabled": _strict_bool_fail_safe(pol.get("safe_mode_enabled", True)),
         "max_failed_hosts": int(pol.get("max_failed_hosts", 0)),
-        "rollback_on_unreachable": bool(pol.get("rollback_on_unreachable", True)),
+        "rollback_on_unreachable": _strict_bool_fail_safe(
+            pol.get("rollback_on_unreachable", True)
+        ),
     }
 
 
@@ -686,9 +698,11 @@ async def start_canary_execution(
 def _safe_mode_from_meta(meta: dict[str, Any]) -> SafeModeThreshold:
     pol = meta.get("policy", {})
     return SafeModeThreshold(
-        enabled=bool(pol.get("safe_mode_enabled", True)),
+        enabled=_strict_bool_fail_safe(pol.get("safe_mode_enabled", True)),
         max_failed_hosts=int(pol.get("max_failed_hosts", 0)),
-        rollback_on_unreachable=bool(pol.get("rollback_on_unreachable", True)),
+        rollback_on_unreachable=_strict_bool_fail_safe(
+            pol.get("rollback_on_unreachable", True)
+        ),
     )
 
 
@@ -849,8 +863,8 @@ def _build_dry_run_job(
         mode="dry_run",
         wave_number=None,
         packages=list(plan.packages_json),
-        safe_mode_enabled=bool(pol.get("safe_mode_enabled", True)),
-        rollback_on_failure=bool(pol.get("rollback_on_unreachable", True)),
+        safe_mode_enabled=_strict_bool_fail_safe(pol.get("safe_mode_enabled", True)),
+        rollback_on_failure=_strict_bool_fail_safe(pol.get("rollback_on_unreachable", True)),
     )
 
 
@@ -871,8 +885,8 @@ def _build_apply_job(
         mode="apply",
         wave_number=int(wave["wave_number"]),
         packages=list(plan.packages_json),
-        safe_mode_enabled=bool(pol.get("safe_mode_enabled", True)),
-        rollback_on_failure=bool(pol.get("rollback_on_unreachable", True)),
+        safe_mode_enabled=_strict_bool_fail_safe(pol.get("safe_mode_enabled", True)),
+        rollback_on_failure=_strict_bool_fail_safe(pol.get("rollback_on_unreachable", True)),
     )
 
 
@@ -936,8 +950,8 @@ def _record_agent_dry_run_outcome(
     outcomes = [
         DryRunHostOutcome(
             host_id=UUID(str(item["host_id"])),
-            succeeded=bool(item["succeeded"]),
-            repo_verified=bool(item["repo_verified"]),
+            succeeded=_strict_bool_true(item.get("succeeded")),
+            repo_verified=_strict_bool_true(item.get("repo_verified")),
             planned_changes_count=int(item["planned_changes_count"]),
             warnings=tuple(item.get("warnings", [])),
         )
@@ -954,7 +968,7 @@ def _finalize_wave_if_ready(
     wave_results: dict[str, dict[str, Any]],
 ) -> str:
     wave_num = int(wave["wave_number"])
-    healthy_cnt = sum(1 for v in wave_results.values() if v["healthy"])
+    healthy_cnt = sum(1 for v in wave_results.values() if _strict_bool_true(v.get("healthy")))
     failed_cnt = len(wave_results) - healthy_cnt
     report = WaveHealthReport(healthy_hosts=healthy_cnt, failed_hosts=failed_cnt)
     all_reported = len(wave_results) >= len(wave["host_ids"])

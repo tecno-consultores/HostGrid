@@ -546,7 +546,7 @@ func collectActiveRepos(ctx context.Context, env probe.Env) collectors.ReposPayl
 	gpg := checkRes.SignedMetadataOK
 	repos.AccessOK = &acc
 	repos.GPGVerified = &gpg
-	repos.CheckDetail = checkRes.Detail
+	repos.CheckDetail = sanitizeSingleLine(checkRes.Detail, 255)
 	return repos
 }
 
@@ -714,7 +714,10 @@ func executeAndReportPatchJob(
 	exec *updater.Executor,
 	job transport.PatchJob,
 ) error {
-	req := buildPatchRequest(job)
+	req, err := buildPatchRequest(job)
+	if err != nil {
+		return err
+	}
 	execStatus, report, execErr := exec.Apply(ctx, req)
 	if execStatus == updater.StatusBlockedReadOnly {
 		return handleReadOnlyPatchBlock(job.PlanID, execErr)
@@ -729,7 +732,22 @@ func executeAndReportPatchJob(
 	return nil
 }
 
-func buildPatchRequest(job transport.PatchJob) updater.PatchRequest {
+func parsePatchJobMode(mode string) (bool, error) {
+	switch mode {
+	case "dry_run":
+		return true, nil
+	case "apply":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unsupported patch job mode %q (expected dry_run or apply)", mode)
+	}
+}
+
+func buildPatchRequest(job transport.PatchJob) (updater.PatchRequest, error) {
+	dryRunOnly, err := parsePatchJobMode(job.Mode)
+	if err != nil {
+		return updater.PatchRequest{}, fmt.Errorf("plan %s: %w", job.PlanID, err)
+	}
 	policy := updater.DefaultSafeModePolicy()
 	policy.Enabled = job.SafeModeEnabled
 	policy.RollbackOnFailure = job.RollbackOnFailure
@@ -737,8 +755,8 @@ func buildPatchRequest(job transport.PatchJob) updater.PatchRequest {
 		PlanID:     job.PlanID,
 		Packages:   job.Packages,
 		SafeMode:   policy,
-		DryRunOnly: job.Mode == "dry_run",
-	}
+		DryRunOnly: dryRunOnly,
+	}, nil
 }
 
 func handleReadOnlyPatchBlock(planID string, execErr error) error {

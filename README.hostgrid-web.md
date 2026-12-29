@@ -25,10 +25,10 @@ Operations web console for **HostGrid** (React + TypeScript + Vite + Tailwind CS
 - **Fleet & Host Detail (`/`, `/hosts/:hostId`):** SQL fleet KPIs, real pagination, host edit/decommission CRUD, Capability Probe, SBOM packages, Lynis `ScoreTrendChart`, snapshot drift diffing, agent credential revocation, and 4-format report exports (`Exportar JSON`, `Exportar SARIF`, `Exportar Markdown`, `Reporte Ejecutivo HTML`).
 - **CVEs & Offline EOL Catalog (`/cves`):** fleet-wide reverse CVE/package search, offline OSV/Trivy/OVAL feed imports, and EOL catalog management.
 - **Air-Gapped Import (`/import`):** validated `.bundle` archive uploads and agentless POSIX JSON ingestion.
-- **Patching Governance (`/governance`):** `PatchPlan` lifecycle, paginated target host selector, native `<dialog>` plan detail & cancellation, repository prechecks (`repo_access_ok` + `gpg_verified`), `Dry-Run`, `Maker-Checker` approval with 24-char Step-Up MFA (TOTP or 19-char recovery code), canary waves, `Safe Mode`, and WORM SHA-256 chain verifier.
+- **Patching Governance (`/governance`):** `PatchPlan` lifecycle, paginated target host selector, native `<dialog>` plan detail & cancellation, repository prechecks (`repo_access_ok` + `gpg_verified`), `Dry-Run`, `Maker-Checker` approval with 24-char Step-Up MFA (TOTP or 19-char recovery code), canary waves, `Safe Mode`, and WORM HMAC-SHA256 chain verifier.
 - **Telemetry (`/telemetry`):** `viewer+` Prometheus 0.0.4 metrics viewer (`/api/v1/ops/metrics`), plus webhook delivery history for `operator+`.
 - **Operations & RBAC (`/operations`):** one-time enrollment tokens (`list`/`issue`/`revoke`), signed tool bundle catalog (`list`/`register`/`download`/`toggle`), RBAC user management, AES-256-GCM Vault rotation, HMAC-SHA256 alert webhooks (`create`/`edit`/`test`/`delete`), delivery history, and Prometheus telemetry.
-- **Session & MFA Controls:** explicit offline TOTP QR SVG generation (ISO/IEC 18004), recovery code regeneration, sliding `/api/v1/auth/refresh`, and 15-minute DISA STIG idle logout.
+- **Session & MFA Controls:** explicit offline TOTP QR SVG generation (ISO/IEC 18004), recovery code regeneration, sliding `/api/v1/auth/refresh` capped by absolute session lifetime (`sat`), role-aware DISA STIG idle logout (**10 minutes** for privileged roles `admin`/`approver`, **15 minutes** for `operator`/`viewer`), and full browser storage purge (`sessionStorage`, `localStorage`, and Cache API) after server revocation on `logout()`.
 
 ---
 
@@ -85,4 +85,4 @@ services:
 ## Healthcheck
 
 - Proxied `GET http://127.0.0.1:8080/healthz` forwarded to the Control Plane.
-- Maximum upload payload size configured for air-gapped and tool bundles: `client_max_body_size 55m`.
+- Maximum upload payload size and synchronized timeout configured for air-gapped and tool bundles: `client_max_body_size 55m` with `180s` upstream proxy & SPA upload timeout (`UPLOAD_TIMEOUT_MS=180000`).

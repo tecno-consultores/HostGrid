@@ -23,6 +23,7 @@ from app.core.rbac import (
     ALL_USER_ROLES,
     OPERATOR_OR_ADMIN,
     ActorContext,
+    Role,
     require_roles,
 )
 from app.core.security import (
@@ -299,6 +300,111 @@ def _validate_provided_signature(
     return clean_sig
 
 
+async def _find_existing_bundle(
+    session: AsyncSession,
+    *,
+    clean_tool: str,
+    clean_ver: str,
+    clean_arch: str,
+) -> ToolBundle | None:
+    return (
+        await session.execute(
+            select(ToolBundle).where(
+                ToolBundle.tool_name == clean_tool,
+                ToolBundle.version == clean_ver,
+                ToolBundle.arch == clean_arch,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def _enforce_overwrite_authorization(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    existing: ToolBundle | None,
+    clean_tool: str,
+    clean_ver: str,
+    clean_arch: str,
+    clean_file: str,
+) -> None:
+    """Enforce D-05 OPT-A: only admin may overwrite/reactivate an existing bundle (AU-2 WORM)."""
+    if existing is None or actor.role == Role.ADMIN:
+        return
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="bundle.register_denied",
+        resource_type="tool_bundle",
+        resource_id=f"{clean_tool}:{clean_ver}:{clean_arch}",
+        details={
+            "reason": "non_admin_overwrite_or_reactivate_forbidden",
+            "existing_bundle_id": str(existing.id),
+            "existing_is_active": existing.is_active,
+            "requested_filename": clean_file,
+        },
+    )
+    await session.commit()
+    raise DomainError(
+        status_code=403,
+        title="Forbidden",
+        detail="Only administrators may overwrite or reactivate an existing tool bundle.",
+        error_type="urn:hostgrid:error:forbidden",
+    )
+
+
+def _apply_bundle_upsert(
+    session: AsyncSession,
+    *,
+    existing: ToolBundle | None,
+    clean_tool: str,
+    clean_ver: str,
+    clean_arch: str,
+    clean_file: str,
+    digest: str,
+    resolved_sig: str,
+    size_bytes: int,
+) -> ToolBundle:
+    if existing is None:
+        bundle = ToolBundle(
+            tool_name=clean_tool,
+            version=clean_ver,
+            arch=clean_arch,
+            filename=clean_file,
+            sha256=digest,
+            signature_b64=resolved_sig,
+            size_bytes=size_bytes,
+            is_active=True,
+        )
+        session.add(bundle)
+        return bundle
+    existing.filename = clean_file
+    existing.sha256 = digest
+    existing.signature_b64 = resolved_sig
+    existing.size_bytes = size_bytes
+    existing.is_active = True
+    existing.published_at = utc_now()
+    return existing
+
+
+def _cleanup_superseded_bundle_file(
+    bundles_dir: str,
+    *,
+    clean_tool: str,
+    clean_ver: str,
+    clean_arch: str,
+    previous_filename: str | None,
+    current_filename: str,
+) -> None:
+    if previous_filename is None or previous_filename == current_filename:
+        return
+    old_path = resolve_bundle_storage_path(
+        bundles_dir, clean_tool, clean_ver, clean_arch, previous_filename
+    )
+    old_path.unlink(missing_ok=True)
+
+
 async def register_tool_bundle(
     session: AsyncSession,
     *,
@@ -317,6 +423,18 @@ async def register_tool_bundle(
     clean_ver = validate_safe_segment(version, "version", max_length=MAX_TOOL_VERSION_LEN)
     clean_arch = validate_bundle_arch(arch)
     clean_file = validate_safe_segment(filename, "filename")
+    existing = await _find_existing_bundle(
+        session, clean_tool=clean_tool, clean_ver=clean_ver, clean_arch=clean_arch
+    )
+    await _enforce_overwrite_authorization(
+        session,
+        actor=actor,
+        existing=existing,
+        clean_tool=clean_tool,
+        clean_ver=clean_ver,
+        clean_arch=clean_arch,
+        clean_file=clean_file,
+    )
     await asyncio.to_thread(
         _validate_tool_tarball,
         tarball_bytes,
@@ -336,6 +454,7 @@ async def register_tool_bundle(
     )
     canonical = build_manifest_canonical_json(temp_bundle)
     resolved_sig = _resolve_signature(settings, canonical.encode("utf-8"), signature_b64)
+    previous_filename = existing.filename if existing is not None else None
 
     written_path, existed_before = await asyncio.to_thread(
         _write_bundle_file_sync,
@@ -348,36 +467,17 @@ async def register_tool_bundle(
     )
 
     try:
-        existing = (
-            await session.execute(
-                select(ToolBundle).where(
-                    ToolBundle.tool_name == clean_tool,
-                    ToolBundle.version == clean_ver,
-                    ToolBundle.arch == clean_arch,
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            bundle = ToolBundle(
-                tool_name=clean_tool,
-                version=clean_ver,
-                arch=clean_arch,
-                filename=clean_file,
-                sha256=digest,
-                signature_b64=resolved_sig,
-                size_bytes=size_bytes,
-                is_active=True,
-            )
-            session.add(bundle)
-        else:
-            existing.filename = clean_file
-            existing.sha256 = digest
-            existing.signature_b64 = resolved_sig
-            existing.size_bytes = size_bytes
-            existing.is_active = True
-            existing.published_at = utc_now()
-            bundle = existing
-
+        bundle = _apply_bundle_upsert(
+            session,
+            existing=existing,
+            clean_tool=clean_tool,
+            clean_ver=clean_ver,
+            clean_arch=clean_arch,
+            clean_file=clean_file,
+            digest=digest,
+            resolved_sig=resolved_sig,
+            size_bytes=size_bytes,
+        )
         await append_audit_log(
             session,
             actor_id=actor.actor_id,
@@ -393,6 +493,15 @@ async def register_tool_bundle(
         if not existed_before:
             written_path.unlink(missing_ok=True)
         raise
+    await asyncio.to_thread(
+        _cleanup_superseded_bundle_file,
+        settings.hostgrid_bundles_dir,
+        clean_tool=clean_tool,
+        clean_ver=clean_ver,
+        clean_arch=clean_arch,
+        previous_filename=previous_filename,
+        current_filename=clean_file,
+    )
     return _to_manifest_response(bundle)
 
 

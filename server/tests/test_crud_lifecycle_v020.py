@@ -6,14 +6,16 @@ from __future__ import annotations
 import io
 import tarfile
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI
 from sqlalchemy import select
 
+from app.core.config import Settings
 from app.core.security import sha256_hex
-from app.db.models import AuditLog
+from app.db.models import AuditLog, ToolBundle
 from mutmut_gates import evaluate_mutmut_results
 from tests.conftest import login_as
 
@@ -28,9 +30,12 @@ def _minimal_tar_gz(label: bytes) -> bytes:
 
 
 def test_mutmut_gate_fails_closed_on_zero_mutants() -> None:
-    """Verify mutmut_gates never reports 100% MSI when 0 mutants were executed."""
+    """REQ-007: mutmut_gates fails closed on 0 mutants, no_tests > 0, or not_checked > 0."""
     assert evaluate_mutmut_results(0, 0, 0, 0) == 0.0
     assert evaluate_mutmut_results(8, 2, 0, 0) == 80.0
+    assert evaluate_mutmut_results(10, 0, 0, 0, no_tests=1) == 0.0
+    assert evaluate_mutmut_results(10, 0, 0, 0, not_checked=1) == 0.0
+    assert evaluate_mutmut_results(10, 0, 0, 0, no_tests=2, not_checked=3) == 0.0
 
 
 async def test_fleet_kpi_summary_and_host_patch_delete_crud(
@@ -425,3 +430,86 @@ async def test_patch_plan_gpg_precheck_failed_dry_run_cancel_wave_count_and_mcp(
     )
     assert mcp_notif.status_code == 202
     assert mcp_notif.content == b""
+
+
+async def test_tool_bundle_d05_non_admin_overwrite_denied_and_filename_cleanup(
+    api_client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    test_settings: Settings,
+) -> None:
+    """REQ-004 D-05 OPT-A: Non-admin overwrite/reactivation -> 403 + WORM; admin cleans old file."""
+    admin_tok = await login_as(api_client, "admin_u", "AdminPass!123")
+    op_tok = await login_as(api_client, "operator_u", "OperPass!123")
+    admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+    op_hdr = {"Authorization": f"Bearer {op_tok}"}
+
+    v1_bytes = _minimal_tar_gz(b"lynis-original-v1")
+    v2_bytes = _minimal_tar_gz(b"lynis-admin-replaced-v2")
+    rogue_bytes = _minimal_tar_gz(b"lynis-operator-rogue")
+
+    # 1. Operator can register a NEW bundle (OPERATOR_OR_ADMIN preserved)
+    created = await api_client.post(
+        "/api/v1/bundles/register",
+        headers=op_hdr,
+        data={"tool_name": "lynis", "version": "3.2.9", "arch": "noarch"},
+        files={"file": ("lynis-3.2.9-v1.tar.gz", v1_bytes, "application/gzip")},
+    )
+    assert created.status_code == 201, created.text
+    v1_path = Path(test_settings.hostgrid_bundles_dir) / "lynis/3.2.9/noarch/lynis-3.2.9-v1.tar.gz"
+    assert v1_path.is_file() and v1_path.read_bytes() == v1_bytes
+
+    # 2. Admin deactivates bundle
+    listed = await api_client.get("/api/v1/bundles", headers=admin_hdr)
+    bundle_id = listed.json()["items"][0]["id"]
+    deact = await api_client.patch(
+        f"/api/v1/bundles/{bundle_id}",
+        headers=admin_hdr,
+        json={"is_active": False},
+    )
+    assert deact.status_code == 200 and deact.json()["is_active"] is False
+
+    # 3. Operator trying to overwrite or reactivate existing (tool, version, arch) gets 403
+    denied = await api_client.post(
+        "/api/v1/bundles/register",
+        headers=op_hdr,
+        data={"tool_name": "lynis", "version": "3.2.9", "arch": "noarch"},
+        files={"file": ("lynis-3.2.9-v1.tar.gz", rogue_bytes, "application/gzip")},
+    )
+    assert denied.status_code == 403, denied.text
+    assert v1_path.read_bytes() == v1_bytes
+
+    async with app_instance.state.session_factory() as session:
+        row = (
+            await session.execute(
+                select(ToolBundle).where(
+                    ToolBundle.tool_name == "lynis",
+                    ToolBundle.version == "3.2.9",
+                    ToolBundle.arch == "noarch",
+                )
+            )
+        ).scalar_one()
+        assert row.is_active is False
+        assert row.sha256 == sha256_hex(v1_bytes)
+        denials = (
+            await session.execute(
+                select(AuditLog).where(AuditLog.action == "bundle.register_denied")
+            )
+        ).scalars().all()
+        assert len(denials) == 1
+        assert denials[0].actor_username == "operator_u"
+        assert denials[0].resource_id == "lynis:3.2.9:noarch"
+
+    # 4. Admin replaces existing bundle with a different filename -> cleans superseded file on disk
+    replaced = await api_client.post(
+        "/api/v1/bundles/register",
+        headers=admin_hdr,
+        data={"tool_name": "lynis", "version": "3.2.9", "arch": "noarch"},
+        files={"file": ("lynis-3.2.9-v2.tar.gz", v2_bytes, "application/gzip")},
+    )
+    assert replaced.status_code == 201, replaced.text
+    v2_path = Path(test_settings.hostgrid_bundles_dir) / "lynis/3.2.9/noarch/lynis-3.2.9-v2.tar.gz"
+    assert v2_path.is_file() and v2_path.read_bytes() == v2_bytes
+    assert not v1_path.exists()
+
+    dl = await api_client.get("/api/v1/bundles/lynis/3.2.9/download", headers=admin_hdr)
+    assert dl.status_code == 200 and dl.content == v2_bytes

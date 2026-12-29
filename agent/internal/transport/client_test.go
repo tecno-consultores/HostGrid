@@ -404,3 +404,84 @@ func TestClientRotateCredential(t *testing.T) {
 		t.Fatalf("unexpected rotated credential: %+v", resp)
 	}
 }
+
+func TestNewClientBlocksRedirectsWithoutLeakingCredentials(t *testing.T) {
+	var redirectTargetHits atomic.Int32
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trapSrv.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, trapSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    redirector.URL,
+		Credential:   "hg_agent_secret_token",
+		AgentVersion: "0.3.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Heartbeat(context.Background(), "host-1", transport.HeartbeatRequest{AgentVersion: "0.3.2"}); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected HTTP 302 error without following redirect on HTTPClient, got %v", err)
+	}
+	if stream, err := client.DownloadToolStream(context.Background(), "/api/v1/bundles/lynis/3.1.4/download"); err == nil || !strings.Contains(err.Error(), "302") {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		t.Fatalf("expected HTTP 302 error without following redirect on DownloadClient, got %v", err)
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Fatalf("expected 0 hits on redirect target server, got %d", redirectTargetHits.Load())
+	}
+}
+
+func TestNewClientRejectsDisallowedSchemesOnLoopbackAndUnsafeDownloadPaths(t *testing.T) {
+	for _, badServer := range []string{
+		"ftp://127.0.0.1:21",
+		"file://localhost/etc/passwd",
+		"gopher://127.0.0.1:70",
+		"http://control.example.com:8443",
+		"https://control.internal:8443/\r\nX-Inject: 1",
+	} {
+		if _, err := transport.NewClient(transport.ClientOptions{
+			ServerURL:    badServer,
+			AgentVersion: "0.3.2",
+		}); err == nil {
+			t.Errorf("expected ServerURL %q to be rejected", badServer)
+		}
+	}
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    "http://127.0.0.1:19998",
+		Credential:   "hg_agent_tok",
+		AgentVersion: "0.3.2",
+	})
+	if err != nil {
+		t.Fatalf("expected loopback HTTP server URL to be accepted, got %v", err)
+	}
+	for _, badPath := range []string{
+		"/api/v1/other/lynis",
+		"/api/v1/bundles/../../etc/passwd",
+		"/api/v1/bundles/lynis/%2e%2e/secret",
+		"/api/v1/bundles/lynis/%2E%2E/secret",
+		"/api/v1/bundles/lynis/1.0%2fdownload",
+		"/api/v1/bundles/lynis/1.0%2Fdownload",
+		"/api/v1/bundles/lynis/1.0%5cdownload",
+		"/api/v1/bundles/lynis/1.0%5Cdownload",
+		"/api/v1/bundles/lynis/1.0\\download",
+		"/api/v1/bundles/lynis/1.0/download\r\nX-Inject: 1",
+		"/api/v1/bundles/lynis/1.0/download\x00",
+		"/api/v1/bundles/https://evil.example/a",
+	} {
+		stream, dlErr := client.DownloadToolStream(context.Background(), badPath)
+		if dlErr == nil {
+			_ = stream.Close()
+			t.Errorf("expected disallowed download path %q to be rejected", badPath)
+		}
+	}
+}

@@ -85,6 +85,7 @@ def _verify_factor_against_envelope(
     encrypted_secret: str,
     code: str,
     allow_recovery: bool,
+    last_used_step: int | None,
 ) -> tuple[bool, int | None, str | None]:
     with ephemeral_secret_buffer(
         vault.decrypt(encrypted_secret, scope=str(user.id), purpose=MFA_VAULT_PURPOSE)
@@ -92,7 +93,7 @@ def _verify_factor_against_envelope(
         matched_step = verify_totp_code(
             secret_buf,
             code,
-            last_used_step=user.mfa_last_totp_step,
+            last_used_step=last_used_step,
         )
     if matched_step is not None:
         return True, matched_step, None
@@ -215,6 +216,7 @@ async def verify_mfa_challenge(
         encrypted_secret=user.mfa_secret_encrypted or "",  # secret-scan-ignore
         code=payload.code,
         allow_recovery=True,
+        last_used_step=user.mfa_last_totp_step,
     )
     if not ok:
         await _record_mfa_challenge_failure(session, challenge, user)
@@ -355,6 +357,7 @@ async def confirm_mfa_enrollment(
         encrypted_secret=user.mfa_pending_secret_encrypted,  # secret-scan-ignore
         code=payload.code,
         allow_recovery=False,
+        last_used_step=None,
     )
     if not ok:
         raise DomainError(
@@ -416,6 +419,7 @@ async def disable_own_mfa(
         encrypted_secret=user.mfa_secret_encrypted,  # secret-scan-ignore
         code=payload.code,
         allow_recovery=True,
+        last_used_step=user.mfa_last_totp_step,
     )
     if not ok:
         raise DomainError(
@@ -535,6 +539,7 @@ async def require_step_up_mfa(
         encrypted_secret=user.mfa_secret_encrypted,  # secret-scan-ignore
         code=cleaned_code,
         allow_recovery=True,
+        last_used_step=user.mfa_last_totp_step,
     )
     if not ok:
         await _audit_step_up_failure(

@@ -55,27 +55,34 @@ class SlidingWindowRateLimiter:
             return True, 0
 
 
-def _sanitize_ip_candidate(raw: str) -> str | None:
+def _normalize_ip_address(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     cand = raw.strip()
     if not cand:
         return None
     try:
-        return str(ipaddress.ip_address(cand))
+        addr = ipaddress.ip_address(cand)
     except ValueError:
         return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _sanitize_ip_candidate(raw: str) -> str | None:
+    addr = _normalize_ip_address(raw)
+    return str(addr) if addr is not None else None
 
 
 def is_trusted_proxy_peer(
     peer_ip: str,
     trusted_proxy_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
 ) -> bool:
-    """Return True when peer_ip belongs to configured trusted proxy CIDRs (or loopback/private)."""
-    try:
-        addr = ipaddress.ip_address(peer_ip.strip())
-    except ValueError:
+    """Return True when peer_ip matches trusted proxy CIDRs (or loopback only if unset)."""
+    addr = _normalize_ip_address(peer_ip)
+    if addr is None:
         return False
     if not trusted_proxy_cidrs:
-        return addr.is_loopback or addr.is_private
+        return addr.is_loopback
     return any(addr in net for net in trusted_proxy_cidrs)
 
 
@@ -90,7 +97,7 @@ def _resolve_rightmost_client_ip(
             return None
         if not is_trusted_proxy_peer(parsed, trusted_proxy_cidrs):
             return parsed
-    return _sanitize_ip_candidate(hops[0]) if hops else None
+    return _sanitize_ip_candidate(hops[-1]) if hops else None
 
 
 def extract_client_ip(

@@ -185,18 +185,34 @@ func matchCachedPackageArchive(filename string, pkgVersions map[string]string) (
 	return "", false
 }
 
-func matchesPkgArchiveName(filename, pkg, ver string) bool {
+var errCachedPkgExceedsLimit = errors.New("cached package archive exceeds size limit")
+
+func stripVersionEpoch(ver string) string {
+	if _, after, ok := strings.Cut(ver, ":"); ok && after != "" {
+		return after
+	}
+	return ver
+}
+
+func matchesDebArchiveName(filename, pkg, ver string) bool {
 	encodedVer := strings.ReplaceAll(ver, ":", "%3a")
-	debPrefix := pkg + "_" + encodedVer + "_"
-	rpmPrefix := pkg + "-" + ver
-	apkPrefix := pkg + "-" + ver + "."
-	return strings.HasPrefix(filename, debPrefix) ||
-		strings.HasPrefix(filename, pkg+"_"+ver+"_") ||
-		strings.HasPrefix(filename, rpmPrefix) ||
-		strings.HasPrefix(filename, apkPrefix)
+	return strings.HasPrefix(filename, pkg+"_"+encodedVer+"_") ||
+		strings.HasPrefix(filename, pkg+"_"+ver+"_")
+}
+
+func matchesPkgArchiveName(filename, pkg, ver string) bool {
+	if matchesDebArchiveName(filename, pkg, ver) {
+		return true
+	}
+	verNoEpoch := stripVersionEpoch(ver)
+	return strings.HasPrefix(filename, pkg+"-"+verNoEpoch+".")
 }
 
 func copyRegularFile(srcPath, dstPath string) error {
+	return copyRegularFileWithLimit(srcPath, dstPath, maxCachedPkgBytes)
+}
+
+func copyRegularFileWithLimit(srcPath, dstPath string, maxBytes int64) error {
 	src, err := os.Open(srcPath) // #nosec G304 -- copying matched archive from host package cache
 	if err != nil {
 		return err
@@ -206,17 +222,23 @@ func copyRegularFile(srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(dst, io.LimitReader(src, maxCachedPkgBytes))
-	closeErr := dst.Close()
-	if copyErr != nil {
+	if err := copyBoundedAndClose(dst, src, maxBytes); err != nil {
 		_ = os.Remove(dstPath)
-		return copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(dstPath)
-		return closeErr
+		return err
 	}
 	return nil
+}
+
+func copyBoundedAndClose(dst *os.File, src io.Reader, maxBytes int64) error {
+	n, copyErr := io.Copy(dst, io.LimitReader(src, maxBytes+1))
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if n > maxBytes {
+		return fmt.Errorf("%w (%d > %d)", errCachedPkgExceedsLimit, n, maxBytes)
+	}
+	return closeErr
 }
 
 func partitionCachedRollbackTargets(
@@ -259,8 +281,8 @@ func buildLocalArchiveRollbackCmd(
 	case PackageManagerDNF, PackageManagerYUM, PackageManagerZypper:
 		return buildLocalRPMRollbackCmd(envLookPath, pm, pmBin, localFiles)
 	case PackageManagerAPK:
-		args := append([]string{"add", "--allow-untrusted", "--"}, localFiles...)
-		return pmBin, args, nil, nil
+		args := append([]string{"add", "--no-network", "--"}, localFiles...)
+		return pmBin, args, cLocaleEnv(), nil
 	default:
 		return "", nil, nil, errors.New("unsupported package manager for offline rollback")
 	}
@@ -271,14 +293,17 @@ func buildLocalDebRollbackCmd(
 	pmBin string,
 	localFiles []string,
 ) (string, []string, []string, error) {
-	if lookPath != nil {
-		if dpkgBin, err := lookPath("dpkg"); err == nil && dpkgBin != "" {
-			args := append([]string{"-i", "--"}, localFiles...)
-			return dpkgBin, args, []string{"DEBIAN_FRONTEND=noninteractive"}, nil
-		}
+	if dpkgBin, ok := lookupBinary(lookPath, "dpkg"); ok {
+		args := append([]string{"-i", "--force-confdef", "--force-confold", "--"}, localFiles...)
+		return dpkgBin, args, aptNonInteractiveEnv(), nil
 	}
-	args := append([]string{"-y", "--allow-downgrades", "install", "--"}, localFiles...)
-	return pmBin, args, []string{"DEBIAN_FRONTEND=noninteractive"}, nil
+	args := append([]string{
+		"-y",
+		"-o", "Dpkg::Options::=--force-confdef",
+		"-o", "Dpkg::Options::=--force-confold",
+		"--allow-downgrades", "install", "--",
+	}, localFiles...)
+	return pmBin, args, aptNonInteractiveEnv(), nil
 }
 
 func buildLocalRPMRollbackCmd(
@@ -289,14 +314,14 @@ func buildLocalRPMRollbackCmd(
 ) (string, []string, []string, error) {
 	if rpmBin, ok := lookupBinary(lookPath, "rpm"); ok {
 		args := append([]string{"-Uvh", "--oldpackage", "--"}, localFiles...)
-		return rpmBin, args, nil, nil
+		return rpmBin, args, cLocaleEnv(), nil
 	}
 	if pm == PackageManagerZypper {
 		args := append([]string{"--non-interactive", "install", "--oldpackage", "--"}, localFiles...)
-		return pmBin, args, nil, nil
+		return pmBin, args, cLocaleEnv(), nil
 	}
 	args := append([]string{"-y", "downgrade", "--"}, localFiles...)
-	return pmBin, args, nil, nil
+	return pmBin, args, cLocaleEnv(), nil
 }
 
 func lookupBinary(lookPath func(string) (string, error), name string) (string, bool) {
@@ -436,20 +461,19 @@ type prefetchBuilder func(planDir string, specs []string) ([]string, []string)
 
 var prefetchCmdBuilders = map[PackageManager]prefetchBuilder{
 	PackageManagerAPT: func(_ string, specs []string) ([]string, []string) {
-		return append([]string{"-q", "download", "--"}, specs...),
-			[]string{"DEBIAN_FRONTEND=noninteractive"}
+		return append([]string{"-q", "download", "--"}, specs...), aptNonInteractiveEnv()
 	},
 	PackageManagerDNF: func(planDir string, specs []string) ([]string, []string) {
-		return append([]string{"download", "--destdir", planDir, "--"}, specs...), nil
+		return append([]string{"download", "--destdir", planDir, "--"}, specs...), cLocaleEnv()
 	},
 	PackageManagerYUM: func(planDir string, specs []string) ([]string, []string) {
-		return append([]string{"download", "--destdir", planDir, "--"}, specs...), nil
+		return append([]string{"--downloadonly", "--downloaddir", planDir, "reinstall", "-y", "--"}, specs...), cLocaleEnv()
 	},
 	PackageManagerZypper: func(planDir string, specs []string) ([]string, []string) {
-		return append([]string{"--non-interactive", "--pkg-cache-dir", planDir, "download", "--"}, specs...), nil
+		return append([]string{"--non-interactive", "--pkg-cache-dir", planDir, "download", "--"}, specs...), cLocaleEnv()
 	},
 	PackageManagerAPK: func(planDir string, specs []string) ([]string, []string) {
-		return append([]string{"fetch", "--output", planDir, "--"}, specs...), nil
+		return append([]string{"fetch", "--output", planDir, "--"}, specs...), cLocaleEnv()
 	},
 }
 
@@ -485,6 +509,21 @@ func resolvePrefetchInvocation(
 	specs, err := buildRollbackSpecs(pm, missing)
 	if err != nil || len(specs) == 0 {
 		return "", nil, nil, false
+	}
+	return selectPrefetchBinaryAndArgs(env.LookPath, pm, pmBin, planDir, specs)
+}
+
+func selectPrefetchBinaryAndArgs(
+	lookPath func(string) (string, error),
+	pm PackageManager,
+	pmBin, planDir string,
+	specs []string,
+) (string, []string, []string, bool) {
+	if pm == PackageManagerYUM {
+		if dlBin, ok := lookupBinary(lookPath, "yumdownloader"); ok {
+			args := append([]string{"--destdir", planDir, "--"}, specs...)
+			return dlBin, args, cLocaleEnv(), true
+		}
 	}
 	args, extraEnv, ok := buildPrefetchCmd(pm, planDir, specs)
 	return pmBin, args, extraEnv, ok

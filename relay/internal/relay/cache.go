@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -15,8 +16,9 @@ import (
 )
 
 type flightCall struct {
-	wg  sync.WaitGroup
-	res bundleFetchResult
+	done     chan struct{}
+	res      bundleFetchResult
+	panicked bool
 }
 
 type flightGroup struct {
@@ -24,28 +26,64 @@ type flightGroup struct {
 	calls map[string]*flightCall
 }
 
-func (g *flightGroup) Do(key string, fn func() bundleFetchResult) bundleFetchResult {
+func (g *flightGroup) acquireFlight(key string) (*flightCall, bool) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.calls == nil {
 		g.calls = make(map[string]*flightCall)
 	}
 	if existing, ok := g.calls[key]; ok {
-		g.mu.Unlock()
-		existing.wg.Wait()
-		return existing.res
+		return existing, true
 	}
-	call := &flightCall{}
-	call.wg.Add(1)
+	call := &flightCall{done: make(chan struct{}), panicked: true}
 	g.calls[key] = call
-	g.mu.Unlock()
+	return call, false
+}
 
+func (g *flightGroup) Do(
+	ctx context.Context,
+	key string,
+	fn func() bundleFetchResult,
+) (bundleFetchResult, bool, error) {
+	call, isFollower := g.acquireFlight(key)
+	if isFollower {
+		res, err := waitForFlight(ctx, call)
+		return res, true, err
+	}
+	return g.runFlightLeader(key, call, fn), false, nil
+}
+
+func waitForFlight(ctx context.Context, call *flightCall) (bundleFetchResult, error) {
+	select {
+	case <-call.done:
+		if call.panicked {
+			return bundleFetchResult{
+				statusCode:  http.StatusBadGateway,
+				problemText: "Coalesced upstream fetch aborted unexpectedly.",
+			}, nil
+		}
+		return call.res, nil
+	case <-ctx.Done():
+		return bundleFetchResult{}, ctx.Err()
+	}
+}
+
+func (g *flightGroup) runFlightLeader(
+	key string,
+	call *flightCall,
+	fn func() bundleFetchResult,
+) bundleFetchResult {
+	defer g.finishFlight(key, call)
 	call.res = fn()
-	call.wg.Done()
+	call.panicked = false
+	return call.res
+}
 
+func (g *flightGroup) finishFlight(key string, call *flightCall) {
 	g.mu.Lock()
 	delete(g.calls, key)
 	g.mu.Unlock()
-	return call.res
+	close(call.done)
 }
 
 type bundleFetchResult struct {
@@ -230,12 +268,19 @@ func (h *Handler) evictCacheToQuotaLocked(protectedBase string) {
 	h.evictSortedEntriesLocked(entries, total, protectedBase)
 }
 
+func (h *Handler) canEvictCacheEntryLocked(baseName, protectedBase string) bool {
+	if baseName == protectedBase {
+		return false
+	}
+	return h.pinnedCache[baseName] == 0
+}
+
 func (h *Handler) evictSortedEntriesLocked(entries []cacheEntryMeta, total int64, protectedBase string) {
 	for _, entry := range entries {
 		if total <= h.maxCacheBytes {
 			return
 		}
-		if entry.baseName != protectedBase {
+		if h.canEvictCacheEntryLocked(entry.baseName, protectedBase) {
 			removeCachePair(h.cacheDir, entry.baseName)
 			total -= entry.size
 		}

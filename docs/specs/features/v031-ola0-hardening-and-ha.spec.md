@@ -5,8 +5,8 @@
 - **Status:** APPROVED
 - **Origin:** FORWARD
 - **Scope:** `server/app/`, `server/tests/`, `web/src/`, `deploy/`, `docker-compose.qa.yml`, `scripts/`, `architecture/`, `.agents/`
-- **Updated:** 2026-12-22
-- **Approved-From:** `AUDITORIA_DEBATE.md` & `implementation_plan.md` (user approved `2026-12-22`)
+- **Updated:** 2026-12-29
+- **Approved-From:** Ola 0 Hardening Plan — commit `53d1afc` / release `v0.3.1` (user approved `2026-12-22`, documented in `CHANGELOG.md`)
 
 ## 1. Requirements (EARS)
 
@@ -22,10 +22,10 @@
 
 | REQ-ID | Priority | Status | Implementation | Verification Test | Notes |
 | :--- | :---: | :---: | :--- | :--- | :--- |
-| REQ-001 | MUST | PASS | `docker-compose.qa.yml:L352` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L165` | `0` `/var/run/docker.sock` mounts, `@sha256:` pinned |
-| REQ-002 | MUST | PASS | `server/app/db/role_bootstrap.py:L1` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L165` | One-shot `db-migrate`, `NOSUPERUSER NOBYPASSRLS`, WORM HMAC-SHA256 |
-| REQ-003 | MUST | PASS | `server/app/core/rate_limit.py:L68` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L113` | Fail-closed multi-worker memory check + rightmost untrusted XFF |
-| REQ-004 | MUST | PASS | `server/app/services/artifacts/tool_bundles.py:L135` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L70` | Ed25519 fail-closed + streaming cap before raising upload timeout to `180s` |
-| REQ-005 | MUST | PASS | `server/app/services/alerts_service.py:L40` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L97` | `not addr.is_global` + `ipv4_mapped` unwrapping |
-| REQ-006 | MUST | PASS | `server/app/core/syslog_sink.py:L155` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L270` | `threading.Condition` flush (`<50ms`), acyclic CVE leaf |
-| REQ-007 | MUST | PASS | `server/app/services/auth_service.py:L382` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L270`, `web/src/__tests__/main.test.tsx:L6` | 10m privileged idle, absolute session TTL, storage purge, Mode 1 MCP gate |
+| REQ-001 | MUST | PASS | `docker-compose.qa.yml:L356` | `test/shell_scripts.bats:L742`, `test/shell_scripts.bats:L759` | `0` `/var/run/docker.sock` mounts, `@sha256:` pinned, hardened socketless `chaos-proxy` + fail-closed `make-in-docker.sh` |
+| REQ-002 | MUST | PASS | `server/app/db/role_bootstrap.py:L61` | `server/tests/test_postgres_integration.py:L1084`, `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L476` | Live PG17 `hostgrid_app` `NOSUPERUSER NOBYPASSRLS` + `REVOKE audit_logs`/`alembic_version`, Settings-bound WORM HMAC-SHA256 |
+| REQ-003 | MUST | PASS | `server/app/core/rate_limit.py:L103` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L136`, `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L342` | Fail-closed multi-worker memory check + loopback-only default + `ipv4_mapped` + rightmost XFF/`X-Forwarded-Proto` |
+| REQ-004 | MUST | PASS | `server/app/services/artifacts/tool_bundles.py:L408` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L89`, `web/src/api/__tests__/client.unit.ts:L368` | Ed25519 fail-closed + streaming cap (`MAX_TAR_MEMBERS=2000`) + `180s` upload timeout behavioral timer proof |
+| REQ-005 | MUST | PASS | `server/app/services/alerts_service.py:L41` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L117` | `not addr.is_global` + `ipv4_mapped` unwrapping + strict port/IDNA SNI validation |
+| REQ-006 | MUST | PASS | `server/app/core/syslog_sink.py:L163` | `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L572` | Live UDP socket `threading.Condition` drain + `asyncio.to_thread(flush_syslog_sink)` + acyclic CVE imports |
+| REQ-007 | MUST | PASS | `server/app/services/auth_service.py:L382` | `web/src/context/__tests__/AuthContext.unit.tsx:L82`, `web/e2e/auth-mfa-stig.spec.ts:L121`, `server/tests/test_ola0_hardening_and_mcp_poisoning.py:L324` | Strict 10m privileged idle across sliding refresh, ordered storage/caches purge on `logout()`, absolute session TTL, Mode 1 MCP gate |

@@ -34,6 +34,37 @@ services:
       retries: 10
       start_period: 5s
 
+  db-migrate:
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    restart: "no"
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - "alembic upgrade head && python3 -m app.db.role_bootstrap"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://hostgrid:${HOSTGRID_E2E_PG_PASSWORD:?HOSTGRID_E2E_PG_PASSWORD is required}@db:5432/hostgrid_e2e
+      HOSTGRID_APP_DB_USER: ${HOSTGRID_E2E_APP_DB_USER:-hostgrid_app}
+      HOSTGRID_APP_DB_PASSWORD: ${HOSTGRID_E2E_APP_DB_PASSWORD:?HOSTGRID_E2E_APP_DB_PASSWORD is required}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - e2e_internal
+
   server:
     build:
       context: ../server
@@ -56,7 +87,8 @@ services:
       HOSTGRID_AUDIT_HMAC_KEY: ${HOSTGRID_E2E_AUDIT_HMAC_KEY:?HOSTGRID_E2E_AUDIT_HMAC_KEY is required}
       HOSTGRID_VAULT_ACTIVE_KID: k1
       HOSTGRID_VAULT_KEYRING_JSON: ${HOSTGRID_E2E_VAULT_KEYRING_JSON:-}
-      DATABASE_URL: postgresql+asyncpg://hostgrid:${HOSTGRID_E2E_PG_PASSWORD:?HOSTGRID_E2E_PG_PASSWORD is required}@db:5432/hostgrid_e2e
+      DATABASE_URL: postgresql+asyncpg://${HOSTGRID_E2E_APP_DB_USER:-hostgrid_app}:${HOSTGRID_E2E_APP_DB_PASSWORD:?HOSTGRID_E2E_APP_DB_PASSWORD is required}@db:5432/hostgrid_e2e
+      HOSTGRID_RUN_MIGRATIONS: "false"
       HOSTGRID_CORS_ORIGINS: http://127.0.0.1:${HOSTGRID_E2E_WEB_PORT:-18080}
       HOSTGRID_MAX_BUNDLE_SIZE_MB: "25"
       HOSTGRID_TLS_CERTFILE: /etc/hostgrid/certs/server.crt
@@ -80,6 +112,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
     networks:
       - e2e_internal
       - e2e_edge
@@ -115,13 +149,15 @@ services:
       HOSTGRID_AUDIT_HMAC_KEY: ${HOSTGRID_E2E_AUDIT_HMAC_KEY:?HOSTGRID_E2E_AUDIT_HMAC_KEY is required}
       HOSTGRID_VAULT_ACTIVE_KID: k1
       HOSTGRID_VAULT_KEYRING_JSON: ${HOSTGRID_E2E_VAULT_KEYRING_JSON:-}
-      DATABASE_URL: postgresql+asyncpg://hostgrid:${HOSTGRID_E2E_PG_PASSWORD:?HOSTGRID_E2E_PG_PASSWORD is required}@db:5432/hostgrid_e2e
+      DATABASE_URL: postgresql+asyncpg://${HOSTGRID_E2E_APP_DB_USER:-hostgrid_app}:${HOSTGRID_E2E_APP_DB_PASSWORD:?HOSTGRID_E2E_APP_DB_PASSWORD is required}@db:5432/hostgrid_e2e
       HOSTGRID_SYSLOG_SIEM_URL: ${HOSTGRID_E2E_SYSLOG_SIEM_URL:-}
     volumes:
       - e2e_cve_cache:/var/lib/hostgrid/cve-cache
     depends_on:
       db:
         condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
     networks:
       - e2e_internal
       - e2e_edge

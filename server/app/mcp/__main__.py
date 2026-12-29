@@ -47,7 +47,12 @@ async def _process_rpc_line(
         return jsonrpc_error(None, -32600, "Invalid Request: expected JSON object.")
     async with session_factory() as session:
         _, actor = await resolve_user_from_jwt(token, session, settings)
-        return await dispatch_mcp_request(session, actor=actor, raw_payload=raw_obj)
+        return await dispatch_mcp_request(
+            session,
+            actor=actor,
+            raw_payload=raw_obj,
+            settings=settings,
+        )
 
 
 async def _handle_stream_line(
@@ -108,7 +113,10 @@ async def _run_with_engine(
     stderr: TextIO,
 ) -> int:
     engine: AsyncEngine
-    engine, factory = create_engine_and_sessionmaker(settings.database_url)
+    engine, factory = create_engine_and_sessionmaker(
+        settings.database_url,
+        audit_hmac_key=settings.hostgrid_audit_hmac_key,
+    )
     try:
         return await run_stdio_session(
             session_factory=factory,

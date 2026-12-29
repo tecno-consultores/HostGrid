@@ -84,8 +84,12 @@ detect_os() {
             rocky|almalinux|ol|fedora) OS_FAMILY="rhel" ;;
             *) OS_FAMILY="other" ;;
         esac
-        [ -n "$raw_name" ] && OS_NAME="$raw_name"
-        [ -n "$raw_ver" ] && OS_VERSION="$raw_ver"
+        if [ -n "$raw_name" ]; then
+            OS_NAME="$raw_name"
+        fi
+        if [ -n "$raw_ver" ]; then
+            OS_VERSION="$raw_ver"
+        fi
     elif [ -r "$ROOT/etc/debian_version" ] && [ -s "$ROOT/etc/debian_version" ]; then
         OS_FAMILY="debian"
         OS_NAME="Debian GNU/Linux"
@@ -97,7 +101,9 @@ detect_os() {
             *) OS_FAMILY="rhel" ;;
         esac
         OS_VERSION=$(printf '%s' "$OS_NAME" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]/){print $i; exit}}')
-        [ -z "$OS_VERSION" ] && OS_VERSION="unknown"
+        if [ -z "$OS_VERSION" ]; then
+            OS_VERSION="unknown"
+        fi
     elif [ -r "$ROOT/etc/alpine-release" ] && [ -s "$ROOT/etc/alpine-release" ]; then
         OS_FAMILY="alpine"
         OS_NAME="Alpine Linux"
@@ -361,7 +367,8 @@ emit_sockets() {
                     sep = (index(ep, ":") > 0) ? ":" : "."
                     n = split(ep, p, sep)
                     port = p[n]
-                    sub((sep == ":" ? /:[^:]*$/ : /\.[^.]*$/), "", ep)
+                    pat = (sep == ":") ? ":[^:]*$" : "\\.[^.]*$"
+                    sub(pat, "", ep)
                     if (ep == "*" || ep == "") ep = (proto == "tcp6" ? "::" : "0.0.0.0")
                     print proto "\t" ep "\t" port "\t"
                 }

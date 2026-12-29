@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -157,5 +157,32 @@ describe("FleetPage", () => {
     await user.click(await screen.findByRole("button", { name: /Eliminar srv-edit-01/i }));
     await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
     expect(await screen.findByText(/No se pudo eliminar/i)).toBeInTheDocument();
+
+    // Edit whitespace-only hostname validation, non-ApiError update/delete/list, and AbortError ignore
+    await user.click(screen.getByRole("button", { name: /Editar srv-edit-01/i }));
+    const hostInput = screen.getByLabelText(/Hostname del servidor/i);
+    await user.clear(hostInput);
+    await user.type(hostInput, "   ");
+    fireEvent.submit(hostInput.closest("form")!);
+    expect(await screen.findByText(/El hostname no puede estar vacío/i)).toBeInTheDocument();
+
+    await user.clear(hostInput);
+    await user.type(hostInput, "srv-edit-02");
+    vi.spyOn(hostGridApi, "updateHost").mockRejectedValueOnce(new Error("raw update err"));
+    await user.click(screen.getByRole("button", { name: /Guardar cambios/i }));
+    expect(await screen.findByText(/Error actualizando servidor/i)).toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: /Cancelar/i })[0]!);
+
+    vi.spyOn(hostGridApi, "deleteHost").mockRejectedValueOnce(new Error("raw delete err"));
+    await user.click(screen.getByRole("button", { name: /Eliminar srv-edit-01/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
+    expect(await screen.findByText(/Error eliminando servidor/i)).toBeInTheDocument();
+
+    listHostsSpy
+      .mockRejectedValueOnce(new DOMException("Aborted", "AbortError"))
+      .mockRejectedValueOnce(new Error("raw fleet err"));
+    await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+    await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+    expect(await screen.findByText(/Error cargando flota de servidores/i)).toBeInTheDocument();
   });
 });

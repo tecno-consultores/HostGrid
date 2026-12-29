@@ -39,6 +39,8 @@ def build_role_bootstrap_statements(
 ) -> tuple[str, ...]:
     """Return ordered SQL DDL statements provisioning a NOSUPERUSER runtime role."""
     role = validate_pg_role_name(role_name)
+    if "\x00" in password:
+        raise ValueError("HOSTGRID_APP_DB_PASSWORD must not contain NUL bytes.")
     if len(password) < 16:
         raise ValueError("HOSTGRID_APP_DB_PASSWORD must be at least 16 characters.")
     pw_lit = _quote_sql_literal(password)
@@ -51,6 +53,7 @@ def build_role_bootstrap_statements(
         f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role}",
         f"REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs FROM {role}",
         f"GRANT SELECT, INSERT ON TABLE audit_logs TO {role}",
+        f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE alembic_version FROM {role}",
         f"REVOKE CREATE ON SCHEMA public FROM {role}",
     )
 
@@ -76,14 +79,14 @@ async def provision_runtime_pg_role(
             role, password, role_exists=(exists_row is not None)
         )
         for stmt in statements:
-            await conn.execute(text(stmt))
+            await conn.exec_driver_sql(stmt)
     return True
 
 
 async def _run_from_env() -> int:
     db_url = os.environ.get("DATABASE_URL", "").strip()
     role_name = os.environ.get("HOSTGRID_APP_DB_USER", "hostgrid_app").strip()
-    password = os.environ.get("HOSTGRID_APP_DB_PASSWORD", "").strip()
+    password = os.environ.get("HOSTGRID_APP_DB_PASSWORD", "")
     if not db_url or not password:
         print(
             "ERROR: DATABASE_URL and HOSTGRID_APP_DB_PASSWORD are required.",

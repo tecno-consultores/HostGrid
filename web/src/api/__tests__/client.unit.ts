@@ -4,10 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   createIdempotencyKey,
+  DEFAULT_TIMEOUT_MS,
   getStoredToken,
   hostGridApi,
   registerUnauthorizedHandler,
   setStoredToken,
+  UPLOAD_TIMEOUT_MS,
 } from "../client";
 
 function mockResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -363,41 +365,364 @@ describe("hostGridApi client resilience", () => {
     await expect(req).rejects.toThrow(/External abort/i);
   });
 
-  it("covers all remaining REST query/multipart helper methods cleanly", async () => {
-    setStoredToken("tok-all");
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-      mockResponse({ items: [], total: 0, limit: 25, offset: 0 }, 200)
-    );
+  it("REQ-004: enforces UPLOAD_TIMEOUT_MS (180s) for importBundle and registerToolBundle without aborting at 15s", async () => {
+    expect(DEFAULT_TIMEOUT_MS).toBe(15_000);
+    expect(UPLOAD_TIMEOUT_MS).toBe(180_000);
 
+    vi.useFakeTimers();
+    try {
+      const signals: AbortSignal[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+        if (init?.signal) {
+          signals.push(init.signal);
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      });
+
+      // 1. importBundle must survive 15s default timeout and abort strictly at 180s
+      let bundleSettled = false;
+      const bundleReq = hostGridApi.importBundle(new File(["payload"], "snap.bundle"));
+      bundleReq.then(
+        () => {
+          bundleSettled = true;
+        },
+        () => {
+          bundleSettled = true;
+        }
+      );
+
+      await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MS + 1_000);
+      expect(bundleSettled).toBe(false);
+      expect(signals[0]?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(UPLOAD_TIMEOUT_MS - DEFAULT_TIMEOUT_MS - 2_000);
+      expect(bundleSettled).toBe(false);
+      expect(signals[0]?.aborted).toBe(false);
+
+      const bundleAssertion = expect(bundleReq).rejects.toMatchObject({
+        status: 408,
+        detail: "Tiempo de espera agotado al contactar el Control Plane.",
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await bundleAssertion;
+      expect(signals[0]?.aborted).toBe(true);
+
+      // 2. registerToolBundle must also survive 15s and abort strictly at 180s
+      let toolSettled = false;
+      const toolReq = hostGridApi.registerToolBundle({
+        tool_name: "lynis",
+        version: "3.1.4",
+        arch: "noarch",
+        file: new File(["gz"], "lynis.tar.gz"),
+      });
+      toolReq.then(
+        () => {
+          toolSettled = true;
+        },
+        () => {
+          toolSettled = true;
+        }
+      );
+
+      await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MS + 1_000);
+      expect(toolSettled).toBe(false);
+      expect(signals[1]?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(UPLOAD_TIMEOUT_MS - DEFAULT_TIMEOUT_MS - 2_000);
+      expect(toolSettled).toBe(false);
+
+      const toolAssertion = expect(toolReq).rejects.toMatchObject({
+        status: 408,
+        detail: "Tiempo de espera agotado al contactar el Control Plane.",
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await toolAssertion;
+      expect(signals[1]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("covers all REST endpoints with exact URLs, HTTP methods, headers, bodies, and createIdempotencyKey fallbacks", async () => {
+    // Verify createIdempotencyKey fallback when crypto.randomUUID is unavailable
+    const origCrypto = globalThis.crypto;
+    const mockGetRandom = vi.fn((arr: Uint8Array) => {
+      arr.fill(0xab);
+      return arr;
+    });
+    Object.defineProperty(globalThis, "crypto", {
+      configurable: true,
+      value: { getRandomValues: mockGetRandom },
+    });
+    try {
+      const fallbackUuid = createIdempotencyKey();
+      expect(mockGetRandom).toHaveBeenCalledTimes(1);
+      expect(fallbackUuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+      Object.defineProperty(globalThis, "crypto", { configurable: true, value: {} });
+      expect(createIdempotencyKey()).toBe("00000000-0000-4000-8000-000000000000");
+    } finally {
+      Object.defineProperty(globalThis, "crypto", { configurable: true, value: origCrypto });
+    }
+
+    setStoredToken("tok-all");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/download")) {
+        return new Response("tar-bytes", { status: 200 });
+      }
+      return mockResponse({ items: [], total: 0, limit: 25, offset: 0 }, 200);
+    });
+    const lastCall = () => {
+      const entry = fetchSpy.mock.calls.at(-1);
+      return { url: String(entry?.[0] ?? ""), init: entry?.[1] };
+    };
+
+    await hostGridApi.getHost("h/1");
+    expect(lastCall().url).toBe("/api/v1/hosts/h%2F1");
+
+    await hostGridApi.listHosts();
+    expect(lastCall().url).toBe("/api/v1/hosts?limit=100");
+    await hostGridApi.listHosts({ repo_access_ok: "invalid" }, { limit: 10, offset: 0 });
+    expect(lastCall().url).toBe("/api/v1/hosts?limit=10");
+    await hostGridApi.listHosts({ repo_access_ok: "false" }, { limit: 10, offset: 20 });
+    expect(lastCall().url).toBe("/api/v1/hosts?limit=10&offset=20&repo_access_ok=false");
+
+    await hostGridApi.listHostSnapshots("h1");
+    expect(lastCall().url).toBe("/api/v1/hosts/h1/snapshots?limit=50");
     await hostGridApi.listHostSnapshots("h1", 25, 10);
+    expect(lastCall().url).toBe("/api/v1/hosts/h1/snapshots?limit=25&offset=10");
+
+    await hostGridApi.listSnapshotFindings("s1");
+    expect(lastCall().url).toBe("/api/v1/snapshots/s1/findings?limit=100");
     await hostGridApi.listSnapshotFindings("s1", "high", "cve", 25, 5);
+    expect(lastCall().url).toBe("/api/v1/snapshots/s1/findings?limit=25&offset=5&severity=high&category=cve");
+
+    await hostGridApi.listHostPackages("h1");
+    expect(lastCall().url).toBe("/api/v1/hosts/h1/packages?limit=100");
     await hostGridApi.listHostPackages("h1", "openssl", 25, 5);
+    expect(lastCall().url).toBe("/api/v1/hosts/h1/packages?limit=25&offset=5&search=openssl");
+
     await hostGridApi.getSnapshotDrift("s1");
+    expect(lastCall().url).toBe("/api/v1/snapshots/s1/drift");
+
+    await hostGridApi.searchCves("CVE-2026-1");
+    expect(lastCall().url).toBe("/api/v1/cves/search?q=CVE-2026-1");
+
     await hostGridApi.exportHostReport("h1", "sarif");
+    expect(lastCall().url).toBe("/api/v1/reports/hosts/h1?format=sarif");
+
     await hostGridApi.importBundle(new File(["bin"], "snap.bundle"));
+    expect(lastCall().url).toBe("/api/v1/snapshots/import-bundle");
+    expect(lastCall().init?.method).toBe("POST");
+    expect(lastCall().init?.body).toBeInstanceOf(FormData);
+
     await hostGridApi.importAgentless('{"hostname":"leg"}');
-    await hostGridApi.listEolCatalog("debian", 50, 25);
-    await hostGridApi.reevaluateFleetEol();
+    expect(lastCall().url).toBe("/api/v1/snapshots/import-agentless");
+    expect(lastCall().init?.method).toBe("POST");
+    expect(lastCall().init?.body).toBe('{"hostname":"leg"}');
+
+    await hostGridApi.importCveFeed({ feed_format: "osv", payload: "{}", rescan_fleet: true });
+    expect(lastCall().url).toBe("/api/v1/cves/import-feed");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.rescanFleetCves();
+    expect(lastCall().url).toBe("/api/v1/cves/rescan-fleet");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.rescanFleetCvesAsync();
+    expect(lastCall().url).toBe("/api/v1/cves/rescan-fleet?async_mode=true");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.listAuditLogs();
+    expect(lastCall().url).toBe("/api/v1/audit/logs?limit=50");
+    await hostGridApi.listAuditLogs(25, 5);
+    expect(lastCall().url).toBe("/api/v1/audit/logs?limit=25&offset=5");
+
+    await hostGridApi.verifyWormAudit();
+    expect(lastCall().url).toBe("/api/v1/audit/verify");
+
+    await hostGridApi.listPatchPlans();
+    expect(lastCall().url).toBe("/api/v1/patching/plans?limit=50");
+    await hostGridApi.listPatchPlans("APPROVED", 25, 5);
+    expect(lastCall().url).toBe("/api/v1/patching/plans?limit=25&offset=5&status=APPROVED");
+
+    const planPayload = {
+      title: "P1",
+      target_host_ids: ["h1"],
+      packages: ["openssl"],
+      canary_percent: 10,
+      max_wave_percent: 50,
+      safe_mode_enabled: true,
+      max_failed_hosts: 0,
+      rollback_on_unreachable: true,
+    };
+    await hostGridApi.createPatchPlan(planPayload);
+    expect(lastCall().url).toBe("/api/v1/patching/plans");
+    expect(lastCall().init?.method).toBe("POST");
+    expect((lastCall().init?.headers as Headers).get("Idempotency-Key")).toMatch(/^[0-9a-f-]{36}$/i);
+
+    await hostGridApi.createPatchPlan(planPayload, "idem-fixed-1");
+    expect((lastCall().init?.headers as Headers).get("Idempotency-Key")).toBe("idem-fixed-1");
+
+    await hostGridApi.submitPatchDryRun("p1", [
+      { host_id: "h1", succeeded: true, repo_verified: true, planned_changes_count: 1 },
+    ]);
+    expect(lastCall().url).toBe("/api/v1/patching/plans/p1/dry-run");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.decidePatchPlan("p1", "approved", "ok", "123456");
+    expect(lastCall().url).toBe("/api/v1/patching/plans/p1/decision");
+    expect((lastCall().init?.headers as Headers).get("X-HostGrid-StepUp-Code")).toBe("123456");
+
+    await hostGridApi.startCanaryExecution("p1", "654321");
+    expect(lastCall().url).toBe("/api/v1/patching/plans/p1/execute");
+    expect((lastCall().init?.headers as Headers).get("X-HostGrid-StepUp-Code")).toBe("654321");
+
+    await hostGridApi.reportWaveHealth("p1", {
+      wave_number: 1,
+      healthy_hosts: 1,
+      failed_hosts: 0,
+      unreachable_hosts: 0,
+    });
+    expect(lastCall().url).toBe("/api/v1/patching/plans/p1/wave-report");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.listUsers();
+    expect(lastCall().url).toBe("/api/v1/users?limit=50&offset=0");
+    await hostGridApi.listUsers(25, 5);
+    expect(lastCall().url).toBe("/api/v1/users?limit=25&offset=5");
+
+    await hostGridApi.createUser({
+      username: "u1",
+      email: "u1@example.local",
+      password: "PasswordLongEnough15!", // qa-secret-fixture-ok
+      role: "viewer",
+    });
+    expect(lastCall().url).toBe("/api/v1/users");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.updateUser("u1", { role: "operator" });
+    expect(lastCall().url).toBe("/api/v1/users/u1");
+    expect(lastCall().init?.method).toBe("PATCH");
+
+    await hostGridApi.resetUserPassword("u1", "NewPasswordLongEnough15!");
+    expect(lastCall().url).toBe("/api/v1/users/u1/reset-password");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.resetUserMfa("u1");
+    expect(lastCall().url).toBe("/api/v1/users/u1/reset-mfa");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.getVaultStatus();
+    expect(lastCall().url).toBe("/api/v1/vault/status");
+
+    await hostGridApi.listAlertWebhooks();
+    expect(lastCall().url).toBe("/api/v1/alerts/webhooks?limit=50&offset=0");
+
+    await hostGridApi.createAlertWebhook({
+      name: "SOC",
+      target_url: "https://siem.example.com/hook",
+      secret: "0123456789abcdef", // qa-secret-fixture-ok
+      events: ["cve.critical_exposed"],
+      is_active: true,
+    });
+    expect(lastCall().url).toBe("/api/v1/alerts/webhooks");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.deleteAlertWebhook("wh-1");
+    expect(lastCall().url).toBe("/api/v1/alerts/webhooks/wh-1");
+    expect(lastCall().init?.method).toBe("DELETE");
+
+    await hostGridApi.testAlertWebhook("wh-1");
+    expect(lastCall().url).toBe("/api/v1/alerts/webhooks/wh-1/test");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.listAlertDeliveries();
+    expect(lastCall().url).toBe("/api/v1/alerts/deliveries?limit=50&offset=0");
+    await hostGridApi.listAlertDeliveries(25, 10);
+    expect(lastCall().url).toBe("/api/v1/alerts/deliveries?limit=25&offset=10");
+
+    await hostGridApi.pruneExpiredAuthArtifacts();
+    expect(lastCall().url).toBe("/api/v1/ops/maintenance/prune");
+    await hostGridApi.pruneExpiredAuthArtifacts(true);
+    expect(lastCall().url).toBe("/api/v1/ops/maintenance/prune?dry_run=true");
+
+    await hostGridApi.listOpsJobs();
+    expect(lastCall().url).toBe("/api/v1/ops/jobs?limit=25&offset=0");
+    await hostGridApi.listOpsJobs(10, 5);
+    expect(lastCall().url).toBe("/api/v1/ops/jobs?limit=10&offset=5");
+
+    await hostGridApi.getOpsJob("job-1");
+    expect(lastCall().url).toBe("/api/v1/ops/jobs/job-1");
+
+    await hostGridApi.revokeHostCredential("h1", "retired");
+    expect(lastCall().url).toBe("/api/v1/hosts/h1/revoke-credential");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.listEnrollmentTokens();
+    expect(lastCall().url).toBe("/api/v1/enrollments/tokens?limit=50&offset=0");
+
+    await hostGridApi.createEnrollmentToken({ label: "n1", environment: "prod", ttl_minutes: 60 });
+    expect(lastCall().url).toBe("/api/v1/enrollments/tokens");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.listToolBundles();
+    expect(lastCall().url).toBe("/api/v1/bundles?limit=50&offset=0");
+
+    const dlNoSha = await hostGridApi.downloadToolBundle("lynis", "3.1.4");
+    expect(lastCall().url).toBe("/api/v1/bundles/lynis/3.1.4/download");
+    expect(dlNoSha.sha256).toBeNull();
+
     await hostGridApi.registerToolBundle({
       tool_name: "lynis",
       version: "3.1.4",
       arch: "noarch",
       file: new File(["gz"], "lynis.tar.gz"),
-      signature_b64: "c2ln",
+      signature_b64: "  c2ln  ",
     });
-    await hostGridApi.listAlertDeliveries(25, 10);
-    await hostGridApi.testAlertWebhook("wh-1");
-    await hostGridApi.enrollMfa();
+    expect(lastCall().url).toBe("/api/v1/bundles/register");
+    expect((lastCall().init?.body as FormData).get("signature_b64")).toBe("c2ln");
+
+    await hostGridApi.registerToolBundle({
+      tool_name: "lynis",
+      version: "3.1.5",
+      arch: "amd64",
+      file: new File(["gz"], "lynis.tar.gz"),
+      signature_b64: "   ",
+    });
+    expect((lastCall().init?.body as FormData).has("signature_b64")).toBe(false);
+
+    await hostGridApi.listEolCatalog();
+    expect(lastCall().url).toBe("/api/v1/eol?limit=100");
+    await hostGridApi.listEolCatalog("  Debian ", 50, 25);
+    expect(lastCall().url).toBe("/api/v1/eol?limit=50&offset=25&os_family=debian");
+
+    await hostGridApi.importEolCatalog({ entries: [], reevaluate_fleet: false });
+    expect(lastCall().url).toBe("/api/v1/eol/import");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.reevaluateFleetEol();
+    expect(lastCall().url).toBe("/api/v1/eol/reevaluate-fleet");
+    expect(lastCall().init?.method).toBe("POST");
+
+    await hostGridApi.enrollMfa(" 999888 ");
+    expect(lastCall().url).toBe("/api/v1/auth/mfa/enroll");
+    expect((lastCall().init?.headers as Headers).get("X-HostGrid-StepUp-Code")).toBe("999888");
+
     await hostGridApi.confirmMfa("123456");
+    expect(lastCall().url).toBe("/api/v1/auth/mfa/confirm");
+    expect(lastCall().init?.body).toBe(JSON.stringify({ code: "123456" }));
+
     await hostGridApi.disableMfa("valid-pass-15-chars!", "123456");
-    await hostGridApi.listUsers(25, 5);
-    await hostGridApi.listAuditLogs(25, 5);
-    await hostGridApi.listPatchPlans("APPROVED", 25, 5);
-    await hostGridApi.rescanFleetCvesAsync();
-    await hostGridApi.pruneExpiredAuthArtifacts(true);
-    await hostGridApi.listOpsJobs(10, 0);
-    await hostGridApi.getOpsJob("job-1");
-    expect(globalThis.fetch).toHaveBeenCalled();
+    expect(lastCall().url).toBe("/api/v1/auth/mfa/disable");
+    expect(lastCall().init?.body).toBe(
+      JSON.stringify({ current_password: "valid-pass-15-chars!", code: "123456" }) // qa-secret-fixture-ok
+    );
   });
 
   it("does not trigger auto-logout when POST /api/v1/auth/mfa/disable returns 401 on wrong password/OTP", async () => {

@@ -154,13 +154,13 @@ fi
 is_active_code_stack() {
   local dir="$1"
   [ -d "${dir}" ] || return 1
-  if [ -f "${dir}/package.json" ] || [ -f "${dir}/pyproject.toml" ] || [ -f "${dir}/composer.json" ]; then
+  if [ -f "${dir}/package.json" ] || [ -f "${dir}/pyproject.toml" ] || [ -f "${dir}/composer.json" ] || [ -f "${dir}/go.mod" ]; then
     return 0
   fi
   if [ -d "${dir}/src" ] || [ -d "${dir}/app" ]; then
     return 0
   fi
-  if [ -n "$(find "${dir}" -maxdepth 2 -type f \( -name '*.py' -o -name '*.ts' -o -name '*.sh' \) -print -quit 2>/dev/null)" ]; then
+  if [ -n "$(find "${dir}" -maxdepth 2 -type f \( -name '*.py' -o -name '*.ts' -o -name '*.sh' -o -name '*.go' \) -print -quit 2>/dev/null)" ]; then
     return 0
   fi
   return 1

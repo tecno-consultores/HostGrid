@@ -74,6 +74,62 @@ def test_vault_encrypt_decrypt_rotation_and_memory_zeroization() -> None:
     with pytest.raises(ValueError, match="valid JSON"):
         parse_keyring_json("k1", "{bad-json")
 
+    # VaultCryptoEnvelope.from_settings: explicit keyring, invalid keyring, and HKDF derivation
+    jwt_a = "qa-hkdf-seed-alpha-" + secrets.token_hex(12)
+    jwt_b = "qa-hkdf-seed-beta-" + secrets.token_hex(12)
+    s_keyring = Settings(
+        HOSTGRID_JWT_SECRET=jwt_a,
+        HOSTGRID_VAULT_ACTIVE_KID="k2",
+        HOSTGRID_VAULT_KEYRING_JSON=f'{{"k1": "{k1}", "k2": "{k2}"}}',
+    )
+    env_kr = VaultCryptoEnvelope.from_settings(s_keyring)
+    assert env_kr.key_source == "keyring"
+    assert env_kr.active_kid == "k2"
+    assert env_kr.keyring_kids == ("k1", "k2")
+    assert bytes(env_kr.decrypt(sealed, scope="user-1", purpose="mfa_totp_secret")) == (
+        b"JBSWY3DPEHPK3PXP"
+    )
+
+    with pytest.raises(VaultError, match="valid JSON"):
+        VaultCryptoEnvelope.from_settings(
+            s_keyring.model_copy(
+                update={
+                    "hostgrid_vault_active_kid": "k1",
+                    "hostgrid_vault_keyring_json": "{bad-json",
+                }
+            )
+        )
+
+    env_hkdf_a = VaultCryptoEnvelope.from_settings(
+        Settings(
+            HOSTGRID_VAULT_ACTIVE_KID="k7",
+            HOSTGRID_VAULT_KEYRING_JSON="   ",
+            HOSTGRID_JWT_SECRET=jwt_a,
+        )
+    )
+    env_hkdf_a2 = VaultCryptoEnvelope.from_settings(
+        Settings(
+            HOSTGRID_VAULT_ACTIVE_KID="k7",
+            HOSTGRID_VAULT_KEYRING_JSON="",
+            HOSTGRID_JWT_SECRET=jwt_a,
+        )
+    )
+    env_hkdf_b = VaultCryptoEnvelope.from_settings(
+        Settings(
+            HOSTGRID_VAULT_ACTIVE_KID="k7",
+            HOSTGRID_VAULT_KEYRING_JSON="",
+            HOSTGRID_JWT_SECRET=jwt_b,
+        )
+    )
+    assert env_hkdf_a.key_source == "hkdf_derived"
+    assert env_hkdf_a.active_kid == "k7"
+    assert env_hkdf_a.keyring_kids == ("k7",)
+    hkdf_ct = env_hkdf_a.encrypt(b"hkdf-payload", scope="s1", purpose="p1")
+    assert hkdf_ct.startswith("v1:k7:")
+    assert bytes(env_hkdf_a2.decrypt(hkdf_ct, scope="s1", purpose="p1")) == b"hkdf-payload"
+    with pytest.raises(VaultError):
+        env_hkdf_b.decrypt(hkdf_ct, scope="s1", purpose="p1")
+
 
 def test_totp_rfc6238_replay_guard_and_recovery_codes() -> None:
     """Verify deterministic TOTP code window +/-1, replay rejection, and recovery code format."""
@@ -361,3 +417,60 @@ async def test_vault_keyring_status_and_key_rotation(tmp_path: Path) -> None:
         assert rot_again.json()["rotated_count"] == 0
         assert rot_again.json()["already_current_count"] == 1
     await app2.state.engine.dispose()
+
+
+async def test_mfa_step_up_reenroll_and_confirm_same_totp_window(
+    api_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirming a fresh pending TOTP secret succeeds at the exact same timestamp as Step-Up."""
+    clock = [1_750_000_000]
+    monkeypatch.setattr("app.core.totp.time.time", lambda: float(clock[0]))
+
+    op_tok = await login_as(api_client, "operator_u", "OperPass!123")
+    op_hdr = {"Authorization": f"Bearer {op_tok}"}
+
+    enroll1 = await api_client.post("/api/v1/auth/mfa/enroll", headers=op_hdr)
+    assert enroll1.status_code == 200
+    secret1 = enroll1.json()["secret_b32"]
+
+    confirm1 = await api_client.post(
+        "/api/v1/auth/mfa/confirm",
+        headers=op_hdr,
+        json={"code": compute_totp_code(secret1, for_time=clock[0])},
+    )
+    assert confirm1.status_code == 200
+    hdr_after_1 = {"Authorization": f"Bearer {confirm1.json()['session']['access_token']}"}
+
+    # Advance to timestamp T for Step-Up re-enrollment, then confirm pending secret at the SAME T.
+    clock[0] += 60
+    step_up_code = compute_totp_code(secret1, for_time=clock[0])
+    enroll2 = await api_client.post(
+        "/api/v1/auth/mfa/enroll",
+        headers={**hdr_after_1, "X-HostGrid-StepUp-Code": step_up_code},
+    )
+    assert enroll2.status_code == 200, enroll2.text
+    secret2 = enroll2.json()["secret_b32"]
+
+    confirm2 = await api_client.post(
+        "/api/v1/auth/mfa/confirm",
+        headers=hdr_after_1,
+        json={"code": compute_totp_code(secret2, for_time=clock[0])},
+    )
+    assert confirm2.status_code == 200, confirm2.text
+    assert confirm2.json()["mfa_enabled"] is True
+
+    # Replay of the newly confirmed secret2 code at the same timestamp T is still blocked on login.
+    chal = await api_client.post(
+        "/api/v1/auth/login",
+        json={"username": "operator_u", "password": "OperPass!123"},
+    )
+    assert chal.status_code == 200 and chal.json()["mfa_required"] is True
+    replay = await api_client.post(
+        "/api/v1/auth/mfa/verify",
+        json={
+            "challenge_token": chal.json()["challenge_token"],
+            "code": compute_totp_code(secret2, for_time=clock[0]),
+        },
+    )
+    assert replay.status_code == 401

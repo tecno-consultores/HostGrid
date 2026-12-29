@@ -16,7 +16,7 @@ El diseño completo de HostGrid se rige por siete invariantes técnicos que cond
 | **4** | **Herramientas Aisladas** | Prohibido instalar paquetes en el host (`apt`/`yum`). | Toda herramienta externa (ej. Lynis portable) se distribuye desde el servidor, se verifica con Ed25519 + SHA-256 y se ejecuta aislada bajo `/opt/hostgrid/tools/`. |
 | **5** | **CVE Distro-Aware** | Sin falsos positivos por *backports* ni escaneo local. | El agente extrae solo el inventario SBOM (`/var/lib/dpkg/status`, base RPM o `apk`); el servidor cruza contra OSV/OVAL/Trivy offline y catálogo EOL. |
 | **6** | **Degradación Controlada** | Ningún módulo falla por ausencia de herramientas modernas. | *Capability Probe* inicial detecta kernel, distro, sistema `init` y binarios; registra `not_supported_on_os` cuando no aplica y selecciona el recolector clásico equivalente. |
-| **7** | **Gobernanza por Diseño** | Ningún cambio en producción sin verificación previa ni auditoría. | Verificación de repositorios, `Dry-Run` obligatorio, flujo `Maker-Checker`, despliegue canario, `Safe Mode` con *rollback* y bitácora WORM encadenada por SHA-256. |
+| **7** | **Gobernanza por Diseño** | Ningún cambio en producción sin verificación previa ni auditoría. | Verificación de repositorios, `Dry-Run` obligatorio, flujo `Maker-Checker`, despliegue canario, `Safe Mode` con *rollback* y bitácora WORM encadenada por HMAC-SHA256 con trigger PG17 y `REVOKE` en `hostgrid_app`. |
 
 ---
 
@@ -50,7 +50,8 @@ flowchart TB
         DRIFT["Motor de Drift (Diff entre Snapshots)"]
         ART["Gestor de Artefactos Firmados (Ed25519)"]
         GOV["Motor de Gobernanza (Dry-Run + Maker-Checker)"]
-        WORM["Bitácora WORM (SHA-256 Hash-Chain)"]
+        WORM["Bitácora WORM (HMAC-SHA256 + Post-Commit SIEM)"]
+        WRK["Worker Dedicado (app.worker: SKIP LOCKED)"]
         API --> NORM
         API --> ART
         API --> GOV
@@ -61,13 +62,15 @@ flowchart TB
         GOV --> WORM
     end
 
-    subgraph DATA["Persistencia"]
-        DB[("PostgreSQL 17 / SQLite aiosqlite")]
+    subgraph DATA["Persistencia (PG17 sin Redis/KeyDB)"]
+        MIG["db-migrate one-shot (Alembic + rol hostgrid_app)"]
+        DB[("PostgreSQL 17: hostgrid_app NOSUPERUSER + UNLOGGED rate_limit_hits + webhook_outbox + background_jobs")]
         STORE["Almacén de Bundles y Caché CVE"]
+        SIEM["Syslog SIEM RFC 5424/5425 (udp/tcp/tls)"]
     end
 
     subgraph OPS["Consola de Operaciones"]
-        WEB["Frontend Web (React + TypeScript + Tailwind)"]
+        WEB["Frontend Web (React + TypeScript + Tailwind + Nginx)"]
     end
 
     AG -- "HTTPS/mTLS directo (Modo LAN)" --> API
@@ -76,7 +79,10 @@ flowchart TB
     AG -. "Exportación física .bundle (Air-Gapped)" .-> WEB
     SH -. "SSH + Ingesta JSON (Agentless)" .-> API
     WEB -- "REST JSON + JWT/RBAC" --> API
+    MIG --> DB
     CP --> DB
+    WRK --> DB
+    WORM -. "Post-commit RFC 5424/5425" .-> SIEM
     CP --> STORE
 ```
 
@@ -86,15 +92,16 @@ flowchart TB
    - Ejecuta la detección de capacidades (*Capability Probe*) sin asumir binarios modernos.
    - Recolecta hechos objetivos del sistema de archivos y sockets sin ejecutar código no verificado.
    - Verifica firma Ed25519 y hash SHA-256 de herramientas portables antes de extraer o invocar procesos.
-   - Opera en tres modos CLI: `run` (daemon), `scan` (ejecución única hacia API) y `scan --offline-export` (generación de `.bundle` firmado para redes *air-gapped*).
+   - Opera en modos CLI: `run` (daemon), `scan` (ejecución única hacia API), `scan --offline-export` (generación de `.bundle` firmado para redes *air-gapped*), `patch` (parcheo gobernado + prefetch offline de rollback) y `rotate-credential`.
 2. **Plan B Agentless (`agentless/`)**:
    - Script POSIX `/bin/sh` puro para *appliances* cerrados o kernels antiguos donde un binario Go moderno no pueda arrancar.
-3. **Plano de Control (`server/`)**:
-   - Autentica usuarios humanos (JWT + Argon2id + RBAC) y nodos monitoreados (enrolamiento único -> credencial rotativa/mTLS).
-   - Normaliza reportes de Lynis y recolectores nativos a un esquema unificado compatible con SARIF 2.1.0.
-   - Evalúa estado EOL, cruza paquetes contra feeds CVE conscientes de *backports*, calcula riesgo contextual, computa el *drift* contra el snapshot previo y persiste todo evento crítico en la bitácora WORM.
+3. **Plano de Control (`server/`) y Worker Dedicado (`--profile worker`)**:
+   - Arranque con separación de privilegios PostgreSQL 17: el init-container one-shot `db-migrate` aplica migraciones Alembic (`0001`–`0008`, serializadas con `pg_advisory_lock`) y provisiona el rol runtime `hostgrid_app` (`NOSUPERUSER NOBYPASSRLS`, `REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs`), con el que operan exclusivamente `server` y `worker`.
+   - Autentica usuarios humanos (JWT `15m` + renovación deslizante acotada por TTL absoluto `sat` + Argon2id + MFA TOTP + RBAC) y nodos monitoreados (enrolamiento único -> credencial rotativa/mTLS).
+   - Normaliza reportes de Lynis y recolectores nativos a un esquema unificado compatible con SARIF 2.1.0, evalúa estado EOL, cruza paquetes contra feeds CVE conscientes de *backports*, calcula riesgo contextual, computa el *drift* contra el snapshot previo y persiste todo evento crítico en la bitácora WORM (`HMAC-SHA256` con `HOSTGRID_AUDIT_HMAC_KEY` + emisión SIEM post-commit RFC 5424/5425 `udp://`/`tcp://`/`tls://`).
+   - Escalado multi-worker sin dependencias externas (cero Redis/KeyDB): tabla PostgreSQL 17 `UNLOGGED` `rate_limit_hits` (obligatoria si `HOSTGRID_UVICORN_WORKERS > 1`, arranque fail-closed en caso contrario), colas `webhook_outbox` y `background_jobs` reclamadas cooperativamente vía `FOR UPDATE SKIP LOCKED` por el servicio standalone `worker` (`python3 -m app.worker`), y agregación de métricas Prometheus multiproceso (`HOSTGRID_METRICS_MULTIPROC_DIR`).
 4. **Consola Web (`web/`)**:
-   - Interfaz operativa en modo oscuro de alta densidad informativa: vista de flota, detalle de servidor con comparación de *drift*, búsqueda inversa global de CVEs, importador *air-gapped* de `.bundle` y cola de gobernanza.
+   - Interfaz operativa en modo oscuro de alta densidad informativa (WCAG 2.2 AA verificada con `@axe-core/playwright`): vista de flota, detalle de servidor con comparación de *drift*, búsqueda inversa global de CVEs, importador *air-gapped* de `.bundle` (timeout sincronizado `180s`), telemetría Prometheus, cola de gobernanza y controles de sesión endurecidos (`10m` de inactividad para `admin`/`approver`, `15m` estándar y purga total de almacenamiento en `logout()`).
 
 ---
 
@@ -114,7 +121,7 @@ flowchart LR
 
 ### 3.2. Modo 2: Subred Cerrada vía Nodo Relay (DMZ)
 
-El nodo Relay actúa exclusivamente como proxy de reenvío allow-list (fail-closed en TLS 1.3 entrante salvo `--allow-insecure-http` en loopback) y caché en disco por *streaming* (`http.ServeContent`) con deduplicación `singleflight`, cuota LRU configurable (`--max-cache-bytes`, 512 MiB por defecto) y `AuthCacheTTL=30s`. **El Relay nunca posee la clave privada Ed25519**; si un Relay fuera comprometido, no puede falsificar herramientas ejecutables en los agentes porque cada agente valida la firma contra la clave pública fijada durante su enrolamiento.
+El nodo Relay actúa exclusivamente como proxy de reenvío allow-list (fail-closed en TLS 1.3 entrante salvo `--allow-insecure-http` en loopback) y caché en disco por *streaming* (`http.ServeContent`) con deduplicación `singleflight`, cuota LRU configurable mediante `--max-cache-bytes` / `HOSTGRID_RELAY_MAX_CACHE_BYTES` (`536870912` bytes por defecto) o `--max-cache-mb` / `HOSTGRID_RELAY_MAX_CACHE_MB` (`512` MiB por defecto, fail-closed ante valores `<= 0` o conflicto explícito entre ambos), más `--auth-cache-ttl` (`30s`), `--upstream-timeout` (`30s`), `--max-forward-mb` (`32`) y `--max-bundle-mb` (`50`). **El Relay nunca posee la clave privada Ed25519**; si un Relay fuera comprometido, no puede falsificar herramientas ejecutables en los agentes porque cada agente valida la firma contra la clave pública fijada durante su enrolamiento.
 
 ```mermaid
 sequenceDiagram
@@ -141,7 +148,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    A["hostgrid-agent --offline-export /tmp/host.bundle"] -- "1. Empaqueta snapshot + lynis-report.dat + manifest.json + SHA-256" --> B["Archivo .bundle (tar.gz)"]
+    A["hostgrid-agent scan --offline-export /tmp/host.bundle"] -- "1. Empaqueta snapshot + lynis-report.dat + manifest.json + SHA-256" --> B["Archivo .bundle (tar.gz)"]
     B -- "2. Transferencia física controlada (USB/Bastión)" --> C["Operador en Consola Web"]
     C -- "3. Upload POST /api/v1/snapshots/import-bundle" --> D["Control Plane"]
     D -- "4. Valida límites, anti-zip-slip, SHA-256 y firma" --> E["Ingesta normalizada y Drift"]
@@ -191,12 +198,12 @@ flowchart LR
 | Categoría | Amenaza Concreta | Límite | Controles Implementados por Diseño |
 | :--- | :--- | :--- | :--- |
 | **Spoofing** | Agente falso enviando snapshots falsificados o suplantando otro host. | TB-1 / TB-3 | Token de enrolamiento de un solo uso con expiración; credencial rotativa por host / certificado cliente mTLS; asociación estricta `host_id <-> credencial`; verificación de huella en `.bundle`. |
-| **Tampering** | Modificación de Lynis portable en tránsito o en caché del Relay (*tool poisoning*). | TB-2 | Firma criptográfica **Ed25519** sobre el manifiesto y hash **SHA-256** del tarball verificados por el agente antes de descomprimir; el Relay nunca posee la clave privada. |
-| **Tampering** | Ataque *Zip-Slip* / *Path Traversal* al importar `.bundle` o extraer herramientas. | TB-2 / TB-3 | Rechazo absoluto de rutas absolutas, segmentos `..`, *symlinks*, *hardlinks* y archivos especiales; validación estricta de nombres con expresiones regulares y `os.path.realpath`. |
-| **Repudiation** | Borrado o alteración retroactiva de aprobaciones de parcheo o snapshots. | TB-5 | Bitácora **WORM** encadenada por hash (`seq_num` monotónico + `prev_record_hash` + `record_hash` SHA-256), serializada con *advisory lock* en PostgreSQL para evitar carreras de reloj. |
-| **Information Disclosure** | Recolección accidental de secretos del host o fuga de credenciales en código/logs. | TB-1 / TB-4 | Colectores de solo lectura sobre metadatos de paquetes/red/config; prohibido leer `/etc/shadow` o claves privadas; cero secretos hardcodeados; errores opacos en producción. |
-| **Denial of Service** | *Zip-bomb* o payloads gigantes en importación de `.bundle` / `POST /snapshots`. | TB-3 / TB-4 | Conteo de bytes en *streaming* con límite máximo configurable (25 MB comprimido / 100 MB descomprimido en `.bundle`); paginación acotada (`limit <= 100`); *timeouts* explícitos. |
-| **Elevation of Privilege** | Inyección de comandos en el agente o bypass de RBAC en API / futuro MCP. | TB-1 / TB-4 | Prohibición total de `sh -c` e interpolación de strings en Go (`exec.Command` con argumentos fijos); RBAC evaluado dentro de la capa de servicios (`admin`, `approver`, `operator`, `viewer`); contenedores `read_only` con `cap_drop: [ALL]`. |
+| **Tampering** | Modificación de Lynis portable en tránsito, en caché del Relay o mediante sobrescritura no autorizada (*tool poisoning*). | TB-2 | Firma criptográfica **Ed25519** fail-closed (`422` si falta `HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64` al subir `signature_b64`) y hash **SHA-256** del tarball verificados antes de extraer; el Relay nunca posee la clave privada; sobrescritura/reactivación de bundles existentes restringida a `admin` (`403` + `AU-2` WORM antes de escribir a disco). |
+| **Tampering** | Ataque *Zip-Slip* / *Path Traversal* al importar `.bundle` o extraer herramientas. | TB-2 / TB-3 | Rechazo absoluto de rutas absolutas, segmentos `..`, *symlinks*, *hardlinks* y archivos especiales; lectura en streaming con techo `MAX_TAR_MEMBERS=2000` y `max_bundle_uncompressed_bytes`; validación estricta de nombres con regex y `os.path.realpath`. |
+| **Repudiation** | Borrado o alteración retroactiva de aprobaciones de parcheo o snapshots. | TB-5 | Bitácora **WORM** encadenada por **HMAC-SHA256** (`HOSTGRID_AUDIT_HMAC_KEY >= 32` chars obligatorio en producción; `seq_num` monotónico + `prev_record_hash`), serializada con `pg_advisory_xact_lock`, protegida por trigger PostgreSQL `trg_audit_logs_worm_immutable` (`BEFORE UPDATE OR DELETE`) y `REVOKE UPDATE, DELETE, TRUNCATE` al rol runtime `hostgrid_app` (`NOSUPERUSER NOBYPASSRLS`). |
+| **Information Disclosure** | Recolección accidental de secretos del host, SSRF hacia metadatos cloud o fuga de credenciales en código/logs. | TB-1 / TB-4 | Colectores de solo lectura sin leer `/etc/shadow` ni claves privadas; cero secretos hardcodeados y rechazo de `.env* > 0600`; guardia anti-SSRF con transporte IP fijada que desenvuelve `ipv4_mapped` IPv6 y bloquea `not addr.is_global` (incluyendo CGNAT `100.64.0.0/10` e IMDS `100.100.100.200`/`169.254.169.254`); errores opacos en producción. |
+| **Denial of Service** | *Zip-bomb*, *spoofing* de `X-Forwarded-For`, bypass de rate-limit multi-worker o payloads gigantes. | TB-3 / TB-4 | Conteo de bytes en *streaming* con techo configurable (`25 MB` comprimido / `100 MB` descomprimido / `MAX_TAR_MEMBERS=2000`); resolución *rightmost untrusted hop* validada contra `HOSTGRID_TRUSTED_PROXY_CIDRS`; arranque fail-closed si `HOSTGRID_UVICORN_WORKERS > 1` con `HOSTGRID_RATE_LIMIT_BACKEND=memory` (tabla PG17 `UNLOGGED` `rate_limit_hits`); paginación acotada (`limit <= 100`) y timeouts sincronizados (`180s` en cargas). |
+| **Elevation of Privilege** | Inyección de comandos en el agente, bypass de RBAC en API/MCP o *tool poisoning* BiDi en MCP. | TB-1 / TB-4 | Prohibición total de `sh -c` e interpolación de strings en Go (`exec.Command` con argumentos fijos); RBAC evaluado dentro de la capa de servicios (`admin`, `approver`, `operator`, `viewer`); compuerta determinista Mode 1 (`$0`) anti-tool-poisoning/BiDi en MCP; contenedores `read_only` con `cap_drop: [ALL]` y cero montajes `/var/run/docker.sock`. |
 
 ### 5.3. Reglas de Endurecimiento del Agente y del Control Plane
 
@@ -204,14 +211,13 @@ flowchart LR
   - Nunca invoca un shell (`sh -c`, `bash -c`). Todo comando externo usa `exec.Command` con ruta validada y lista explícita de argumentos.
   - Permisos estrictos: `/etc/hostgrid/agent.json` en `0600` (solo `root`), `/opt/hostgrid/tools/` en `0700` propiedad de `root:root`.
   - Validación de manifiesto y descarga atómica en directorio temporal con limpieza garantizada ante fallo.
-- **Control Plane Python**:
-  - Todos los esquemas Pydantic de entrada aplican `ConfigDict(extra="forbid")`, normalización Unicode `NFKC` y rechazo de caracteres de control `\x00-\x1F`.
-  - Parseo OVAL XML mediante `defusedxml` (`forbid_dtd`, `forbid_entities`, `forbid_external`), caché local SHA-256 de feeds CVE en `HOSTGRID_CVE_CACHE_DIR`, verificación Argon2id en tiempo constante (`>= 15` chars DISA STIG V6R5), historial de contraseñas (`5`), bloqueo tras `3` intentos (`15` min, `423 Locked`), JWT de `15` min con renovación deslizante `/api/v1/auth/refresh`, arranque fail-fast en `HOSTGRID_ENV=production` ante SQLite o `HOSTGRID_VAULT_KEYRING_JSON` vacío y trigger PostgreSQL `trg_audit_logs_worm_immutable` (`0006`).
-  - Cabeceras HTTP OWASP (OSHP): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy` diferenciada para SPA/API/HTML report, `Cache-Control: no-store` en `/api/*`, `Strict-Transport-Security` condicional bajo HTTPS, `server_tokens off`, `proxy_ssl_protocols TLSv1.3;` en Nginx y deshabilitación de `/docs` y `/openapi.json` en `HOSTGRID_ENV=production`.
-  - MFA TOTP RFC 6238 (QR SVG offline ISO/IEC 18004, guard anti-replay `mfa_last_totp_step`, desafíos pre-auth CSPRNG de 300s / máx. 5 intentos, códigos de recuperación regenerables y validación **Step-Up MFA** vía cabecera `X-HostGrid-StepUp-Code` aceptando TOTP o recuperación de 19 chars) respaldado por `VaultCryptoEnvelope` AES-256-GCM con keyring versionado (`kid`) y zeroización en memoria (`ephemeral_secret_buffer`).
-  - Generación offline de SBOM **CycloneDX 1.5** exacto desde lockfiles (`make sbom` / `tools-packaging/build_sbom.sh`) con firma Ed25519 opcional, empaquetado local reproducible (`make package-linux`) y distribución `.deb` vía Launchpad PPA (`ppa:sinfallas/stuff`, sin publicación desde GitHub Actions).
-  - Operación en producción y logging dual: *rate limiting* deslizante por IP (`429` en FastAPI + `limit_req` Nginx), correlación `X-Request-ID`, logs JSON con rotación `json-file` (`10m × 5`) por defecto, overlay oficial `deploy/docker-compose.syslog.yml` (Syslog RFC 5424) + sink SIEM `HOSTGRID_SYSLOG_SIEM_URL`, métricas Prometheus `/metrics` y `/api/v1/ops/metrics` (`/telemetry` para `viewer+`), mantenimiento `/api/v1/ops/maintenance/prune`, respaldos PostgreSQL 17 verificados y webhooks salientes HMAC-SHA256 con secreto en Vault y guardia SSRF con resolución DNS.
-  - Contenedores en `deploy/docker-compose.yml` con `read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]` y red interna aislada para PostgreSQL.
+- **Control Plane Python y Worker Dedicado**:
+  - **Separación de privilegios PostgreSQL 17 y WORM HMAC-SHA256**: el servicio one-shot `db-migrate` ejecuta `alembic upgrade head` (`0001`–`0008`, serializadas vía `pg_advisory_lock`) y provisiona `hostgrid_app` (`NOSUPERUSER NOBYPASSRLS`, `REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs`, `REVOKE CREATE ON SCHEMA public`). Tanto `server` como el `worker` independiente (`--profile worker`, `python3 -m app.worker`) autentican exclusivamente como `hostgrid_app`. En `HOSTGRID_ENV=production` se exige `HOSTGRID_AUDIT_HMAC_KEY` (`>= 32` chars) para encadenar `audit_logs` con **HMAC-SHA256**, reforzado por el trigger PostgreSQL `trg_audit_logs_worm_immutable` (`0006`).
+  - **Validación estricta, proxy anti-spoofing y HA fail-closed**: todos los esquemas Pydantic de entrada aplican `ConfigDict(extra="forbid")`, normalización Unicode `NFKC` y rechazo de caracteres de control `\x00-\x1F`; `extract_client_ip` recorre `X-Forwarded-For` de derecha a izquierda solo si el peer pertenece a `HOSTGRID_TRUSTED_PROXY_CIDRS` (`_is_https_request()` ignora `X-Forwarded-Proto` cuando `HOSTGRID_TRUST_PROXY_HEADERS=false`); arranque fail-closed en `Settings` y `server/docker-entrypoint.sh` si `HOSTGRID_UVICORN_WORKERS > 1` con `HOSTGRID_RATE_LIMIT_BACKEND=memory`, usando la tabla PostgreSQL 17 `UNLOGGED` `rate_limit_hits` (`pg_advisory_xact_lock`) junto con las colas `webhook_outbox` y `background_jobs` (`FOR UPDATE SKIP LOCKED`, cero Redis/KeyDB).
+  - **Cadena de suministro y artefactos**: `tool_bundles.py` valida fail-closed (`422`) cualquier `signature_b64` cuando falta `HOSTGRID_BUNDLE_SIGNING_PUBKEY_B64`, aplica techo en streaming (`MAX_TAR_MEMBERS=2000` + `max_bundle_uncompressed_bytes`), y restringe la sobrescritura/reactivación de bundles existentes a `admin` (`403` + evento `AU-2` WORM antes de escribir en disco/BD); parseo OVAL XML mediante `defusedxml` (`forbid_dtd`, `forbid_entities`, `forbid_external`); caché local SHA-256 de feeds CVE en `HOSTGRID_CVE_CACHE_DIR`.
+  - **Identidad, sesiones DISA STIG V6R5 y Vault**: verificación Argon2id en tiempo constante (`>= 15` chars), historial de contraseñas (`5`), bloqueo tras `3` intentos (`15` min, `423 Locked`), JWT de `15` min con renovación deslizante `/api/v1/auth/refresh` acotada por tiempo absoluto `sat` (`HOSTGRID_SESSION_MAX_LIFETIME_MINUTES=480`), cierre por inactividad en UI de **`10` min** para roles privilegiados (`admin`/`approver`, `15` min estándar) con purga total de almacenamiento del navegador en `logout()`, arranque fail-fast en `HOSTGRID_ENV=production` ante SQLite o `HOSTGRID_VAULT_KEYRING_JSON` vacío, y MFA TOTP RFC 6238 (QR SVG offline ISO/IEC 18004, guard anti-replay `mfa_last_totp_step`, desafíos pre-auth CSPRNG de 300s / máx. 5 intentos, códigos de recuperación regenerables y **Step-Up MFA** vía `X-HostGrid-StepUp-Code`) respaldado por `VaultCryptoEnvelope` AES-256-GCM con keyring versionado (`kid`) y zeroización en memoria (`ephemeral_secret_buffer`).
+  - **Cabeceras OWASP OSHP, Syslog SIEM post-commit RFC 5425 y Anti-SSRF**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy` diferenciada para SPA/API/HTML report, `Cache-Control: no-store` en `/api/*`, `Strict-Transport-Security` condicional bajo HTTPS, `server_tokens off`, `proxy_ssl_protocols TLSv1.3;` en Nginx, deshabilitación de `/docs` y `/openapi.json` en `HOSTGRID_ENV=production`, timeouts de carga sincronizados a `180s` (`UPLOAD_TIMEOUT_MS` + Nginx), emisor SIEM post-commit (`after_commit`/`after_rollback`) en `HOSTGRID_SYSLOG_SIEM_URL` con soporte `udp://`, `tcp://` y **RFC 5425 `tls://`** (`HOSTGRID_SYSLOG_CA_CERT` y `SyslogSiemSink.flush` con `threading.Condition` sin *busy-polling* + descarga `asyncio.to_thread`), y guardia anti-SSRF con transporte IP fijada rechazando `not addr.is_global` tras desenvolver `ipv4_mapped` IPv6.
+  - **SBOM, publicación y ejecución aislada**: generación offline de SBOM **CycloneDX 1.5** exacto desde lockfiles (`make sbom` / `tools-packaging/build_sbom.sh`) con firma Ed25519 opcional, publicación estrictamente local (`make package-linux`, `make publish-images`) + Launchpad PPA (`ppa:sinfallas/stuff`, sin `release.yml` en GitHub Actions), contenedores endurecidos (`read_only: true`, `no-new-privileges:true`, `cap_drop: [ALL]`, red interna aislada para PostgreSQL) y QA socketless sin `/var/run/docker.sock` (`chaos-proxy` no-root `UID 10001`).
 
 ---
 

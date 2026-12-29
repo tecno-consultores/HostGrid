@@ -41,7 +41,7 @@ export function FleetPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [searchInput, setSearchInput] = useState("");
-  const [filters, setFilters] = useState<HostFilters>({
+  const [filters, setFilters] = useState<Required<HostFilters>>({
     search: "",
     os_family: "",
     eol_status: "",
@@ -65,7 +65,7 @@ export function FleetPage() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setFilters((prev) => {
-        if ((prev.search ?? "") === searchInput) return prev;
+        if (prev.search === searchInput) return prev;
         setOffset(0);
         return { ...prev, search: searchInput };
       });
@@ -106,7 +106,7 @@ export function FleetPage() {
     return () => controller.abort();
   }, [filters, offset, loadHosts]);
 
-  const updateFilter = (patch: Partial<HostFilters>) => {
+  const updateFilter = (patch: Partial<Required<HostFilters>>) => {
     setOffset(0);
     setFilters((prev) => ({ ...prev, ...patch }));
   };
@@ -170,11 +170,13 @@ export function FleetPage() {
 
   const fallbackEol = hosts.filter((h) => h.eol_status === "eol").length;
   const fallbackCrit = hosts.reduce((acc, h) => acc + h.critical_cves_count, 0);
-  const scoredHosts = hosts.filter((h) => h.last_hardening_index !== null);
+  const scoredHosts = hosts.filter(
+    (h): h is HostListItem & { last_hardening_index: number } => h.last_hardening_index !== null
+  );
   const fallbackAvg =
     scoredHosts.length > 0
       ? Math.round(
-          scoredHosts.reduce((acc, h) => acc + (h.last_hardening_index ?? 0), 0) /
+          scoredHosts.reduce((acc, h) => acc + h.last_hardening_index, 0) /
             scoredHosts.length
         )
       : null;
@@ -203,7 +205,7 @@ export function FleetPage() {
         <button
           type="button"
           onClick={() => void loadHosts(filters, offset)}
-          className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Actualizar</span>
@@ -260,7 +262,7 @@ export function FleetPage() {
           </label>
           <select
             id="flt-os"
-            value={filters.os_family ?? ""}
+            value={filters.os_family}
             onChange={(e) => updateFilter({ os_family: e.target.value })}
             className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
@@ -280,7 +282,7 @@ export function FleetPage() {
           </label>
           <select
             id="flt-eol"
-            value={filters.eol_status ?? ""}
+            value={filters.eol_status}
             onChange={(e) => updateFilter({ eol_status: e.target.value })}
             className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
@@ -297,7 +299,7 @@ export function FleetPage() {
           </label>
           <select
             id="flt-mode"
-            value={filters.connectivity_mode ?? ""}
+            value={filters.connectivity_mode}
             onChange={(e) => updateFilter({ connectivity_mode: e.target.value })}
             className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
@@ -314,7 +316,7 @@ export function FleetPage() {
           </label>
           <select
             id="flt-repo"
-            value={filters.repo_access_ok ?? ""}
+            value={filters.repo_access_ok}
             onChange={(e) => updateFilter({ repo_access_ok: e.target.value })}
             className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
@@ -430,7 +432,7 @@ export function FleetPage() {
                             type="button"
                             aria-label={`Editar ${host.hostname}`}
                             onClick={() => openEditDialog(host)}
-                            className="inline-flex min-h-6 min-w-6 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                            className="inline-flex min-h-6 min-w-6 pointer-coarse:min-h-[44px] items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                           >
                             <Pencil className="h-3 w-3" aria-hidden="true" />
                             <span>Editar</span>
@@ -440,7 +442,7 @@ export function FleetPage() {
                               type="button"
                               aria-label={`Eliminar ${host.hostname}`}
                               onClick={() => openDeleteDialog(host)}
-                              className="inline-flex min-h-6 min-w-6 items-center gap-1 rounded border border-red-800 bg-red-950 px-2 py-1 text-[11px] text-red-200 hover:bg-red-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                              className="inline-flex min-h-6 min-w-6 pointer-coarse:min-h-[44px] items-center gap-1 rounded border border-red-800 bg-red-950 px-2 py-1 text-[11px] text-red-200 hover:bg-red-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                             >
                               <Trash2 className="h-3 w-3" aria-hidden="true" />
                               <span>Eliminar</span>

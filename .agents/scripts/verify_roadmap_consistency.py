@@ -905,7 +905,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--graduate",
         default=None,
-        help="Hito al 100% a retirar de ROADMAP.{md,es.md} tras actualizar CHANGELOG.",
+        help="Hito al 100%% a retirar de ROADMAP.{md,es.md} tras actualizar CHANGELOG.",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--apply", action="store_true")

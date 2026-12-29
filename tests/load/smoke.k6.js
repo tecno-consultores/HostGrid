@@ -2,7 +2,7 @@
 import http from "k6/http";
 import { check, sleep } from "k6";
 
-http.setResponseCallback(http.expectedStatuses(200, 201, 401));
+http.setResponseCallback(http.expectedStatuses(200, 201));
 
 export const options = {
   vus: 5,
@@ -10,6 +10,7 @@ export const options = {
   thresholds: {
     http_req_failed: ["rate<0.01"],
     http_req_duration: ["p(95)<500"],
+    checks: ["rate==1"],
   },
 };
 
@@ -23,10 +24,16 @@ export function setup() {
     JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
     { headers: { "Content-Type": "application/json" } }
   );
-  check(res, {
-    "setup login succeeded": (r) => r.status === 200 && Boolean(r.json("access_token")),
+  const token = res.status === 200 ? res.json("access_token") : null;
+  const ok = check(res, {
+    "setup login succeeded": (r) => r.status === 200 && Boolean(token),
   });
-  return { token: res.json("access_token") };
+  if (!ok || !token) {
+    throw new Error(
+      `smoke.k6 setup admin login failed: status=${res.status} body=${String(res.body || "").slice(0, 200)}`
+    );
+  }
+  return { token };
 }
 
 export default function (data) {
@@ -37,30 +44,34 @@ export default function (data) {
       String(r.headers["X-Content-Type-Options"] || "").toLowerCase() === "nosniff",
   });
 
-  const unauthRes = http.get(`${BASE_URL}/api/v1/hosts`);
+  const unauthRes = http.get(`${BASE_URL}/api/v1/hosts`, {
+    responseCallback: http.expectedStatuses(401),
+  });
   check(unauthRes, {
     "unauthenticated /api/v1/hosts fails closed with 401": (r) => r.status === 401,
   });
 
-  if (data && data.token) {
-    const authHeaders = { Authorization: `Bearer ${data.token}` };
-    const hostsRes = http.get(`${BASE_URL}/api/v1/hosts`, { headers: authHeaders });
-    check(hostsRes, {
-      "authenticated /api/v1/hosts returns 200": (r) => r.status === 200,
-    });
-
-    const wormRes = http.get(`${BASE_URL}/api/v1/audit/verify`, { headers: authHeaders });
-    check(wormRes, {
-      "authenticated /api/v1/audit/verify valid": (r) =>
-        r.status === 200 && r.json("valid") === true,
-    });
-
-    const metricsRes = http.get(`${BASE_URL}/api/v1/ops/metrics`, { headers: authHeaders });
-    check(metricsRes, {
-      "authenticated /api/v1/ops/metrics returns 200": (r) =>
-        r.status === 200 && String(r.body).includes("hostgrid_hosts_total"),
-    });
+  if (!data || !data.token) {
+    throw new Error("Missing admin token from setup()");
   }
+
+  const authHeaders = { Authorization: `Bearer ${data.token}` };
+  const hostsRes = http.get(`${BASE_URL}/api/v1/hosts`, { headers: authHeaders });
+  check(hostsRes, {
+    "authenticated /api/v1/hosts returns 200": (r) => r.status === 200,
+  });
+
+  const wormRes = http.get(`${BASE_URL}/api/v1/audit/verify`, { headers: authHeaders });
+  check(wormRes, {
+    "authenticated /api/v1/audit/verify valid": (r) =>
+      r.status === 200 && r.json("valid") === true,
+  });
+
+  const metricsRes = http.get(`${BASE_URL}/api/v1/ops/metrics`, { headers: authHeaders });
+  check(metricsRes, {
+    "authenticated /api/v1/ops/metrics returns 200": (r) =>
+      r.status === 200 && String(r.body).includes("hostgrid_hosts_total"),
+  });
 
   sleep(0.5);
 }

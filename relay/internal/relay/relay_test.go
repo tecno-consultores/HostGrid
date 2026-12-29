@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -722,4 +723,254 @@ func TestRelayCoalescedLeaderCancelDoesNotFailFollower(t *testing.T) {
 	if badResp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 when cache commit fails, got %d", badResp.StatusCode)
 	}
+}
+
+func TestRelayRejectsDisallowedUpstreamSchemesControlCharsAndRedirects(t *testing.T) {
+	if _, err := relay.NewHandler(relay.Options{UpstreamURL: "https://control.example.com:8443"}); err != nil {
+		t.Fatalf("expected valid remote HTTPS upstream to succeed, got %v", err)
+	}
+	for _, badUpstream := range []string{
+		"https://",
+		"ftp://127.0.0.1:21",
+		"file://localhost/etc/passwd",
+		"gopher://127.0.0.1:70",
+		"http://remote.example.com:8443",
+		"https://control.internal:8443/\r\nX-Inject: 1",
+		"http://127.0.0.1:8080\x00",
+	} {
+		if _, err := relay.NewHandler(relay.Options{UpstreamURL: badUpstream}); err == nil {
+			t.Errorf("expected upstream %q to be rejected", badUpstream)
+		}
+	}
+
+	var trapHits atomic.Int32
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trapSrv.Close()
+
+	redirectingUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, trapSrv.URL+"/stolen", http.StatusFound)
+	}))
+	defer redirectingUpstream.Close()
+
+	handler, err := relay.NewHandler(relay.Options{
+		UpstreamURL: redirectingUpstream.URL,
+		CacheDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySrv := httptest.NewServer(handler)
+	defer relaySrv.Close()
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	fwdReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/agents/550e8400-e29b-41d4-a716-446655440001/patch-jobs", nil)
+	fwdReq.Header.Set("Authorization", "Bearer hg_agent_secret")
+	fwdResp, err := noRedirectClient.Do(fwdReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fwdResp.Body.Close()
+	if fwdResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected relay forward to return 302 without following redirect, got %d", fwdResp.StatusCode)
+	}
+
+	dlReq := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+	dlReq.Header.Set("Authorization", "Bearer hg_agent_secret")
+	dlResp, err := noRedirectClient.Do(dlReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected relay bundle fetch to return 302 without following redirect, got %d", dlResp.StatusCode)
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("relay must NEVER follow upstream redirects, got %d trap hits", trapHits.Load())
+	}
+}
+
+func TestRelayCoalescedVerifiedFlightPreventsCrossAgentAuthPoisoning(t *testing.T) {
+	for _, rejectStatus := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("status_%d", rejectStatus), func(t *testing.T) {
+			payload := []byte("verified-bundle-after-poison-retry")
+			sum := sha256.Sum256(payload)
+			digest := hex.EncodeToString(sum[:])
+
+			var revokeLeader atomic.Bool
+			leaderStarted := make(chan struct{}, 1)
+			releaseLeader := make(chan struct{})
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth := r.Header.Get("Authorization")
+				if r.URL.Path == "/api/v1/bundles/lynis/3.1.4/manifest" {
+					if auth == "Bearer tok-leader" || auth == "Bearer tok-follower" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"version":"3.1.4"}`))
+						return
+					}
+					http.Error(w, "denied", rejectStatus)
+					return
+				}
+				if r.URL.Path == "/api/v1/bundles/lynis/3.1.4/download" {
+					if auth == "Bearer tok-leader" && revokeLeader.Load() {
+						select {
+						case leaderStarted <- struct{}{}:
+						default:
+						}
+						<-releaseLeader
+						http.Error(w, "leader token revoked", rejectStatus)
+						return
+					}
+					if auth == "Bearer tok-follower" {
+						w.Header().Set("Content-Type", "application/gzip")
+						w.Header().Set("X-HostGrid-SHA256", digest)
+						_, _ = w.Write(payload)
+						return
+					}
+				}
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			}))
+			defer upstream.Close()
+
+			handler, err := relay.NewHandler(relay.Options{
+				UpstreamURL: upstream.URL,
+				CacheDir:    t.TempDir(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			relaySrv := httptest.NewServer(handler)
+			defer relaySrv.Close()
+
+			// Warm auth cache for BOTH leader and follower so they share "verified|lynis__3.1.4.download".
+			for _, tok := range []string{"tok-leader", "tok-follower"} {
+				req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/manifest", nil)
+				req.Header.Set("Authorization", "Bearer "+tok)
+				resp, reqErr := http.DefaultClient.Do(req)
+				if reqErr != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("warm auth for %s failed: resp=%+v err=%v", tok, resp, reqErr)
+				}
+				_ = resp.Body.Close()
+			}
+
+			// Now revoke leader's token upstream while follower's token stays valid.
+			revokeLeader.Store(true)
+
+			leaderStatusCh := make(chan int, 1)
+			go func() {
+				req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+				req.Header.Set("Authorization", "Bearer tok-leader")
+				resp, reqErr := http.DefaultClient.Do(req)
+				if reqErr != nil {
+					t.Errorf("leader request error: %v", reqErr)
+					leaderStatusCh <- 0
+					return
+				}
+				defer func() { _ = resp.Body.Close() }()
+				_, _ = io.ReadAll(resp.Body)
+				leaderStatusCh <- resp.StatusCode
+			}()
+
+			<-leaderStarted
+
+			type followerOutcome struct {
+				status int
+				body   []byte
+				err    error
+			}
+			followerCh := make(chan followerOutcome, 1)
+			go func() {
+				req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/3.1.4/download", nil)
+				req.Header.Set("Authorization", "Bearer tok-follower")
+				resp, reqErr := http.DefaultClient.Do(req)
+				if reqErr != nil {
+					followerCh <- followerOutcome{err: reqErr}
+					return
+				}
+				defer func() { _ = resp.Body.Close() }()
+				body, _ := io.ReadAll(resp.Body)
+				followerCh <- followerOutcome{status: resp.StatusCode, body: body}
+			}()
+
+			time.Sleep(30 * time.Millisecond)
+			close(releaseLeader)
+
+			if gotLeader := <-leaderStatusCh; gotLeader != rejectStatus {
+				t.Fatalf("expected revoked leader to receive %d, got %d", rejectStatus, gotLeader)
+			}
+			fOut := <-followerCh
+			if fOut.err != nil || fOut.status != http.StatusOK || !bytes.Equal(fOut.body, payload) {
+				t.Fatalf("valid follower must retry with own token and succeed (not be poisoned by leader %d), got status=%d err=%v body=%q",
+					rejectStatus, fOut.status, fOut.err, string(fOut.body))
+			}
+		})
+	}
+}
+
+func TestRelayConcurrentTightQuotaEvictionAndOpenIsRaceFree(t *testing.T) {
+	versions := []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0"}
+	payloads := make(map[string][]byte, len(versions))
+	digests := make(map[string]string, len(versions))
+	for i, ver := range versions {
+		buf := bytes.Repeat([]byte{byte('A' + i)}, 160)
+		sum := sha256.Sum256(buf)
+		payloads[ver] = buf
+		digests[ver] = hex.EncodeToString(sum[:])
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer hg_agent_evict" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		for _, ver := range versions {
+			if r.URL.Path == "/api/v1/bundles/lynis/"+ver+"/download" {
+				w.Header().Set("Content-Type", "application/gzip")
+				w.Header().Set("X-HostGrid-SHA256", digests[ver])
+				_, _ = w.Write(payloads[ver])
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	// Very tight quota (~1 entry) forces aggressive evictions on every commit.
+	handler, err := relay.NewHandler(relay.Options{
+		UpstreamURL:   upstream.URL,
+		CacheDir:      t.TempDir(),
+		MaxCacheBytes: 250,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySrv := httptest.NewServer(handler)
+	defer relaySrv.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ver := versions[idx%len(versions)]
+			req := mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/bundles/lynis/"+ver+"/download", nil)
+			req.Header.Set("Authorization", "Bearer hg_agent_evict")
+			resp, reqErr := http.DefaultClient.Do(req)
+			if reqErr != nil {
+				t.Errorf("worker %d (%s) error: %v", idx, ver, reqErr)
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK || !bytes.Equal(body, payloads[ver]) {
+				t.Errorf("worker %d (%s) eviction race: status=%d len=%d", idx, ver, resp.StatusCode, len(body))
+			}
+		}(i)
+	}
+	wg.Wait()
 }

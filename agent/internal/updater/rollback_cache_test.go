@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tecno-consultores/HostGrid/agent/internal/probe"
@@ -35,10 +37,35 @@ func TestBuildLocalRPMRollbackCmdBranches(t *testing.T) {
 		t.Fatalf("expected zypper --oldpackage fallback, got bin=%q args=%v err=%v", cmdBin, args, err)
 	}
 
-	cmdBin, args, _, err = buildLocalArchiveRollbackCmd(nil, PackageManagerAPK, "/sbin/apk", []string{"/tmp/a.apk"})
-	if err != nil || cmdBin != "/sbin/apk" || !strings.Contains(strings.Join(args, " "), "--allow-untrusted") {
-		t.Fatalf("expected apk --allow-untrusted, got bin=%q args=%v err=%v", cmdBin, args, err)
+	cmdBin, args, apkEnv, err := buildLocalArchiveRollbackCmd(nil, PackageManagerAPK, "/sbin/apk", []string{"/tmp/a.apk"})
+	joinedAPK := strings.Join(args, " ")
+	if err != nil || cmdBin != "/sbin/apk" || !strings.Contains(joinedAPK, "--no-network") || strings.Contains(joinedAPK, "--allow-untrusted") {
+		t.Fatalf("expected apk --no-network without --allow-untrusted, got bin=%q args=%v err=%v", cmdBin, args, err)
 	}
+	if !reflect.DeepEqual(apkEnv, []string{"LC_ALL=C"}) {
+		t.Fatalf("expected LC_ALL=C for apk offline rollback, got %v", apkEnv)
+	}
+
+	dpkgLookPath := func(bin string) (string, error) {
+		if bin == "dpkg" {
+			return "/usr/bin/dpkg", nil
+		}
+		return "", errors.New("not found")
+	}
+	debBin, debArgs, debEnv, err := buildLocalDebRollbackCmd(dpkgLookPath, "/usr/bin/apt-get", []string{"/tmp/a.deb"})
+	joinedDeb := strings.Join(debArgs, " ")
+	if err != nil || debBin != "/usr/bin/dpkg" || !strings.Contains(joinedDeb, "-i --force-confdef --force-confold --") {
+		t.Fatalf("expected dpkg -i --force-confdef --force-confold, got bin=%q args=%v err=%v", debBin, debArgs, err)
+	}
+	if !reflect.DeepEqual(debEnv, []string{"DEBIAN_FRONTEND=noninteractive", "LC_ALL=C"}) {
+		t.Fatalf("expected noninteractive + LC_ALL=C for dpkg offline rollback, got %v", debEnv)
+	}
+	aptFbBin, aptFbArgs, _, err := buildLocalDebRollbackCmd(nil, "/usr/bin/apt-get", []string{"/tmp/a.deb"})
+	joinedAptFb := strings.Join(aptFbArgs, " ")
+	if err != nil || aptFbBin != "/usr/bin/apt-get" || !strings.Contains(joinedAptFb, "Dpkg::Options::=--force-confdef") || !strings.Contains(joinedAptFb, "Dpkg::Options::=--force-confold") {
+		t.Fatalf("expected apt-get fallback with confdef/confold, got bin=%q args=%v err=%v", aptFbBin, aptFbArgs, err)
+	}
+
 	if _, _, _, err := buildLocalArchiveRollbackCmd(nil, PackageManagerUnknown, "", files); err == nil {
 		t.Fatal("expected error for unknown package manager")
 	}
@@ -129,24 +156,65 @@ func TestEvaluateAndInspectRollbackCoverageAndPrefetch(t *testing.T) {
 
 	// Verify buildPrefetchCmd across all supported package managers
 	for _, tc := range []struct {
-		pm   PackageManager
-		want string
-		ok   bool
+		pm      PackageManager
+		want    string
+		notWant string
+		ok      bool
 	}{
-		{PackageManagerAPT, "download", true},
-		{PackageManagerDNF, "download", true},
-		{PackageManagerYUM, "download", true},
-		{PackageManagerZypper, "--pkg-cache-dir", true},
-		{PackageManagerAPK, "fetch", true},
-		{PackageManagerUnknown, "", false},
+		{PackageManagerAPT, "download", "", true},
+		{PackageManagerDNF, "download", "", true},
+		{PackageManagerYUM, "--downloadonly --downloaddir /tmp/plan reinstall -y", "yum download", true},
+		{PackageManagerZypper, "--pkg-cache-dir", "", true},
+		{PackageManagerAPK, "fetch", "", true},
+		{PackageManagerUnknown, "", "", false},
 	} {
-		args, _, ok := buildPrefetchCmd(tc.pm, "/tmp/plan", []string{"pkg=1.0"})
+		args, extraEnv, ok := buildPrefetchCmd(tc.pm, "/tmp/plan", []string{"pkg=1.0"})
 		if ok != tc.ok {
 			t.Fatalf("pm=%s expected ok=%v got %v", tc.pm, tc.ok, ok)
 		}
-		if ok && !strings.Contains(strings.Join(args, " "), tc.want) {
+		joined := strings.Join(args, " ")
+		if ok && !strings.Contains(joined, tc.want) {
 			t.Fatalf("pm=%s expected %q in args %v", tc.pm, tc.want, args)
 		}
+		if ok && tc.notWant != "" && strings.Contains(joined, tc.notWant) {
+			t.Fatalf("pm=%s must not contain %q in args %v", tc.pm, tc.notWant, args)
+		}
+		if ok && !strings.Contains(strings.Join(extraEnv, ","), "LC_ALL=C") {
+			t.Fatalf("pm=%s expected LC_ALL=C in prefetch env, got %v", tc.pm, extraEnv)
+		}
+	}
+
+	// Verify YUM resolvePrefetchInvocation prefers yumdownloader when installed, else yum --downloadonly reinstall.
+	yumDownloaderEnv := probe.Env{
+		LookPath: func(bin string) (string, error) {
+			switch bin {
+			case "yum":
+				return "/usr/bin/yum", nil
+			case "yumdownloader":
+				return "/usr/bin/yumdownloader", nil
+			default:
+				return "", errors.New("missing")
+			}
+		},
+	}
+	dlBin, dlArgs, dlEnv, dlOK := resolvePrefetchInvocation(yumDownloaderEnv, PackageManagerYUM, "/tmp/plan", map[string]string{"curl": "7.88.1-1"})
+	if !dlOK || dlBin != "/usr/bin/yumdownloader" || !strings.Contains(strings.Join(dlArgs, " "), "--destdir /tmp/plan -- curl-7.88.1-1") {
+		t.Fatalf("expected yumdownloader invocation, got ok=%v bin=%q args=%v", dlOK, dlBin, dlArgs)
+	}
+	if !reflect.DeepEqual(dlEnv, []string{"LC_ALL=C"}) {
+		t.Fatalf("expected LC_ALL=C for yumdownloader, got %v", dlEnv)
+	}
+	yumOnlyEnv := probe.Env{
+		LookPath: func(bin string) (string, error) {
+			if bin == "yum" {
+				return "/usr/bin/yum", nil
+			}
+			return "", errors.New("missing")
+		},
+	}
+	yumBin, yumArgs, _, yumOK := resolvePrefetchInvocation(yumOnlyEnv, PackageManagerYUM, "/tmp/plan", map[string]string{"curl": "7.88.1-1"})
+	if !yumOK || yumBin != "/usr/bin/yum" || !strings.Contains(strings.Join(yumArgs, " "), "--downloadonly --downloaddir /tmp/plan reinstall -y -- curl-7.88.1-1") {
+		t.Fatalf("expected yum --downloadonly fallback, got ok=%v bin=%q args=%v", yumOK, yumBin, yumArgs)
 	}
 }
 
@@ -261,7 +329,7 @@ func TestRollbackCoverageErrorAndNativeGuardIntegrationBranches(t *testing.T) {
 		RollbackCacheDir:  blockingFile,
 		ReachabilityCheck: func(context.Context) bool { return true },
 	}
-	if cov := guard.persistOfflineCache(context.Background(), env, "plan-fail-dir", map[string]string{"openssl": "3.0.11"}); cov != RollbackCoverageOnlineOnly {
+	if cov := guard.persistOfflineCache(context.Background(), env, "plan-fail-dir", map[string]string{"openssl": "3.0.11"}, []string{"openssl"}); cov != RollbackCoverageOnlineOnly {
 		t.Fatalf("expected online_only fallback on persist error, got %s", cov)
 	}
 
@@ -277,13 +345,16 @@ func TestRollbackCoverageErrorAndNativeGuardIntegrationBranches(t *testing.T) {
 		Guard:         guardOK,
 		AllowMutation: true,
 	}
-	st, _, applyErr := exec.Apply(context.Background(), PatchRequest{
+	st, applyReport, applyErr := exec.Apply(context.Background(), PatchRequest{
 		PlanID:   "plan-wire-targets",
 		Packages: []string{"openssl"},
 		SafeMode: SafeModePolicy{Enabled: true, VerifyControlPlaneReachability: true},
 	})
-	if st != StatusCompleted || applyErr != nil || len(guardOK.TargetPackages) != 1 {
-		t.Fatalf("expected TargetPackages wired and completed, got status=%s err=%v targets=%v", st, applyErr, guardOK.TargetPackages)
+	if st != StatusCompleted || applyErr != nil || applyReport.RollbackCoverage != RollbackCoverageFullOffline {
+		t.Fatalf("expected completed with full_offline coverage, got status=%s err=%v cov=%s", st, applyErr, applyReport.RollbackCoverage)
+	}
+	if len(guardOK.TargetPackages) != 0 {
+		t.Fatalf("Executor.Apply must NOT mutate shared guardOK.TargetPackages, got %v", guardOK.TargetPackages)
 	}
 
 	// Exercise runPrefetchCommand with nil runner against real /bin/true + missingTargetVersions skip + resolvePrefetchInvocation empty
@@ -298,5 +369,169 @@ func TestRollbackCoverageErrorAndNativeGuardIntegrationBranches(t *testing.T) {
 	}
 	if _, _, _, ok := resolvePrefetchInvocation(env, PackageManagerAPT, tmp, map[string]string{"bad!pkg": "1.0"}); ok {
 		t.Fatal("expected resolvePrefetchInvocation false on invalid pkg spec")
+	}
+}
+
+func TestMatchesPkgArchiveNameEpochStripAndDotBoundary(t *testing.T) {
+	cases := []struct {
+		filename string
+		pkg      string
+		ver      string
+		want     bool
+	}{
+		{"openssl-libs-3.0.7-27.el9.x86_64.rpm", "openssl-libs", "1:3.0.7-27.el9", true},
+		{"curl-7.88.1-1.el9.x86_64.rpm", "curl", "7.88.1-1", true},
+		{"curl-7.88.1-10.el9.x86_64.rpm", "curl", "7.88.1-1", false},
+		{"busybox-1.36.1-r2.apk", "busybox", "1.36.1-r2", true},
+		{"busybox-1.36.1-r2.deadbeef.apk", "busybox", "1.36.1-r2", true},
+		{"busybox-1.36.1-r20.apk", "busybox", "1.36.1-r2", false},
+		{"openssh-server_1%3a9.2p1-2+deb12u1_amd64.deb", "openssh-server", "1:9.2p1-2+deb12u1", true},
+		{"openssh-server_1%3a9.2p1-2+deb12u10_amd64.deb", "openssh-server", "1:9.2p1-2+deb12u1", false},
+	}
+	for _, tc := range cases {
+		if got := matchesPkgArchiveName(tc.filename, tc.pkg, tc.ver); got != tc.want {
+			t.Errorf("matchesPkgArchiveName(%q, %q, %q) = %v, want %v", tc.filename, tc.pkg, tc.ver, got, tc.want)
+		}
+	}
+}
+
+func TestCopyRegularFileWithLimitRejectsOversizedArchiveAndDeletesDest(t *testing.T) {
+	tmp := t.TempDir()
+	srcOK := filepath.Join(tmp, "ok.deb")
+	dstOK := filepath.Join(tmp, "dst-ok.deb")
+	if err := os.WriteFile(srcOK, []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyRegularFileWithLimit(srcOK, dstOK, 5); err != nil {
+		t.Fatalf("exact-limit copy failed: %v", err)
+	}
+	got, err := os.ReadFile(dstOK)
+	if err != nil || string(got) != "12345" {
+		t.Fatalf("expected exact content copied, got %q err=%v", string(got), err)
+	}
+
+	srcTooBig := filepath.Join(tmp, "oversized.deb")
+	dstTooBig := filepath.Join(tmp, "dst-oversized.deb")
+	if err := os.WriteFile(srcTooBig, []byte("123456"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyRegularFileWithLimit(srcTooBig, dstTooBig, 5); !errors.Is(err, errCachedPkgExceedsLimit) {
+		t.Fatalf("expected errCachedPkgExceedsLimit, got %v", err)
+	}
+	if _, statErr := os.Stat(dstTooBig); !os.IsNotExist(statErr) {
+		t.Fatalf("oversized destination file must be removed, statErr=%v", statErr)
+	}
+}
+
+type staticWarningDryRunner struct {
+	coverage RollbackCoverage
+	warnings []string
+}
+
+func (r staticWarningDryRunner) DryRun(_ context.Context, req PatchRequest) (DryRunReport, error) {
+	return DryRunReport{
+		PlanID:           req.PlanID,
+		PackageManager:   PackageManagerAPT,
+		Succeeded:        true,
+		RollbackCoverage: r.coverage,
+		Warnings:         append([]string(nil), r.warnings...),
+	}, nil
+}
+
+func TestExecutorApplyPropagatesPrefetchedRollbackCoverageAndAvoidsGuardRace(t *testing.T) {
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "host")
+	dpkgDir := filepath.Join(rootDir, "var", "lib", "dpkg")
+	if err := os.MkdirAll(dpkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dpkgStatus := "Package: openssl\nStatus: install ok installed\nArchitecture: amd64\nVersion: 3.0.11\n\n" +
+		"Package: curl\nStatus: install ok installed\nArchitecture: amd64\nVersion: 7.88.1\n\n"
+	if err := os.WriteFile(filepath.Join(dpkgDir, "status"), []byte(dpkgStatus), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rbBase := filepath.Join(tmp, "rollback")
+	env := probe.Env{
+		RootDir: rootDir,
+		LookPath: func(bin string) (string, error) {
+			if bin == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("missing")
+		},
+	}
+
+	var runMu sync.Mutex
+	guard := &NativeSafeModeGuard{
+		Env:               env,
+		RollbackCacheDir:  rbBase,
+		ReachabilityCheck: func(context.Context) bool { return true },
+		Run: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+			runMu.Lock()
+			defer runMu.Unlock()
+			spec := args[len(args)-1]
+			entries, _ := os.ReadDir(rbBase)
+			for _, e := range entries {
+				if e.IsDir() {
+					if strings.HasPrefix(spec, "openssl=") {
+						_ = os.WriteFile(filepath.Join(rbBase, e.Name(), "openssl_3.0.11_amd64.deb"), []byte("deb"), 0o600)
+					}
+					if strings.HasPrefix(spec, "curl=") {
+						_ = os.WriteFile(filepath.Join(rbBase, e.Name(), "curl_7.88.1_amd64.deb"), []byte("deb"), 0o600)
+					}
+				}
+			}
+			return []byte("downloaded"), nil
+		},
+	}
+	exec := &Executor{
+		Verifier: stubRollbackVerifier{},
+		Runner: staticWarningDryRunner{
+			coverage: RollbackCoverageOnlineOnly,
+			warnings: []string{"rollback_coverage=online_only", "keep_other_warning"},
+		},
+		Applier:       stubRollbackApplier{},
+		Guard:         guard,
+		AllowMutation: true,
+	}
+
+	st, report, err := exec.Apply(context.Background(), PatchRequest{
+		PlanID:   "plan-prefetch-cov",
+		Packages: []string{"openssl"},
+		SafeMode: SafeModePolicy{Enabled: true, VerifyControlPlaneReachability: true},
+	})
+	if err != nil || st != StatusCompleted {
+		t.Fatalf("expected completed apply, got st=%s err=%v", st, err)
+	}
+	if report.RollbackCoverage != RollbackCoverageFullOffline {
+		t.Fatalf("expected report.RollbackCoverage propagated to full_offline, got %q", report.RollbackCoverage)
+	}
+	if !reflect.DeepEqual(report.Warnings, []string{"keep_other_warning"}) {
+		t.Fatalf("expected stale rollback_coverage= warning stripped while preserving other warnings, got %v", report.Warnings)
+	}
+	if len(guard.TargetPackages) != 0 {
+		t.Fatalf("guard.TargetPackages must not be mutated in place, got %v", guard.TargetPackages)
+	}
+
+	// Concurrent Apply calls sharing the same NativeSafeModeGuard must be race-free.
+	var wg sync.WaitGroup
+	for i, pkg := range []string{"openssl", "curl", "openssl", "curl"} {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			planID := "plan-concurrent-" + string(rune('a'+idx))
+			gotSt, _, gotErr := exec.Apply(context.Background(), PatchRequest{
+				PlanID:   planID,
+				Packages: []string{target},
+				SafeMode: SafeModePolicy{Enabled: true, VerifyControlPlaneReachability: true},
+			})
+			if gotErr != nil || gotSt != StatusCompleted {
+				t.Errorf("concurrent apply %s failed: st=%s err=%v", planID, gotSt, gotErr)
+			}
+		}(i, pkg)
+	}
+	wg.Wait()
+	if len(guard.TargetPackages) != 0 {
+		t.Fatalf("concurrent applies must not leak into guard.TargetPackages, got %v", guard.TargetPackages)
 	}
 }

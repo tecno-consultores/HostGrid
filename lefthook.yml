@@ -6,27 +6,27 @@ pre-commit:
   commands:
     server-lint:
       glob: "server/**/*.py"
-      run: ./scripts/make-in-docker.sh lint-server
+      run: make lint-server
 
     web-lint:
       glob: "web/src/**/*.{ts,tsx}"
-      run: ./scripts/make-in-docker.sh lint-web
+      run: make lint-web
 
     agent-lint:
       glob: "agent/**/*.go"
-      run: ./scripts/make-in-docker.sh lint-agent
+      run: make lint-agent
 
     relay-lint:
       glob: "relay/**/*.go"
-      run: ./scripts/make-in-docker.sh lint-relay
+      run: make lint-relay
 
     shell-lint:
       glob: "{scripts/*.sh,deploy/*.sh,deploy/sysvinit/*,tools-packaging/*.sh,agentless/*.sh,server/docker-entrypoint.sh,web/docker-entrypoint.sh,.agents/scripts/*.sh}"
-      run: ./scripts/make-in-docker.sh lint-shell
+      run: make lint-shell
 
     compose-validate:
       glob: "{deploy/docker-compose*.yml,docker-compose.qa.yml}"
-      run: ./scripts/make-in-docker.sh validate-compose
+      run: make validate-compose
 
     secret-scan:
       glob: "**/*"
@@ -50,13 +50,13 @@ pre-push:
       run: docker run --rm --restart=no --network none --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -v "$(pwd):/app:ro" -w /app sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d python3 .agents/scripts/lint_workflows.py --workspace /app
 
     shell-bats:
-      run: ./scripts/make-in-docker.sh test-bats
+      run: make test-bats
 
     trivy-iac-scan:
       run: ./scripts/auditar-infra.sh
 
     calm-architecture-gate:
-      run: ./scripts/make-in-docker.sh qa-calm
+      run: make qa-calm
 
     certify-11x-gate:
-      run: ./scripts/make-in-docker.sh certify
+      run: make certify

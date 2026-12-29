@@ -62,7 +62,7 @@ export function CopyActionButton({
         aria-label={label}
         data-copied={state === "copied" ? "" : undefined}
         data-failed={state === "failed" ? "" : undefined}
-        className="hg-copy-btn inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+        className="hg-copy-btn inline-flex pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px] items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
       >
         {state === "copied" ? (
           <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
