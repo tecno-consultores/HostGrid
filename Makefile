@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-VERSION ?= 0.3.2
+VERSION ?= 0.3.3
 GO_IMAGE ?= golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
 GOLANGCI_IMAGE ?= golangci/golangci-lint@sha256:2ba875b990f1d8501ad4ec19be1ea0701e316ec3a4b764f7b129f62f01318bbf
 PY_IMAGE ?= python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
@@ -32,7 +32,7 @@ DOCKER_HARDEN := --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=2g --
         build-relay lint-relay test-relay \
         lint-server test-server lint-shell test-bats \
         lint-web test-web build-web \
-        package-linux sbom publish-images \
+        sbom publish-images \
         test test-pg test-e2e-stack test-patching-real scan-trivy \
         backup-pg restore-pg \
         generate-pki bundle-lynis validate-compose \
@@ -191,7 +191,6 @@ lint-shell: ## Valida scripts POSIX (-s sh) y Bash (-s bash) con shellcheck
 	for f in \
 		"$(CURDIR)/agentless/collect_posix.sh" \
 		"$(CURDIR)/tools-packaging/build_lynis_bundle.sh" \
-		"$(CURDIR)/tools-packaging/build_linux_packages.sh" \
 		"$(CURDIR)/tools-packaging/build_sbom.sh" \
 		"$(CURDIR)/server/docker-entrypoint.sh" \
 		"$(CURDIR)/web/docker-entrypoint.sh" \
@@ -262,14 +261,6 @@ build-web: ## Compila bundle de producción del frontend en contenedor Node efí
 		-v "$(WEB_DIR):/src:ro" \
 		-v "$(WEB_DIR)/dist:/out" \
 		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run build && rm -rf /out/* && cp -r /tmp/web/dist/. /out/'
-
-package-linux: build-agent build-relay ## Empaqueta binarios estáticos como .deb y .rpm en contenedor Docker
-	docker build -q -t hostgrid-packager:local - < "$(CURDIR)/deploy/Dockerfile.packager"
-	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
-		-e HOME=/tmp \
-		-v "$(CURDIR):$(CURDIR)" \
-		-w "$(CURDIR)" \
-		hostgrid-packager:local sh "$(CURDIR)/tools-packaging/build_linux_packages.sh" --version "$(VERSION)"
 
 sbom: ## Genera SBOM CycloneDX 1.5 JSON (y firma Ed25519 si SBOM_PRIVKEY está definida) en dist/sbom/
 	@mkdir -p "$(CURDIR)/dist/sbom"

@@ -97,9 +97,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build static binaries, Linux packages, and run full-stack mTLS + Patching + Syslog E2E
+      - name: Build static binaries and run full-stack mTLS + Patching + Syslog E2E
         run: |
-          make package-linux
+          make build-agent build-relay
           make test-e2e-stack
 
   e2e-browser-playwright:

@@ -97,7 +97,6 @@ make qa-calm            # Compuerta L13: valida modelo arquitectónico FINOS CAL
 make qa-ast             # Compuerta L13: regenera grafo AST Graphify en Docker efímero
 make certify            # Compuerta L13: ejecuta certificación QA-11X local estricta
 make clean-cache        # Limpia cachés técnicas de Nivel 1 conservando reportes e imágenes
-make package-linux      # Construye paquetes .deb y .rpm en Docker para agent y relay
 make sbom               # Genera SBOM CycloneDX 1.5 exacto (lockfiles) y firma Ed25519 en dist/sbom/
 make backup-pg          # Respalda PostgreSQL 17 (.dump + SHA-256) en contenedor Docker
 make restore-pg         # Restaura dump PostgreSQL 17 verificando SHA-256 y WORM
@@ -125,7 +124,7 @@ sudo ./deploy/install-host.sh --role agent --binary ./dist/agent/hostgrid-agent-
 sudo ./deploy/install-host.sh --role relay --binary ./dist/relay/hostgrid-relay-linux-amd64
 ```
 
-La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy; la publicación de artefactos de release es **estrictamente local** (`make package-linux`, `make sbom`, `make publish-images` hacia Docker Hub, sin `release.yml` en GitHub Actions) y los paquetes `.deb` independientes para Ubuntu/Debian se publican vía **Launchpad PPA** (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`).
+La integración continua en `.github/workflows/ci.yml` ejecuta automáticamente los linters, suites unitarias, pruebas contra PostgreSQL 17, el escenario E2E full-stack TLS 1.3/mTLS y el escaneo Trivy; la generación de binarios estáticos Go (`make build-agent`, `make build-relay`), SBOM (`make sbom`) y publicación de imágenes Docker multi-arch (`make publish-images` hacia Docker Hub, sin `release.yml` en GitHub Actions) se realiza localmente, mientras que los paquetes Linux `.deb` se construyen **exclusivamente en Launchpad PPA** (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`).
 
 ---
 
@@ -307,8 +306,8 @@ curl -fsS -X POST http://127.0.0.1:8000/api/v1/cves/rescan-fleet \
   - Consulta filtrable (`GET /api/v1/eol?os_family=debian`), importación masiva offline (`POST /api/v1/eol/import`) y re-evaluación inmediata de hallazgos `eol_engine` + drift en toda la flota (`POST /api/v1/eol/reevaluate-fleet`).
 - **Servidor MCP (`POST /api/v1/mcp` y `python -m app.mcp --stdio`)**:
   - Expone 9 herramientas de solo lectura (`list_hosts`, `get_host_detail`, `get_snapshot_drift`, `list_snapshot_findings`, `search_cves`, `export_host_report`, `list_eol_catalog`, `verify_worm_audit`, `list_patch_plans`) y la compuerta gobernada `propose_patch_plan` (`operator`/`admin`, requiriendo siempre `dry-run` y firma humana `Maker-Checker`).
-- **Paquetes nativos `.deb` y `.rpm` y Launchpad PPA**:
-  - `make package-linux` construye localmente dentro de Docker (`alpine:3.25`) los paquetes `.deb` (`amd64`, `arm64`, `i386`) y `.rpm` (`x86_64`, `aarch64`, `i686`) para `hostgrid-agent` y `hostgrid-relay` en `dist/packages/` con `SHA256SUMS`; los paquetes `.deb` independientes para Ubuntu/Debian se distribuyen adicionalmente en Launchpad PPA (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`).
+- **Paquetes Linux vía Launchpad PPA (`ppa:sinfallas/stuff`)**:
+  - La construcción de paquetes Linux `.deb` para `hostgrid-agent` y `hostgrid-relay` se realiza **exclusivamente en Launchpad.net** (`ppa:sinfallas/stuff`, repositorios `~sinfallas/+git/hostgrid-agent` y `~sinfallas/+git/hostgrid-relay`, sin generadores locales `.deb`/`.rpm`); para otras distribuciones Linux o instalaciones sin gestor de paquetes se distribuyen los binarios estáticos Go (`make build-agent`, `make build-relay`) junto con `deploy/install-host.sh`.
 
 ### Exportación de Reportes por Servidor (JSON / SARIF / Markdown / HTML)
 
@@ -349,7 +348,7 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
   - **Nodo Relay DMZ (`relay/`)**: binario estático Go (`CGO_ENABLED=0`) sin claves privadas Ed25519, enrutado allow-list exclusivo para protocolo de agentes, caché local verificada por SHA-256 de bundles firmados y perfil endurecido `relay` en `deploy/docker-compose.yml`.
 - **Operación Avanzada y Empaquetado (Completada)**:
   - **Ciclo de credenciales y sesiones JWT**: rotación autónoma (`hostgrid-agent rotate-credential`), revocación individual de host, `/auth/logout` con `revoked_tokens`, `/auth/change-password`, `/users/{id}/reset-password` y migraciones Alembic DDL explícitas (`0001`, `0002`).
-  - **Servidor MCP + Catálogo EOL Offline + Paquetes `.deb`/`.rpm`**: endpoint `POST /api/v1/mcp` y transporte `app.mcp --stdio` con RBAC por servicio, gestión offline de catálogo EOL (`/api/v1/eol*` + UI) y generación dockerizada `make package-linux`.
+  - **Servidor MCP + Catálogo EOL Offline + Paquetes Launchpad PPA**: endpoint `POST /api/v1/mcp` y transporte `app.mcp --stdio` con RBAC por servicio, gestión offline de catálogo EOL (`/api/v1/eol*` + UI) y distribución `.deb` dedicada en Launchpad PPA (`ppa:sinfallas/stuff`).
   - **MFA TOTP RFC 6238 y Vault de Secretos AES-256-GCM**: enrolamiento TOTP (`otpauth://` + 8 códigos de recuperación), desafío pre-auth de 2 pasos (`POST /api/v1/auth/mfa/*`), protección anti-replay y keyring AES-256-GCM rotativo (`/api/v1/vault/*`, ceroización en memoria y `HOSTGRID_VAULT_KEYRING_JSON`).
 - **Hito 5 — Endurecimiento de Seguridad y Cadena de Suministro (Completada)**:
   - Cabeceras HTTP OWASP (OSHP) en FastAPI/Nginx, `proxy_ssl_protocols TLSv1.3;`, parser OVAL migrado a `defusedxml`, **Step-Up MFA** (`X-HostGrid-StepUp-Code`) en aprobaciones/ejecución de parcheo y rotación Vault, historial de contraseñas Argon2id (`HOSTGRID_PASSWORD_HISTORY_DEPTH=5`), bloqueo configurable y SBOM **CycloneDX 1.5** firmado Ed25519 (`make sbom`).
@@ -363,8 +362,10 @@ curl -fsS "http://127.0.0.1:8000/api/v1/reports/hosts/$HOST_ID?format=html" \
   - Migraciones Alembic `0007`–`0008` (`background_jobs`, `webhook_outbox` con `FOR UPDATE SKIP LOCKED`, `rate_limit_hits` PostgreSQL `UNLOGGED` con `pg_advisory_xact_lock`, índice `ix_snapshots_host_ingested_at`), serialización multi-worker de migraciones (`pg_advisory_lock`) y bootstrap inicial, Syslog SIEM post-commit con soporte TLS 1.3 RFC 5425, retención automática por lotes con modo `dry_run`, rescan CVE asíncrono (`202 Accepted` + `/api/v1/ops/jobs*`), métricas Prometheus multi-worker (`HOSTGRID_METRICS_MULTIPROC_DIR`), servicio dedicado `worker` (`--profile worker`), prefetch offline de rollback + suite real `make test-patching-real` en Debian sin wrappers sintéticos y prueba de carga concurrente de flota `make qa-perf-fleet` (`20` agentes × `250` paquetes sobre 2 workers + PG17).
 - **Release `v0.3.1` (Hardening Ola 0, HA Fail-Closed y QA Socketless — Completada)**:
   - Eliminación total de montajes `/var/run/docker.sock` (`chaos-proxy` no-root `UID 10001` reemplazando a `Pumba`), servicio one-shot `db-migrate` + rol PostgreSQL runtime `hostgrid_app` (`NOSUPERUSER NOBYPASSRLS`, `REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs`), cadena WORM `HMAC-SHA256` (`HOSTGRID_AUDIT_HMAC_KEY`), resolución *rightmost untrusted hop* de `X-Forwarded-For` (`HOSTGRID_TRUSTED_PROXY_CIDRS`), fail-fast multi-worker si `rate_limit_backend=memory`, Ed25519 fail-closed + anti-tar-bomb en streaming (`MAX_TAR_MEMBERS=2000`) + timeout de subida sincronizado `180s`, SSRF endurecido (`not addr.is_global` + `ipv4_mapped`), cierre por inactividad `10m` para roles privilegiados + purga total de almacenamiento + TTL absoluto `sat`, `SyslogSiemSink` con `threading.Condition`, compuerta Mode 1 (`$0` offline) anti-tool-poisoning MCP, expansión `mutmut` a 7 módulos e imágenes Docker base sin CVEs (`0 HIGH/CRITICAL`).
-- **Release `v0.3.2` (E2E CI/CD y Política Local Release + Launchpad PPA — Completada)**:
-  - Montaje explícito de `TMP_DIR` PKI y `HOSTGRID_AUDIT_HMAC_KEY` en `scripts/integration-e2e.sh` y `deploy/docker-compose.integration.yml`, política estrictamente local de releases (`make package-linux`, `make sbom`, `make publish-images`) + Launchpad PPA (`ppa:sinfallas/stuff`: `hostgrid-agent` y `hostgrid-relay`), y convergencia QA-11X v3.30.0.
+- **Release `v0.3.2` (E2E CI/CD y Política Local Release — Completada)**:
+  - Montaje explícito de `TMP_DIR` PKI y `HOSTGRID_AUDIT_HMAC_KEY` en `scripts/integration-e2e.sh` y `deploy/docker-compose.integration.yml`, y publicación local de imágenes Docker Hub.
+- **Release `v0.3.3` (Convergencia QA-11X 3 Rondas, Hardening PG17/SSRF/WCAG y Paquetes Exclusivamente en Launchpad — Completada)**:
+  - Convergencia integral en 3 rondas (`0009`, deadlock-free PG17 en WORM y Vault Step-Up MFA, revocación atómica JWT, SSRF NAT64/Punycode, QR ISO/IEC 18004 V7–V10, WCAG 2.2 AA, `zypper`/`libdnf5`/`dpkg hold`/SysVinit/systemd `UMask=0022`, Hypothesis + Go Fuzz L14, RBAC `admin` para sobrescritura de bundles `D-05`), eliminación de constructores locales `.deb`/`.rpm` (`build_linux_packages.sh`, `Dockerfile.packager`, `make package-linux`) dejando la construcción de paquetes Linux exclusivamente en Launchpad PPA (`ppa:sinfallas/stuff`).
 
 ---
 

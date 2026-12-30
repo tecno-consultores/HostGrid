@@ -5,7 +5,6 @@
   posix_scripts=(
     agentless/collect_posix.sh
     tools-packaging/build_lynis_bundle.sh
-    tools-packaging/build_linux_packages.sh
     tools-packaging/build_sbom.sh
     server/docker-entrypoint.sh
     web/docker-entrypoint.sh
@@ -39,20 +38,22 @@
   done
 }
 
-@test "orphan template files are absent, root .dockerignore exists, and GPL-3.0-only v0.3.2 is unified" {
+@test "orphan template files are absent, root .dockerignore exists, and GPL-3.0-only v0.3.3 is unified" {
   for orphan in \
     web/nginx.conf \
     locustfile.py \
     scripts/auditar-pagespeed.sh \
     .agents/scripts/audit_pagespeed_insights.py \
-    scripts/generar-sbom-cyclonedx.sh; do
+    scripts/generar-sbom-cyclonedx.sh \
+    tools-packaging/build_linux_packages.sh \
+    deploy/Dockerfile.packager; do
     [ ! -e "$orphan" ]
   done
   [ -f .dockerignore ]
   grep -Fq 'GPL-3.0-only' server/pyproject.toml
   grep -Fq '"license": "GPL-3.0-only"' web/package.json
-  grep -Fq 'version = "0.3.2"' server/pyproject.toml
-  grep -Fq '"version": "0.3.2"' web/package.json
+  grep -Fq 'version = "0.3.3"' server/pyproject.toml
+  grep -Fq '"version": "0.3.3"' web/package.json
 }
 
 @test "scripts/limpieza.sh --dry-run never touches deploy/docker-compose*.yml" {
@@ -71,7 +72,6 @@
     "deploy/generate-pki.sh --out-dir"
     "tools-packaging/build_sbom.sh --version"
     "tools-packaging/build_lynis_bundle.sh --version"
-    "tools-packaging/build_linux_packages.sh --version"
   )
   for c in "${cases[@]}"; do
     # shellcheck disable=SC2086
@@ -198,13 +198,13 @@ EOF
   [ "$still_alive" -eq 1 ]
 }
 
-@test "tools-packaging/build_linux_packages.sh includes conffiles, prerm, postrm, and %config(noreplace)" {
-  grep -Fq 'DEBIAN/conffiles' tools-packaging/build_linux_packages.sh
-  grep -Fq 'DEBIAN/prerm' tools-packaging/build_linux_packages.sh
-  grep -Fq 'DEBIAN/postrm' tools-packaging/build_linux_packages.sh
-  grep -Fq '%config(noreplace)' tools-packaging/build_linux_packages.sh
-  grep -Fq '%preun' tools-packaging/build_linux_packages.sh
-  grep -Fq '%postun' tools-packaging/build_linux_packages.sh
+@test "Launchpad-only Linux packaging policy prohibits local deb/rpm builders in repo and CI" {
+  [ ! -e tools-packaging/build_linux_packages.sh ]
+  [ ! -e deploy/Dockerfile.packager ]
+  ! grep -qE '^package-linux:' Makefile
+  ! grep -Fq 'build_linux_packages' Makefile
+  ! grep -Fq 'package-linux' .github/workflows/ci.yml
+  grep -Fq 'make build-agent build-relay' .github/workflows/ci.yml
 }
 
 @test "deploy/generate-pki.sh prints usage on --help and rejects invalid --days" {
@@ -245,15 +245,6 @@ EOF
 
   run sh tools-packaging/build_lynis_bundle.sh
   [ "$status" -ne 0 ]
-}
-
-@test "tools-packaging/build_linux_packages.sh prints usage and rejects invalid version" {
-  run bash tools-packaging/build_linux_packages.sh --help
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"Usage: build_linux_packages.sh"* ]]
-
-  run sh tools-packaging/build_linux_packages.sh --version "1.0;rm -rf /"
-  [ "$status" -eq 2 ]
 }
 
 @test "scripts/build.sh prints usage, validates version coherence, and rejects unknown flags" {
@@ -505,7 +496,6 @@ EOF
   exec_scripts=(
     agentless/collect_posix.sh
     tools-packaging/build_lynis_bundle.sh
-    tools-packaging/build_linux_packages.sh
     tools-packaging/build_sbom.sh
     server/docker-entrypoint.sh
     web/docker-entrypoint.sh
@@ -827,7 +817,6 @@ EOF
   grep -Fq 'res.headersSent' docker-compose.qa.yml
   grep -Fq "process.on('SIGTERM'" docker-compose.qa.yml
   grep -Fq '@sha256:' deploy/Dockerfile.make
-  grep -Fq '@sha256:' deploy/Dockerfile.packager
   grep -Fq 'db-migrate:' deploy/docker-compose.yml
   grep -Fq 'db-migrate:' deploy/docker-compose.integration.yml
   grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY' deploy/docker-compose.yml
@@ -924,47 +913,10 @@ EOF
   rm -rf "$tmpdir"
 }
 
-@test "tools-packaging/build_linux_packages.sh generated .deb prerm skips stop on upgrade, stops on remove, and ensures hostgrid group" {
-  tmpdir="$(mktemp -d /tmp/hostgrid-pkg-prerm.XXXXXX)"
-  mkdir -p "$tmpdir/bin" "$tmpdir/run-systemd"
-  sed -n '/^write_service_prerm()/,/^}/p' tools-packaging/build_linux_packages.sh > "$tmpdir/funcs.sh"
-  sed -n '/^write_relay_post_body()/,/^}/p' tools-packaging/build_linux_packages.sh >> "$tmpdir/funcs.sh"
-  sed -n '/^write_relay_postinst()/,/^}/p' tools-packaging/build_linux_packages.sh >> "$tmpdir/funcs.sh"
-
-  sh -c '. "$1"; write_service_prerm hostgrid-agent "$2"; write_relay_postinst "$3"' _ \
-    "$tmpdir/funcs.sh" "$tmpdir/prerm" "$tmpdir/postinst"
-  run sh -n "$tmpdir/prerm"
-  [ "$status" -eq 0 ]
-  run sh -n "$tmpdir/postinst"
-  [ "$status" -eq 0 ]
-
-  cat > "$tmpdir/bin/systemctl" <<EOF
-#!/bin/sh
-printf '%s\n' "\$*" >> "$tmpdir/systemctl.log"
-EOF
-  chmod 0755 "$tmpdir/bin/systemctl"
-
-  # .deb upgrade MUST NOT stop or disable the running service
-  run env HOSTGRID_SYSTEMD_RUN_DIR="$tmpdir/run-systemd" PATH="$tmpdir/bin:$PATH" \
-    sh "$tmpdir/prerm" upgrade 0.3.3
-  [ "$status" -eq 0 ]
-  [ ! -s "$tmpdir/systemctl.log" ]
-
-  # .deb remove MUST stop and disable the service
-  run env HOSTGRID_SYSTEMD_RUN_DIR="$tmpdir/run-systemd" PATH="$tmpdir/bin:$PATH" \
-    sh "$tmpdir/prerm" remove
-  [ "$status" -eq 0 ]
-  grep -Fq "stop hostgrid-agent.service" "$tmpdir/systemctl.log"
-  grep -Fq "disable hostgrid-agent.service" "$tmpdir/systemctl.log"
-
-  # Relay postinst and deploy/install-host.sh must create group hostgrid before chown
-  grep -Fq 'getent group hostgrid' "$tmpdir/postinst"
-  grep -Fq 'groupadd --system hostgrid' "$tmpdir/postinst"
-  grep -Fq 'useradd --system -g hostgrid' "$tmpdir/postinst"
+@test "deploy/install-host.sh ensures hostgrid group exists before useradd for relay installs" {
   grep -Fq 'getent group hostgrid' deploy/install-host.sh
   grep -Fq 'groupadd --system hostgrid' deploy/install-host.sh
   grep -Fq 'useradd --system -g hostgrid' deploy/install-host.sh
-  rm -rf "$tmpdir"
 }
 
 @test "deploy/generate-pki.sh generates valid mTLS PEM certificates and Ed25519 keys with strict 0700/0600 permissions" {
@@ -1032,7 +984,7 @@ EOF
 
 @test "tools-packaging/build_sbom.sh emits valid CycloneDX 1.5 JSON and verified SHA256SUMS" {
   tmpdir="$(mktemp -d /tmp/hostgrid-sbom-real.XXXXXX)"
-  run sh tools-packaging/build_sbom.sh --version 0.3.2 --out-dir "$tmpdir/sbom"
+  run sh tools-packaging/build_sbom.sh --version 0.3.3 --out-dir "$tmpdir/sbom"
   [ "$status" -eq 0 ]
   [ -f "$tmpdir/sbom/hostgrid-sbom.cdx.json" ]
   [ -f "$tmpdir/sbom/SHA256SUMS" ]
@@ -1511,13 +1463,11 @@ EOF
   for ref_file in \
     relay/Dockerfile \
     deploy/Dockerfile.make \
-    deploy/Dockerfile.packager \
     scripts/integration-e2e.sh \
     scripts/limpieza.sh; do
     grep -Fq "$canonical_alpine" "$ref_file"
   done
   grep -Fq 'apk upgrade --no-cache' deploy/Dockerfile.make
-  grep -Fq 'apk upgrade --no-cache' deploy/Dockerfile.packager
 
   # M-03: logrotate uses daily + maxsize 10M + copytruncate without contradictory size/create
   grep -Eq '^[[:space:]]*daily$' deploy/logrotate/hostgrid-agent
@@ -1906,95 +1856,6 @@ EOF
   rm -rf "$tmpdir"
 }
 
-@test "tools-packaging/build_linux_packages.sh fails closed on missing binaries and emits BusyBox/Debian-safe staged scriptlets under bash kcov" {
-  tmpdir="$(mktemp -d /tmp/hostgrid-pkg-e2e.XXXXXX)"
-  mkdir -p "$tmpdir/empty-dist" "$tmpdir/dist/agent" "$tmpdir/dist/relay" "$tmpdir/out" "$tmpdir/bin" "$tmpdir/captured"
-
-  # Fail closed when agent binary is missing
-  run env HOSTGRID_PKG_DIST_DIR="$tmpdir/empty-dist" bash tools-packaging/build_linux_packages.sh --version 0.3.2 --out-dir "$tmpdir/out"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Missing agent binary"* ]]
-
-  # Stub dpkg-deb, rpmbuild, and rpm capturing staged Debian scriptlets and RPM spec
-  cat > "$tmpdir/bin/dpkg-deb" <<'EOF'
-#!/bin/sh
-set -eu
-for a in "$@"; do
-  if [ "$a" = "--build" ]; then
-    stage=""
-    out=""
-    prev=""
-    for x in "$@"; do
-      if [ "$prev" = "--build" ]; then stage="$x"; elif [ -n "$stage" ] && [ -z "$out" ]; then out="$x"; fi
-      prev="$x"
-    done
-    pkg="$(awk '/^Package:/{print $2; exit}' "$stage/DEBIAN/control")"
-    cp "$stage/DEBIAN/prerm" "$CAPTURED_DIR/${pkg}.prerm"
-    cp "$stage/DEBIAN/postinst" "$CAPTURED_DIR/${pkg}.postinst"
-    printf 'DEB-MOCK' > "$out"
-    exit 0
-  fi
-done
-exit 0
-EOF
-  cat > "$tmpdir/bin/rpmbuild" <<'EOF'
-#!/bin/sh
-set -eu
-arch=""
-topdir=""
-spec=""
-prev=""
-for a in "$@"; do
-  if [ "$prev" = "--target" ]; then arch="${a%-linux}"; fi
-  if [ "$prev" = "--define" ]; then
-    case "$a" in "_topdir "*) topdir="${a#_topdir }" ;; esac
-  fi
-  spec="$a"
-  prev="$a"
-done
-name="$(awk '/^Name:/{print $2; exit}' "$spec")"
-ver="$(awk '/^Version:/{print $2; exit}' "$spec")"
-cp "$spec" "$CAPTURED_DIR/${name}.spec"
-mkdir -p "$topdir/RPMS/$arch"
-printf 'RPM-MOCK' > "$topdir/RPMS/$arch/${name}-${ver}-1.${arch}.rpm"
-exit 0
-EOF
-  printf '#!/bin/sh\nexit 0\n' > "$tmpdir/bin/rpm"
-  chmod 0755 "$tmpdir/bin/dpkg-deb" "$tmpdir/bin/rpmbuild" "$tmpdir/bin/rpm"
-
-  for arch in amd64 arm64 386; do
-    printf '#!/bin/sh\nexit 0\n' > "$tmpdir/dist/agent/hostgrid-agent-linux-$arch"
-    chmod 0755 "$tmpdir/dist/agent/hostgrid-agent-linux-$arch"
-  done
-
-  # Fail closed when relay binary is missing
-  run env CAPTURED_DIR="$tmpdir/captured" HOSTGRID_PKG_DIST_DIR="$tmpdir/dist" PATH="$tmpdir/bin:$PATH" bash tools-packaging/build_linux_packages.sh --version 0.3.2 --out-dir "$tmpdir/out"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Missing relay binary"* ]]
-
-  for arch in amd64 arm64; do
-    printf '#!/bin/sh\nexit 0\n' > "$tmpdir/dist/relay/hostgrid-relay-linux-$arch"
-    chmod 0755 "$tmpdir/dist/relay/hostgrid-relay-linux-$arch"
-  done
-
-  # Full packaging run under bash (kcov-traced)
-  run env CAPTURED_DIR="$tmpdir/captured" HOSTGRID_PKG_DIST_DIR="$tmpdir/dist" PATH="$tmpdir/bin:$PATH" bash tools-packaging/build_linux_packages.sh --version 0.3.2 --out-dir "$tmpdir/out"
-  [ "$status" -eq 0 ]
-  [ -f "$tmpdir/out/SHA256SUMS" ]
-  [ -f "$tmpdir/captured/hostgrid-relay.postinst" ]
-  [ -f "$tmpdir/captured/hostgrid-agent.prerm" ]
-  [ -f "$tmpdir/captured/hostgrid-relay.spec" ]
-
-  run sh -n "$tmpdir/captured/hostgrid-relay.postinst"
-  [ "$status" -eq 0 ]
-  grep -Fq 'addgroup -S hostgrid' "$tmpdir/captured/hostgrid-relay.postinst"
-  grep -Fq 'adduser -S -G hostgrid -H -D -s /sbin/nologin hostgrid' "$tmpdir/captured/hostgrid-relay.postinst"
-  grep -Fq 'addgroup -S hostgrid' "$tmpdir/captured/hostgrid-relay.spec"
-  grep -Fq 'adduser -S -G hostgrid -H -D -s /sbin/nologin hostgrid' "$tmpdir/captured/hostgrid-relay.spec"
-
-  rm -rf "$tmpdir"
-}
-
 @test "scripts/verificar-secretos.sh blocks synthetic secrets, honors secret-scan-ignore, blocks path traversal, and drops caps" {
   repo_root="$(pwd -P)"
   tmpdir="$(mktemp -d /tmp/hostgrid-sec-adv.XXXXXX)"
@@ -2183,29 +2044,6 @@ EOF
   [ "$status" -eq 0 ]
   [ "$(stat -c '%a' "$tmpdir/stage-fallback/etc/hostgrid")" = "750" ]
   [ "$(stat -c '%a' "$tmpdir/stage-fallback/opt/hostgrid/tools")" = "700" ]
-
-  # 5. Staged tools-packaging/build_linux_packages.sh agent postinst + RPM %post parity
-  sed -n '/^write_agent_post_body()/,/^}/p' tools-packaging/build_linux_packages.sh > "$tmpdir/agent-fn.sh"
-  sed -n '/^write_agent_postinst()/,/^}/p' tools-packaging/build_linux_packages.sh >> "$tmpdir/agent-fn.sh"
-  sh -c '. "$1"; write_agent_postinst "$2"' _ "$tmpdir/agent-fn.sh" "$tmpdir/agent.postinst"
-  run sh -n "$tmpdir/agent.postinst"
-  [ "$status" -eq 0 ]
-  grep -Fq 'post_block=$(write_agent_post_body)' tools-packaging/build_linux_packages.sh
-  ! grep -Fq 'chmod 0700 /etc/hostgrid /opt/hostgrid/tools' tools-packaging/build_linux_packages.sh
-
-  run env PATH="$tmpdir/bin-with-grp" HOSTGRID_GROUP_FILE="$tmpdir/group-present" \
-    HOSTGRID_ETC_DIR="$tmpdir/pkg-etc-present" HOSTGRID_TOOLS_DIR="$tmpdir/pkg-tools-present" \
-    /bin/sh "$tmpdir/agent.postinst"
-  [ "$status" -eq 0 ]
-  [ "$(stat -c '%a' "$tmpdir/pkg-etc-present")" = "750" ]
-  [ "$(stat -c '%a' "$tmpdir/pkg-tools-present")" = "700" ]
-
-  run env PATH="$tmpdir/bin-no-grp" HOSTGRID_GROUP_FILE="$tmpdir/group-absent" \
-    HOSTGRID_ETC_DIR="$tmpdir/pkg-etc-absent" HOSTGRID_TOOLS_DIR="$tmpdir/pkg-tools-absent" \
-    /bin/sh "$tmpdir/agent.postinst"
-  [ "$status" -eq 0 ]
-  [ "$(stat -c '%a' "$tmpdir/pkg-etc-absent")" = "700" ]
-  [ "$(stat -c '%a' "$tmpdir/pkg-tools-absent")" = "700" ]
 
   rm -rf "$tmpdir"
 }

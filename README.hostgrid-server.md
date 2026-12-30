@@ -6,7 +6,7 @@ Centralized control plane for **HostGrid** built with Python 3.12 (FastAPI + asy
 - **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
 - **Runtime user:** non-root `hostgrid` (`UID 10001:10001`)
 - **Exposed ports:** `8000` (HTTP behind TLS proxy) / `8443` (native TLS 1.3 or mTLS)
-- **Available tags:** `0.3.2`, `0.3.1`, `0.3.0`, `0.2.0`, `latest`
+- **Available tags:** `0.3.3`, `0.3.2`, `0.3.1`, `0.3.0`, `0.2.0`, `latest`
 
 ---
 
@@ -43,7 +43,7 @@ services:
       retries: 5
 
   db-migrate:
-    image: sinfallas/hostgrid-server:0.3.2
+    image: sinfallas/hostgrid-server:0.3.3
     restart: "no"
     user: "10001:10001"
     read_only: true
@@ -69,7 +69,7 @@ services:
       - hostgrid_internal
 
   server:
-    image: sinfallas/hostgrid-server:0.3.2
+    image: sinfallas/hostgrid-server:0.3.3
     restart: unless-stopped
     read_only: true
     tmpfs:

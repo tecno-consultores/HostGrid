@@ -92,7 +92,7 @@ describe("Layout", () => {
     );
 
     expect(await screen.findByText("op_user")).toBeInTheDocument();
-    expect(screen.getByText("v0.3.2")).toBeInTheDocument();
+    expect(screen.getByText("v0.3.3")).toBeInTheDocument();
     expect(document.querySelectorAll("dialog h1")).toHaveLength(0);
     expect(document.querySelectorAll("dialog h2")).toHaveLength(2);
     expect(screen.getByRole("link", { name: /Saltar al contenido principal/i })).toHaveAttribute(

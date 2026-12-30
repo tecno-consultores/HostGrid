@@ -11,7 +11,7 @@ RUN npm run build
 FROM nginx:1.30-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce AS runtime
 
 ARG BUILD_DATE="unknown"
-ARG VERSION="0.3.2"
+ARG VERSION="0.3.3"
 LABEL org.opencontainers.image.title="HostGrid Operations Console" \
       org.opencontainers.image.description="WCAG 2.2 AA React/TS operations dashboard over hardened OSHP Nginx proxy." \
       org.opencontainers.image.source="https://github.com/tecno-consultores/HostGrid" \

@@ -20,7 +20,7 @@ RUN uv sync --frozen --no-dev --no-editable --no-cache
 FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc AS runtime
 
 ARG BUILD_DATE="unknown"
-ARG VERSION="0.3.2"
+ARG VERSION="0.3.3"
 LABEL org.opencontainers.image.title="HostGrid Server (Control Plane)" \
       org.opencontainers.image.description="Offline-first Linux security control plane: distro-aware CVEs, drift, WORM audit & governed patching API." \
       org.opencontainers.image.source="https://github.com/tecno-consultores/HostGrid" \

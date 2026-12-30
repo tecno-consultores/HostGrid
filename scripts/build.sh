@@ -18,7 +18,7 @@ cd "${REPO_ROOT}" || exit 1
 DOCKER_NAMESPACE="${DOCKER_NAMESPACE:-sinfallas}"
 PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"
 VERSION="$(awk -F'"' '/^version =/{print $2; exit}' "${REPO_ROOT}/server/pyproject.toml")"
-VERSION="${VERSION:-0.3.2}"
+VERSION="${VERSION:-0.3.3}"
 BINFMT_IMAGE="${BINFMT_IMAGE:-tonistiigi/binfmt:qemu-v9.2.2@sha256:1b804311fe87047a4c96d38b4b3ef6f62fca8cd125265917a9e3dc3c996c39e6}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb}"
 BUILDER_NAME="hostgrid-builder"
