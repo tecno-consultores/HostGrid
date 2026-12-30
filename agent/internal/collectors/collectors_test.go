@@ -25,11 +25,27 @@ Status: deinstall ok config-files
 Architecture: amd64
 Version: 1.2.3-1
 
+Package: half-installed-pkg
+Status: install ok half-installed
+Architecture: amd64
+Version: 2.0.0-1
+
+Package: purged-pkg
+Status: purge ok not-installed
+Architecture: amd64
+Version: 0.9.0-1
+
 Package: libssl1.0.0
 Status: install ok installed
 Architecture: amd64
 Source: openssl
 Version: 1.0.1t-1+deb8u12
+
+Package: linux-image-6.1.0-26-amd64
+Status: hold ok installed
+Architecture: amd64
+Source: linux-signed-amd64 (6.1.106+1)
+Version: 6.1.106-3
 `
 
 func TestParseDpkgStatusRealFixture(t *testing.T) {
@@ -37,14 +53,17 @@ func TestParseDpkgStatusRealFixture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseDpkgStatus error: %v", err)
 	}
-	if len(pkgs) != 2 {
-		t.Fatalf("expected 2 installed packages (excluding deinstalled), got %d", len(pkgs))
+	if len(pkgs) != 3 {
+		t.Fatalf("expected 3 installed packages (including held, excluding deinstalled/half-installed/purged), got %d: %+v", len(pkgs), pkgs)
 	}
 	if pkgs[0].Name != "openssh-server" || pkgs[0].Epoch != "1" || pkgs[0].Version != "8.9p1-3ubuntu0.6" || pkgs[0].SourcePackage != "openssh" {
 		t.Fatalf("unexpected first package: %+v", pkgs[0])
 	}
 	if pkgs[1].Name != "libssl1.0.0" || pkgs[1].Epoch != "" || pkgs[1].SourcePackage != "openssl" {
 		t.Fatalf("unexpected second package: %+v", pkgs[1])
+	}
+	if pkgs[2].Name != "linux-image-6.1.0-26-amd64" || pkgs[2].SourcePackage != "linux-signed-amd64" || pkgs[2].Version != "6.1.106-3" {
+		t.Fatalf("expected apt-mark hold package to be included, got: %+v", pkgs[2])
 	}
 }
 

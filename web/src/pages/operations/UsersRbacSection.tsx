@@ -306,7 +306,7 @@ export function UsersRbacSection({
                   }}
                   onChange={(e) => setNewUsername(e.target.value)}
                   placeholder="sec_approver"
-                  className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+                  className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-400"
                 />
                 {usernameInvalid && (
                   <p id="new-user-username-err" className="mt-1 text-[11px] text-red-300">
@@ -339,7 +339,7 @@ export function UsersRbacSection({
                   }}
                   onChange={(e) => setNewEmail(e.target.value)}
                   placeholder="approver@corp.internal"
-                  className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500"
+                  className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-400"
                 />
                 {emailInvalid && (
                   <p id="new-user-email-err" className="mt-1 text-[11px] text-red-300">

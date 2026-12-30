@@ -97,6 +97,20 @@ def _rotate_webhook_envelope(vault: VaultCryptoEnvelope, hook: AlertWebhook) -> 
     return 1, 0
 
 
+async def _load_users_for_rotation(session: AsyncSession) -> list[User]:
+    stmt = select(User).order_by(User.id)
+    if session.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update(key_share=True)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def _load_webhooks_for_rotation(session: AsyncSession) -> list[AlertWebhook]:
+    stmt = select(AlertWebhook).order_by(AlertWebhook.id)
+    if session.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update(key_share=True)
+    return list((await session.execute(stmt)).scalars().all())
+
+
 async def rotate_vault_secrets(
     session: AsyncSession,
     *,
@@ -107,6 +121,8 @@ async def rotate_vault_secrets(
     """Re-encrypt stale Vault ciphertexts onto the active key identifier (admin + Step-Up)."""
     require_roles(actor, ADMIN_ONLY)
     vault = VaultCryptoEnvelope.from_settings(settings)
+    users = await _load_users_for_rotation(session)
+    webhooks = await _load_webhooks_for_rotation(session)
     await require_step_up_mfa(
         session,
         actor=actor,
@@ -116,8 +132,6 @@ async def rotate_vault_secrets(
         resource_type="vault",
         resource_id=vault.active_kid,
     )
-    users = list((await session.execute(select(User))).scalars().all())
-    webhooks = list((await session.execute(select(AlertWebhook))).scalars().all())
     rotated_total = 0
     current_total = 0
     for user in users:

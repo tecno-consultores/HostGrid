@@ -1022,7 +1022,7 @@ gate_10_doc_and_test_sync() {
   local test_file_re='(\.(unit|spec|test|e2e)\.(py|ts|tsx|js|jsx)|(^|/)test_[^/]+\.py|[^/]+_test\.(py|go|dart)|[^/]+Test\.(php|java)|[^/]+Tests?\.cs|(^|/)tests?/[^/]+\.rs|\.feature(\.example)?|\.bats)$'
   raw_code_candidates=$(printf '%s\n' "${all_changed}" | grep -E '^((server|web|agent|relay|agentless|deploy|tools-packaging|fastapi|vue3|node-backend|python|react-frontend|bash-scripts|php|mcp-server|mobile-appium|ai-evals|vibe-rescue|dotnet|java|go|flutter|rust|hooks|catalogs|architecture|backend|frontend|scripts|src|app|apps|packages|lib)/|\.agents/(scripts|schemas|skills|rules)/|\.claude-plugin/|((.*/)?Makefile(\.example)?)$|\.github/(workflows|actions)/|(manifest\.json|llms\.txt|server\.json|docker-compose\.qa\.yml|pytest\.ini|\.trivy\.yaml|\.gitignore|\.dockerignore|\.env\.example|lefthook\.yml|instalar-hooks\.sh)$)' | grep -vE '(^|/)graphify-out/' || true)
   code_changes=$(printf '%s\n' "${raw_code_candidates}" | grep -vE "${test_file_re}" | awk '/^$/ {next} /^\.agents\/(skills|rules)\// {print; next} /\.md$/ {next} {print}' || true)
-  exec_src_changes=$(printf '%s\n' "${code_changes}" | grep -E '^((server|web|agent|relay|agentless|deploy|tools-packaging|fastapi|vue3|node-backend|python|react-frontend|php|mcp-server|mobile-appium|dotnet|java|go|flutter|rust|backend|frontend)/(src|app|cmd|internal)/|server/|web/src/|agent/|relay/|agentless/|dotnet/|java/|go/|flutter/lib/|rust/src/|hooks/|src/|app/|apps/|packages/|lib/|bash-scripts/|vibe-rescue/|ai-evals/|scripts/|\.agents/scripts/|instalar-hooks\.sh$)' || true)
+  exec_src_changes=$(printf '%s\n' "${code_changes}" | grep -E '^((server|web|agent|relay|agentless|deploy|tools-packaging|fastapi|vue3|node-backend|python|react-frontend|php|mcp-server|mobile-appium|dotnet|java|go|flutter|rust|backend|frontend)/(src|app|cmd|internal)/|server/|web/src/|agent/|relay/|agentless/|deploy/|tools-packaging/|web/docker-entrypoint\.sh$|dotnet/|java/|go/|flutter/lib/|rust/src/|hooks/|src/|app/|apps/|packages/|lib/|bash-scripts/|vibe-rescue/|ai-evals/|scripts/|\.agents/scripts/|instalar-hooks\.sh$)' || true)
   test_sync_changes=$(printf '%s\n' "${code_changes}" | grep -E '^(\.agents/(schemas|skills|rules)/|\.claude-plugin/|\.github/(workflows|actions)/|(catalogs|architecture)/|(manifest\.json|llms\.txt|server\.json|Makefile|lefthook\.yml)$)' || true)
   doc_changes=$(printf '%s\n' "${all_changed}" | grep -E '(\.md$|^docs/)' | grep -vE '^\.agents/(skills|rules)/' || true)
 
@@ -1189,6 +1189,9 @@ gate_07_orm_and_migrations() {
     if [ "${mig_rc}" -ne 0 ] && [ "${mig_rc}" -ne 20 ]; then
       return "${mig_rc}"
     fi
+  fi
+  if [ "${orm_rc}" -eq 0 ] && [ "${mig_rc}" -eq 20 ]; then
+    echo "✔ [Gate 7] Paridad ORM/Alembic verificada (sin migraciones SQL/Alembic modificadas en alcance)."
   fi
   if [ "${orm_rc}" -eq 0 ] || [ "${mig_rc}" -eq 0 ]; then
     return 0

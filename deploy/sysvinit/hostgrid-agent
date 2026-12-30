@@ -69,6 +69,8 @@ do_start() {
     fi
     rm -f "$PIDFILE"
     umask 0077
+    : > "$PIDFILE"
+    chmod 0600 "$PIDFILE"
     set -f
     # shellcheck disable=SC2086
     set -- $HOSTGRID_AGENT_EXTRA_ARGS
@@ -77,13 +79,19 @@ do_start() {
         log_pipe="${PIDFILE}.pipe"
         rm -f "$log_pipe"
         mkfifo -m 0600 "$log_pipe"
+        chmod 0600 "$log_pipe"
         nohup logger -t "$NAME" -p daemon.info < "$log_pipe" >/dev/null 2>&1 &
+        umask 0022
         nohup "$DAEMON" run --config "$CONFIG" "$@" >"$log_pipe" 2>&1 &
         daemon_pid=$!
     else
+        : >> "$LOGFILE"
+        chmod 0600 "$LOGFILE"
+        umask 0022
         nohup "$DAEMON" run --config "$CONFIG" "$@" >>"$LOGFILE" 2>&1 &
         daemon_pid=$!
     fi
+    umask 0077
     printf '%s\n' "$daemon_pid" > "$PIDFILE"
     printf 'Started %s (pid %s).\n' "$NAME" "$daemon_pid"
 }

@@ -73,4 +73,24 @@ func TestCollectSBOMApkFallbackAndEdgeCases(t *testing.T) {
 	if dpkgPkgs[0].Epoch != "1" || dpkgPkgs[0].SourcePackage != "openssh" || dpkgPkgs[0].Version != "9.2p1-2+deb12u3" {
 		t.Fatalf("unexpected parsed dpkg item: %+v", dpkgPkgs[0])
 	}
+
+	// 4. isDpkgInstalledStatus accepts install/hold ok installed and rejects non-installed/malformed states
+	for _, tc := range []struct {
+		status string
+		want   bool
+	}{
+		{"install ok installed", true},
+		{"hold ok installed", true},
+		{"deinstall ok config-files", false},
+		{"purge ok not-installed", false},
+		{"install ok half-installed", false},
+		{"install ok unpacked", false},
+		{"installed", false},
+		{"install ok installed extra", false},
+		{"", false},
+	} {
+		if got := isDpkgInstalledStatus(tc.status); got != tc.want {
+			t.Fatalf("isDpkgInstalledStatus(%q) = %v, want %v", tc.status, got, tc.want)
+		}
+	}
 }

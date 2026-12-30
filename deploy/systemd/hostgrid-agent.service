@@ -12,12 +12,15 @@ EnvironmentFile=-/etc/default/hostgrid-agent
 ExecStart=/usr/local/bin/hostgrid-agent run --config /etc/hostgrid/agent.json $HOSTGRID_AGENT_EXTRA_ARGS
 Restart=on-failure
 RestartSec=15s
-UMask=0077
+# UMask=0022 (sin RestrictSUIDSGID ni ProtectKernelModules) es obligatorio para que
+# el parcheo gobernado (--allow-mutation=true) y los rollbacks de Safe Mode puedan
+# instalar binarios SUID/SGID, paquetes de kernel/módulos y archivos compartidos en
+# postinst sin fallar con EPERM ni romper permisos 0644/0755; el agente Go aplica
+# permisos 0600/0700 explícitos sobre sus propios secretos y estado interno.
+UMask=0022
 ProtectHome=true
 PrivateTmp=true
-ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictSUIDSGID=true
 LockPersonality=true
 SyslogIdentifier=hostgrid-agent
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

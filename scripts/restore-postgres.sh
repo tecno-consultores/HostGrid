@@ -48,6 +48,13 @@ validate_pg_role() {
     esac
 }
 
+is_non_neg_int() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 require_opt_arg() {
     if [ "$1" -lt 2 ] || [ -z "${3:-}" ]; then
         printf 'Error: missing value for %s.\n' "$2" >&2
@@ -127,28 +134,29 @@ if [ "$SKIP_CHECKSUM" -eq 0 ]; then
         "$PG_IMAGE" sh -c 'cd /backup && sha256sum -c "$1.sha256"' _ "$DUMP_NAME"
 fi
 
-# Re-apply REQ-002 least-privilege grants for runtime role (if present) and verify WORM hash chain atomically.
-WORM_VERIFY_SQL="DO \$\$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_DB_USER}') THEN"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', '${APP_DB_USER}');"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', '${APP_DB_USER}');"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', '${APP_DB_USER}');"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', '${APP_DB_USER}');"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} IF to_regclass('public.audit_logs') IS NOT NULL THEN"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs FROM %I', '${APP_DB_USER}');"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('GRANT SELECT, INSERT ON TABLE audit_logs TO %I', '${APP_DB_USER}');"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} END IF;"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} IF to_regclass('public.alembic_version') IS NOT NULL THEN"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE alembic_version FROM %I', '${APP_DB_USER}');"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} END IF;"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} END IF; END \$\$;"
-WORM_VERIFY_SQL="${WORM_VERIFY_SQL} WITH ordered AS (SELECT seq_num, prev_record_hash, record_hash, LAG(record_hash, 1, repeat('0', 64)) OVER (ORDER BY seq_num) AS expected_prev, ROW_NUMBER() OVER (ORDER BY seq_num) AS expected_seq FROM audit_logs)"
+# Re-apply REQ-002 least-privilege grants for runtime role (if present) separately from WORM SELECT.
+ROLE_GRANTS_SQL="DO \$\$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_DB_USER}') THEN"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', '${APP_DB_USER}');"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', '${APP_DB_USER}');"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I', '${APP_DB_USER}');"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', '${APP_DB_USER}');"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} IF to_regclass('public.audit_logs') IS NOT NULL THEN"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_logs FROM %I', '${APP_DB_USER}');"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} EXECUTE format('GRANT SELECT, INSERT ON TABLE audit_logs TO %I', '${APP_DB_USER}');"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} END IF;"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} IF to_regclass('public.alembic_version') IS NOT NULL THEN"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE alembic_version FROM %I', '${APP_DB_USER}');"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} END IF;"
+ROLE_GRANTS_SQL="${ROLE_GRANTS_SQL} END IF; END \$\$;"
+
+WORM_VERIFY_SQL="WITH ordered AS (SELECT seq_num, prev_record_hash, record_hash, LAG(record_hash, 1, repeat('0', 64)) OVER (ORDER BY seq_num) AS expected_prev, ROW_NUMBER() OVER (ORDER BY seq_num) AS expected_seq FROM audit_logs)"
 WORM_VERIFY_SQL="${WORM_VERIFY_SQL} SELECT count(*) || '|' || COALESCE(SUM(CASE WHEN seq_num <> expected_seq OR prev_record_hash <> expected_prev OR record_hash !~ '^[0-9a-f]{64}$' THEN 1 ELSE 0 END), 0) FROM ordered;"
 
-run_pg_worm_query() {
+run_pg_url_psql() {
     if [ -n "$DOCKER_NETWORK" ]; then
-        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true --network "$DOCKER_NETWORK" -u "$(id -u):$(id -g)" -e PG_URL "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL"
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true --network "$DOCKER_NETWORK" -u "$(id -u):$(id -g)" -e PG_URL "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 "$@"' _ "$@"
     else
-        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e PG_URL "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 -tAc "$1"' _ "$WORM_VERIFY_SQL"
+        PG_URL="$PG_URL" docker run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=1g --pids-limit=256 --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e PG_URL "$PG_IMAGE" sh -c 'exec psql "$PG_URL" -v ON_ERROR_STOP=1 "$@"' _ "$@"
     fi
 }
 
@@ -168,21 +176,28 @@ if [ -n "$PG_URL" ]; then
             -v "$DUMP_DIR:/backup:ro" \
             "$PG_IMAGE" sh -c 'exec pg_restore --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl -d "$PG_URL" "/backup/$1"' _ "$DUMP_NAME"
     fi
-    WORM_STATUS=$(run_pg_worm_query)
+    run_pg_url_psql -q -c "$ROLE_GRANTS_SQL" >/dev/null
+    WORM_STATUS=$(run_pg_url_psql -qtAc "$WORM_VERIFY_SQL")
 else
     validate_ident "$PG_CONTAINER" "container"
     validate_ident "$PG_USER" "user"
     validate_ident "$PG_DB" "db"
     docker exec -i "$PG_CONTAINER" pg_restore -U "$PG_USER" -d "$PG_DB" --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl < "$DUMP_FILE"
-    WORM_STATUS=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -tAc "$WORM_VERIFY_SQL")
+    docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -q -c "$ROLE_GRANTS_SQL" >/dev/null
+    WORM_STATUS=$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -qtAc "$WORM_VERIFY_SQL")
 fi
 
-WORM_COUNT=$(printf '%s' "$WORM_STATUS" | cut -d'|' -f1 | tr -d '[:space:]')
-WORM_BROKEN=$(printf '%s' "$WORM_STATUS" | cut -d'|' -f2 | tr -d '[:space:]')
+WORM_COUNT=$(printf '%s\n' "$WORM_STATUS" | cut -s -d'|' -f1 | tr -d ' \t\r')
+WORM_BROKEN=$(printf '%s\n' "$WORM_STATUS" | cut -s -d'|' -f2 | tr -d ' \t\r')
 
-if [ "${WORM_BROKEN:-1}" != "0" ]; then
-    printf 'Error: WORM audit_logs hash-chain verification failed (%s broken links out of %s records).\n' "${WORM_BROKEN:-unknown}" "${WORM_COUNT:-0}" >&2
+if ! is_non_neg_int "$WORM_COUNT" || ! is_non_neg_int "$WORM_BROKEN"; then
+    printf 'Error: WORM audit_logs verification returned invalid output (%s).\n' "${WORM_STATUS:-empty}" >&2
     exit 1
 fi
 
-printf 'Restore PostgreSQL 17 completado (registros WORM audit_logs=%s, enlaces rotos=0)\n' "${WORM_COUNT:-0}"
+if [ "$WORM_BROKEN" != "0" ]; then
+    printf 'Error: WORM audit_logs hash-chain verification failed (%s broken links out of %s records).\n' "$WORM_BROKEN" "$WORM_COUNT" >&2
+    exit 1
+fi
+
+printf 'Restore PostgreSQL 17 completado (registros WORM audit_logs=%s, enlaces rotos=0)\n' "$WORM_COUNT"

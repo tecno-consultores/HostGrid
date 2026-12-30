@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -10,7 +11,7 @@ import secrets
 import tarfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -22,7 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from alembic import command
 from app.core.config import Settings
-from app.core.security import hash_password, sha256_hex, utc_now
+from app.core.security import create_access_token, hash_password, sha256_hex, utc_now
+from app.core.totp import compute_totp_code, generate_totp_secret
 from app.core.vault import VaultCryptoEnvelope
 from app.db.base import create_engine_and_sessionmaker
 from app.db.models import (
@@ -43,6 +45,7 @@ from app.services.alerts_service import (
 )
 from app.services.eol.detector import seed_eol_catalog
 from app.services.jobs_service import JOB_TYPE_RETENTION_PRUNE, _claim_next_job
+from app.services.mfa_service import MFA_VAULT_PURPOSE
 from app.services.rate_limit_store import PostgresRateLimiter, prune_stale_rate_limit_hits
 from app.services.worm import append_audit_log, verify_audit_chain
 from tests.conftest import FIXTURES_DIR, login_as
@@ -1454,3 +1457,234 @@ def test_postgres_concurrent_login_and_worm_mutations_zero_deadlocks(
     monkeypatch.setenv("DATABASE_URL", pg_url)
     command.upgrade(_alembic_config(), "head")
     asyncio.run(_verify_pg_concurrent_login_and_worm_mutations(pg_url, tmp_path))
+
+
+async def _seed_pg_vault_rotation_state(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    vault_k1: VaultCryptoEnvelope,
+    admin_pw: str,
+    target_pw: str,
+) -> tuple[UUID, str]:
+    admin_totp = generate_totp_secret()
+    target_totp = generate_totp_secret()
+    admin_id = uuid4()
+    target_id = uuid4()
+    webhook_id = uuid4()
+    async with session_factory() as session:
+        session.add_all(
+            [
+                User(
+                    id=admin_id,
+                    username="pg_vault_admin",
+                    email="pg-vault-admin@hostgrid.local",
+                    password_hash=hash_password(admin_pw),
+                    role="admin",
+                    is_active=True,
+                    mfa_enabled=True,
+                    mfa_secret_encrypted=vault_k1.encrypt(
+                        admin_totp.encode("ascii"),
+                        scope=str(admin_id),
+                        purpose=MFA_VAULT_PURPOSE,
+                    ),
+                ),
+                User(
+                    id=target_id,
+                    username="pg_vault_target",
+                    email="pg-vault-target@hostgrid.local",
+                    password_hash=hash_password(target_pw),
+                    role="operator",
+                    is_active=True,
+                    mfa_enabled=True,
+                    mfa_secret_encrypted=vault_k1.encrypt(
+                        target_totp.encode("ascii"),
+                        scope=str(target_id),
+                        purpose=MFA_VAULT_PURPOSE,
+                    ),
+                ),
+            ]
+        )
+        await session.flush()
+        session.add(
+            AlertWebhook(
+                id=webhook_id,
+                name="PG Vault Rotation Hook",
+                target_url="https://alerts.example.com/pg-rot",
+                secret_encrypted=vault_k1.encrypt(
+                    f"placeholder-wh-{secrets.token_hex(12)}".encode("ascii"),
+                    scope=str(webhook_id),
+                    purpose=ALERT_WEBHOOK_VAULT_PURPOSE,
+                ),
+                events_json=["ops.test"],
+                is_active=True,
+                created_by=admin_id,
+            )
+        )
+        await session.commit()
+    return admin_id, admin_totp
+
+
+async def _verify_pg_vault_rotation_concurrent_with_login(pg_url: str, tmp_path: Path) -> None:
+    k1 = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+    k2 = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+    jwt_secret = secrets.token_hex(32)
+    admin_pw = f"VaultRotAdmin-{secrets.token_hex(8)}!1"
+    target_pw = f"VaultRotTarget-{secrets.token_hex(8)}!1"
+
+    settings_k1 = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=jwt_secret,
+        DATABASE_URL=pg_url,
+        HOSTGRID_VAULT_ACTIVE_KID="k1",
+        HOSTGRID_VAULT_KEYRING_JSON=json.dumps({"k1": k1}),
+    )
+    settings_k2 = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=jwt_secret,
+        HOSTGRID_AUDIT_HMAC_KEY=secrets.token_hex(24),
+        HOSTGRID_AUTH_RATE_LIMIT_PER_MIN=200,
+        DATABASE_URL=pg_url,
+        HOSTGRID_BUNDLES_DIR=str(tmp_path / "vr_bundles"),
+        HOSTGRID_CVE_CACHE_DIR=str(tmp_path / "vr_cve"),
+        HOSTGRID_VAULT_ACTIVE_KID="k2",
+        HOSTGRID_VAULT_KEYRING_JSON=json.dumps({"k1": k1, "k2": k2}),
+    )
+    vault_k1 = VaultCryptoEnvelope.from_settings(settings_k1)
+    vault_k2 = VaultCryptoEnvelope.from_settings(settings_k2)
+
+    app = create_app(settings_k2)
+    try:
+        await _truncate_all_tables(app.state.engine)
+        admin_id, admin_totp = await _seed_pg_vault_rotation_state(
+            app.state.session_factory,
+            vault_k1=vault_k1,
+            admin_pw=admin_pw,
+            target_pw=target_pw,
+        )
+        admin_tok, _ = create_access_token(
+            user_id=admin_id,
+            username="pg_vault_admin",
+            role="admin",
+            secret=jwt_secret,  # secret-scan-ignore
+            expire_minutes=15,
+            token_version=1,
+        )
+        step_up = compute_totp_code(admin_totp)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://pgvr") as client:
+            rot_resp, login1, login2 = await asyncio.gather(
+                client.post(
+                    "/api/v1/vault/rotate-secrets",
+                    headers={
+                        "Authorization": f"Bearer {admin_tok}",
+                        "X-HostGrid-StepUp-Code": step_up,
+                    },
+                ),
+                client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "pg_vault_target", "password": target_pw},
+                ),
+                client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "pg_vault_target", "password": target_pw},
+                ),
+            )
+            assert rot_resp.status_code == 200, rot_resp.text
+            assert rot_resp.json()["rotated_count"] == 3
+            assert login1.status_code == 200, login1.text
+            assert login2.status_code == 200, login2.text
+
+            worm = await client.get(
+                "/api/v1/audit/verify",
+                headers={"Authorization": f"Bearer {admin_tok}"},
+            )
+            assert worm.status_code == 200 and worm.json()["valid"] is True
+
+        async with app.state.session_factory() as session:
+            target_row = (
+                await session.execute(select(User).where(User.username == "pg_vault_target"))
+            ).scalar_one()
+        assert target_row.mfa_secret_encrypted is not None
+        assert vault_k2.envelope_kid(target_row.mfa_secret_encrypted) == "k2"
+    finally:
+        await app.state.engine.dispose()
+
+
+def test_postgres_vault_rotation_concurrent_with_login_zero_deadlocks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Round 3 #1: Step-Up vault rotation concurrent with target user login never deadlocks."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_vault_rotation_concurrent_with_login(pg_url, tmp_path))
+
+
+async def _verify_pg_concurrent_refresh_and_logout(pg_url: str, tmp_path: Path) -> None:
+    admin_pw = f"AuthRaceAdmin-{secrets.token_hex(8)}!1"
+    reset_engine, _ = create_engine_and_sessionmaker(pg_url)
+    try:
+        await _truncate_all_tables(reset_engine)
+    finally:
+        await reset_engine.dispose()
+
+    settings = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        HOSTGRID_AUDIT_HMAC_KEY=secrets.token_hex(24),
+        HOSTGRID_AUTH_RATE_LIMIT_PER_MIN=200,
+        DATABASE_URL=pg_url,
+        HOSTGRID_BUNDLES_DIR=str(tmp_path / "ar_bundles"),
+        HOSTGRID_CVE_CACHE_DIR=str(tmp_path / "ar_cve"),
+        HOSTGRID_BOOTSTRAP_ADMIN_USERNAME="ar_admin",
+        HOSTGRID_BOOTSTRAP_ADMIN_EMAIL="ar-admin@hostgrid.local",
+        HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD=admin_pw,
+    )
+    app = create_app(settings)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://pgar") as client:
+                for _ in range(3):
+                    tok = await login_as(client, "ar_admin", admin_pw)
+                    hdr = {"Authorization": f"Bearer {tok}"}
+                    r1, r2 = await asyncio.gather(
+                        client.post("/api/v1/auth/refresh", headers=hdr),
+                        client.post("/api/v1/auth/refresh", headers=hdr),
+                    )
+                    assert {r1.status_code, r2.status_code} == {200, 401}, (
+                        r1.status_code,
+                        r2.status_code,
+                    )
+
+                for _ in range(3):
+                    tok = await login_as(client, "ar_admin", admin_pw)
+                    hdr = {"Authorization": f"Bearer {tok}"}
+                    l1, l2 = await asyncio.gather(
+                        client.post("/api/v1/auth/logout", headers=hdr),
+                        client.post("/api/v1/auth/logout", headers=hdr),
+                    )
+                    codes = {l1.status_code, l2.status_code}
+                    assert codes.issubset({200, 401}) and 200 in codes, codes
+
+                verify_tok = await login_as(client, "ar_admin", admin_pw)
+                worm = await client.get(
+                    "/api/v1/audit/verify",
+                    headers={"Authorization": f"Bearer {verify_tok}"},
+                )
+                assert worm.status_code == 200 and worm.json()["valid"] is True
+    finally:
+        await app.state.engine.dispose()
+
+
+def test_postgres_concurrent_refresh_and_logout_zero_500s(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Round 3 #8: Concurrent refresh returns {200, 401} and concurrent logout returns zero 500s."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_concurrent_refresh_and_logout(pg_url, tmp_path))

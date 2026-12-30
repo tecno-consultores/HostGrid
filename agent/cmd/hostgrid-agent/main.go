@@ -93,6 +93,20 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "Usage: hostgrid-agent <version|enroll|scan|run|patch|rotate-credential> [flags]")
 }
 
+func parseStrictFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return rejectPositionalArgs(fs)
+}
+
+func rejectPositionalArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	return nil
+}
+
 type enrollFlags struct {
 	serverURL  string
 	token      string
@@ -117,7 +131,7 @@ func parseEnrollFlags(args []string) (enrollFlags, error) {
 	fs.StringVar(&f.clientCert, "client-cert", "", "Optional mTLS client certificate PEM path")
 	fs.StringVar(&f.clientKey, "client-key", "", "Optional mTLS client private key PEM path")
 	fs.StringVar(&f.proxyURL, "proxy", "", "Optional HTTP/HTTPS proxy or Relay URL")
-	if err := fs.Parse(args); err != nil {
+	if err := parseStrictFlags(fs, args); err != nil {
 		return f, err
 	}
 	f.mode = strings.TrimSpace(f.mode)
@@ -222,7 +236,7 @@ func runScan(args []string) error {
 	lynisDir := fs.String("lynis-dir", "", "Optional local verified Lynis portable directory")
 	skipLynis := fs.Bool("skip-lynis", false, "Skip portable Lynis execution")
 	envName := fs.String("env", "prod", "Environment tag for unenrolled offline exports")
-	if err := fs.Parse(args); err != nil {
+	if err := parseStrictFlags(fs, args); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -306,7 +320,7 @@ func runDaemon(args []string) error {
 	skipLynis := fs.Bool("skip-lynis", false, "Skip portable Lynis execution")
 	allowMutation := fs.Bool("allow-mutation", false, "Permit live package upgrades for approved wave jobs")
 	patchInterval := fs.Duration("patch-interval", 60*time.Second, "Interval to poll governed patch-jobs (0 disables)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseStrictFlags(fs, args); err != nil {
 		return err
 	}
 	if *patchInterval < 0 {
@@ -694,7 +708,7 @@ func runPatch(args []string) error {
 	fs := flag.NewFlagSet("patch", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Path to agent.json")
 	allowMutation := fs.Bool("allow-mutation", false, "Permit live package upgrades for approved wave jobs")
-	if err := fs.Parse(args); err != nil {
+	if err := parseStrictFlags(fs, args); err != nil {
 		return err
 	}
 	cfg, client, err := loadConfigAndClient(*cfgPath)
@@ -721,7 +735,7 @@ func loadConfigAndClient(cfgPath string) (*config.AgentConfig, *transport.Client
 func runRotateCredential(args []string) error {
 	fs := flag.NewFlagSet("rotate-credential", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Path to agent.json")
-	if err := fs.Parse(args); err != nil {
+	if err := parseStrictFlags(fs, args); err != nil {
 		return err
 	}
 	cfg, client, err := loadConfigAndClient(*cfgPath)
@@ -761,6 +775,9 @@ func processPendingPatchJobs(
 	}
 	var jobErrs []error
 	for _, job := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
 		if jobErr := executeAndReportPatchJob(ctx, client, hostID, exec, job); jobErr != nil {
 			jobErrs = append(jobErrs, jobErr)
 		}

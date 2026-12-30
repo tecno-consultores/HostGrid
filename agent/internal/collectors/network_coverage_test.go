@@ -113,3 +113,38 @@ func TestParseSSNetstatAndProcNetEdgeCases(t *testing.T) {
 		t.Fatal("expected negative hex port -1 to be rejected")
 	}
 }
+
+func TestParseSSZoneIDAndBracketedIPv6(t *testing.T) {
+	ssInput := strings.Join([]string{
+		"Netid State  Recv-Q Send-Q Local Address:Port      Peer Address:Port Process",
+		`tcp6  LISTEN 0      128    [fe80::1]%eth0:48606    [::]:*            users:(("sshd",pid=412,fd=3))`,
+		`tcp6  LISTEN 0      128    [fe80::1%eth0]:443      [::]:*            users:(("nginx",pid=513,fd=4))`,
+		`udp6  UNCONN 0      0      [fe80::abcd]%ens3:5353  [::]:*            users:(("avahi",pid=614,fd=5))`,
+	}, "\n")
+	socks := ParseSSOutput(strings.NewReader(ssInput))
+	if len(socks) != 3 {
+		t.Fatalf("expected 3 IPv6 zone-scoped sockets, got %+v", socks)
+	}
+	want := []struct {
+		proto string
+		addr  string
+		port  int
+		proc  string
+	}{
+		{"tcp6", "fe80::1", 48606, "sshd"},
+		{"tcp6", "fe80::1", 443, "nginx"},
+		{"udp6", "fe80::abcd", 5353, "avahi"},
+	}
+	for i, w := range want {
+		got := socks[i]
+		if got.Proto != w.proto || got.LocalAddr != w.addr || got.Port != w.port || got.Process != w.proc {
+			t.Fatalf("socket[%d] = %+v, want %+v", i, got, w)
+		}
+		if strings.ContainsAny(got.LocalAddr, "[]%") {
+			t.Fatalf("socket[%d] contains unstripped bracket or zone: %q", i, got.LocalAddr)
+		}
+	}
+	if got := cleanEndpointAddr("[]%eth0"); got != "0.0.0.0" {
+		t.Fatalf("expected empty bracketed zone addr to fall back to 0.0.0.0, got %q", got)
+	}
+}

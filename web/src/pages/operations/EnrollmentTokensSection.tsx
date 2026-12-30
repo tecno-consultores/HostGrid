@@ -258,7 +258,7 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
             }}
             onChange={(e) => setEnrollLabel(e.target.value)}
             placeholder="Ej: dmz-web-cluster-01"
-            className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           />
           {enrollLabelInvalid && (
             <p id="enroll-label-err" className="mt-1 text-[11px] text-red-300">

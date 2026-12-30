@@ -72,16 +72,30 @@ map_rpm_arch() {
     esac
 }
 
-write_agent_postinst() {
-    cat <<'EOF' > "$1"
-#!/bin/sh
-set -e
-mkdir -p /etc/hostgrid /opt/hostgrid/tools
-chmod 0700 /etc/hostgrid /opt/hostgrid/tools
+write_agent_post_body() {
+    cat <<'EOF'
+etc_dir="${HOSTGRID_ETC_DIR:-/etc/hostgrid}"
+tools_dir="${HOSTGRID_TOOLS_DIR:-/opt/hostgrid/tools}"
+group_file="${HOSTGRID_GROUP_FILE:-/etc/group}"
+mkdir -p "$etc_dir" "$tools_dir"
+chmod 0700 "$tools_dir"
+if getent group hostgrid >/dev/null 2>&1 || grep -q '^hostgrid:' "$group_file" 2>/dev/null; then
+    if [ "$(id -u)" -eq 0 ] && [ "$etc_dir" = "/etc/hostgrid" ]; then
+        chown root:hostgrid "$etc_dir"
+    fi
+    chmod 0750 "$etc_dir"
+else
+    chmod 0700 "$etc_dir"
+fi
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 EOF
+}
+
+write_agent_postinst() {
+    printf '#!/bin/sh\nset -e\n' > "$1"
+    write_agent_post_body >> "$1"
 }
 
 write_service_prerm() {
@@ -250,11 +264,7 @@ install -D -m 0644 %{SOURCE3} %{buildroot}/etc/logrotate.d/hostgrid-agent"
 %config(noreplace) /etc/systemd/system/hostgrid-agent.service
 %config(noreplace) /etc/init.d/hostgrid-agent
 %config(noreplace) /etc/logrotate.d/hostgrid-agent"
-        post_block="mkdir -p /etc/hostgrid /opt/hostgrid/tools
-chmod 0700 /etc/hostgrid /opt/hostgrid/tools
-if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload >/dev/null 2>&1 || true
-fi"
+        post_block=$(write_agent_post_body)
         sources_extra="Source1: hostgrid-agent.service
 Source2: hostgrid-agent.init
 Source3: hostgrid-agent.logrotate"

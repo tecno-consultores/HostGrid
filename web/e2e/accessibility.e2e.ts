@@ -224,9 +224,29 @@ test.describe("WCAG 2.2 AA Full-Route & Modal Audit, Single-Occurrence OSHP/CSP 
     await loginViaUi(page, ADMIN_USER, ADMIN_PASS);
     await expect(page.getByRole("heading", { name: "Vista de Flota" })).toBeVisible();
 
+    // Audit visibly focused .hg-skip-link (WCAG 2.2 AA SC 1.4.3 contrast & 2.4.1 skip link)
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "Vista de Flota" })).toBeVisible();
+    await page.waitForLoadState("networkidle");
+    await page.keyboard.press("Tab");
+    const skipLink = page.locator("a.hg-skip-link");
+    await expect(skipLink).toBeFocused();
+    await expect(skipLink).toBeVisible();
+    await assertZeroWcagViolations(page, "skip-link-focused");
+
     for (const route of ["/", "/cves", "/import", "/governance", "/telemetry", "/operations"]) {
       await page.goto(route);
       await page.waitForLoadState("networkidle");
+      // Expand top-level and nested <details> disclosures via real summary clicks so lazy-fetched panels are audited
+      for (let pass = 0; pass < 2; pass += 1) {
+        const closedSummaries = page.locator("details:not([open]) > summary");
+        const count = await closedSummaries.count();
+        if (count === 0) break;
+        for (let i = 0; i < count; i += 1) {
+          await closedSummaries.first().click();
+        }
+        await page.waitForLoadState("networkidle");
+      }
       await assertSingleH1(page, `route:${route}`);
       await assertZeroWcagViolations(page, `route:${route}`);
     }

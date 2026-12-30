@@ -583,8 +583,18 @@ EOF
 printf 'DOCKER_CALL:%s\n' "$*" >> "$MOCK_LOG"
 case "$*" in
   *"psql "*)
-    printf '%s\n' "${MOCK_WORM_STATUS:-5|0}"
-    exit 0
+    case "$*" in
+      *"DO "*)
+        case " $* " in
+          *" -q "*|*" -qt"*) exit 0 ;;
+          *) printf 'DO\n%s\n' "${MOCK_WORM_STATUS:-5|0}"; exit 0 ;;
+        esac
+        ;;
+      *)
+        printf '%s\n' "${MOCK_WORM_STATUS:-5|0}"
+        exit 0
+        ;;
+    esac
     ;;
 esac
 exit 0
@@ -600,6 +610,15 @@ EOF
 
   printf '0000000000000000000000000000000000000000000000000000000000000000  test.dump\n' > "$tmpdir/test.dump.sha256"
 
+  # Non-numeric / malformed WORM output must fail closed with exit 1
+  for bad_worm in "DO" "DO5|0" "5|DO0"; do
+    run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/docker.log" MOCK_WORM_STATUS="$bad_worm" \
+      sh scripts/restore-postgres.sh --file "$tmpdir/test.dump" \
+      --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"invalid output"* ]]
+  done
+
   # WORM broken-link 1|1 must fail non-zero
   run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/docker.log" MOCK_WORM_STATUS="1|1" \
     sh scripts/restore-postgres.sh --file "$tmpdir/test.dump" \
@@ -607,7 +626,7 @@ EOF
   [ "$status" -eq 1 ]
   [[ "$output" == *"broken links"* ]]
 
-  # WORM intact 5|0 must succeed and re-apply hostgrid_app least-privilege grants
+  # WORM intact 5|0 must succeed and run separated -q role grants + -qtAc WORM SELECT
   : > "$tmpdir/docker.log"
   run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/docker.log" MOCK_WORM_STATUS="5|0" \
     sh scripts/restore-postgres.sh --file "$tmpdir/test.dump" \
@@ -619,6 +638,9 @@ EOF
   grep -Fq -- '--memory=1g' "$tmpdir/docker.log"
   grep -Fq -- '--pids-limit=256' "$tmpdir/docker.log"
   grep -Fq 'postgres:17-alpine@sha256:' "$tmpdir/docker.log"
+  grep -Fq -- '-q -c DO $$' "$tmpdir/docker.log"
+  grep -Fq -- '-qtAc WITH ordered' "$tmpdir/docker.log"
+  ! grep -Eq 'DO \$\$.*WITH ordered' "$tmpdir/docker.log"
   grep -Fq "rolname = 'hostgrid_app'" "$tmpdir/docker.log"
   grep -Fq 'REVOKE CREATE ON SCHEMA public' "$tmpdir/docker.log"
   grep -Fq 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public' "$tmpdir/docker.log"
@@ -737,13 +759,49 @@ EOF
   grep -Fq 'pg_isready -h 127.0.0.1' deploy/docker-compose.integration.yml
 
   tmpdir="$(mktemp -d /tmp/hostgrid-pgtest-stub.XXXXXX)"
+  mkdir -p "$tmpdir/tmp"
   cat > "$tmpdir/docker" <<EOF
 #!/bin/sh
 printf 'docker %s\n' "\$*" >> "$tmpdir/docker.log"
+case "\$*" in
+  *"pg_dump "*)
+    printf 'PGDMP-TEST-DATA'
+    exit 0
+    ;;
+  *"sha256sum "*)
+    out_dir=""
+    prev=""
+    for a in "\$@"; do
+      if [ "\$prev" = "-v" ]; then
+        case "\$a" in *:/backup*) out_dir="\${a%:/backup*}" ;; esac
+      fi
+      prev="\$a"
+    done
+    for last in "\$@"; do :; done
+    if printf '%s' "\$*" | grep -Fq '> "\$1.sha256"' && [ -n "\$out_dir" ]; then
+      printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "\$last" > "\$out_dir/\$last.sha256"
+    fi
+    exit 0
+    ;;
+  *"psql "*)
+    case "\$*" in
+      *"DO "*)
+        case " \$* " in
+          *" -q "*|*" -qt"*) exit 0 ;;
+          *) printf 'DO\n5|0\n'; exit 0 ;;
+        esac
+        ;;
+      *)
+        printf '5|0\n'
+        exit 0
+        ;;
+    esac
+    ;;
+esac
 exit 0
 EOF
   chmod 0755 "$tmpdir/docker"
-  run env PATH="$tmpdir:$PATH" bash scripts/test-postgres.sh
+  run env PATH="$tmpdir:$PATH" TMPDIR="$tmpdir/tmp" bash scripts/test-postgres.sh
   [ "$status" -eq 0 ]
   grep -Fq 'pg_isready -h 127.0.0.1 -U hostgrid -d hostgrid_test' "$tmpdir/docker.log"
   grep -Fq 'sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d' "$tmpdir/docker.log"
@@ -751,6 +809,11 @@ EOF
   grep -Fq '/src/uv.lock' "$tmpdir/docker.log"
   grep -Fq -- '--cap-drop=ALL' "$tmpdir/docker.log"
   grep -Fq -- '--cap-add=CHOWN' "$tmpdir/docker.log"
+  grep -Fq 'pg_dump -U hostgrid -d hostgrid_test -Fc --no-owner --no-acl' "$tmpdir/docker.log"
+  grep -Fq 'pg_restore -U hostgrid -d hostgrid_test --single-transaction --exit-on-error --clean --if-exists --no-owner --no-acl' "$tmpdir/docker.log"
+  grep -Fq -- '-q -c DO $$' "$tmpdir/docker.log"
+  grep -Fq -- '-qtAc WITH ordered' "$tmpdir/docker.log"
+  [ -z "$(find "$tmpdir/tmp" -maxdepth 1 -name 'hostgrid-pg-backup.*' -print)" ]
   ! grep -Fq 'pip install' "$tmpdir/docker.log"
   grep -Fq 'PY_UV_IMAGE="$(PY_UV_IMAGE)"' Makefile
   rm -rf "$tmpdir"
@@ -1167,8 +1230,18 @@ case "$*" in
     exit 0
     ;;
   *"psql "*)
-    printf '%s\n' "${MOCK_WORM_STATUS:-5|0}"
-    exit 0
+    case "$*" in
+      *"DO "*)
+        case " $* " in
+          *" -q "*|*" -qt"*) exit 0 ;;
+          *) printf 'DO\n%s\n' "${MOCK_WORM_STATUS:-5|0}"; exit 0 ;;
+        esac
+        ;;
+      *)
+        printf '%s\n' "${MOCK_WORM_STATUS:-5|0}"
+        exit 0
+        ;;
+    esac
     ;;
 esac
 exit 0
@@ -1197,12 +1270,30 @@ EOF
   run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs1.log" \
     bash scripts/restore-postgres.sh --file "$dump_file" --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid"
   [ "$status" -eq 0 ]
+  grep -Fq -- '-q -c DO $$' "$tmpdir/rs1.log"
+  grep -Fq -- '-qtAc WITH ordered' "$tmpdir/rs1.log"
   grep -Fq "rolname = 'hostgrid_app'" "$tmpdir/rs1.log"
 
   run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs2.log" \
     bash scripts/restore-postgres.sh --file "$dump_file" --pg-url "postgres://hostgrid:placeholder@db:5432/hostgrid" --network "hg_net"
   [ "$status" -eq 0 ]
   grep -Fq -- '--network hg_net' "$tmpdir/rs2.log"
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs3.log" \
+    bash scripts/restore-postgres.sh --file "$dump_file" --container "hostgrid_pg" --user "hostgrid" --db "hostgrid_test"
+  [ "$status" -eq 0 ]
+  grep -Fq -- '-q -c DO $$' "$tmpdir/rs3.log"
+  grep -Fq -- '-qtAc WITH ordered' "$tmpdir/rs3.log"
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs_nonnum.log" MOCK_WORM_STATUS="5|DO0" \
+    bash scripts/restore-postgres.sh --file "$dump_file" --container "hostgrid_pg" --user "hostgrid" --db "hostgrid_test"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"invalid output"* ]]
+
+  run env PATH="$tmpdir/bin:$PATH" MOCK_LOG="$tmpdir/rs_broken.log" MOCK_WORM_STATUS="5|2" \
+    bash scripts/restore-postgres.sh --file "$dump_file" --container "hostgrid_pg" --user "hostgrid" --db "hostgrid_test"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"broken links"* ]]
   rm -rf "$tmpdir"
 }
 
@@ -1936,6 +2027,343 @@ EOF
     bash -c 'cd "$1" && bash "$2/scripts/verificar-secretos.sh" ignored.txt' _ "$tmpdir/repo" "$repo_root"
   [ "$status" -eq 0 ]
   grep -Fq -- '--cap-drop=ALL' "$tmpdir/docker.log"
+
+  rm -rf "$tmpdir"
+}
+
+@test "I-H2: hostgrid-agent.service and sysvinit preserve umask 0022 for live patching while keeping log/FIFO 0600" {
+  grep -Fxq 'UMask=0022' deploy/systemd/hostgrid-agent.service
+  ! grep -Eq '^[[:space:]]*UMask=0077' deploy/systemd/hostgrid-agent.service
+  ! grep -Eq '^[[:space:]]*RestrictSUIDSGID=' deploy/systemd/hostgrid-agent.service
+  ! grep -Eq '^[[:space:]]*ProtectKernelModules=' deploy/systemd/hostgrid-agent.service
+  grep -Fxq 'ProtectHome=true' deploy/systemd/hostgrid-agent.service
+  grep -Fxq 'PrivateTmp=true' deploy/systemd/hostgrid-agent.service
+  grep -Fxq 'ProtectControlGroups=true' deploy/systemd/hostgrid-agent.service
+  grep -Fxq 'LockPersonality=true' deploy/systemd/hostgrid-agent.service
+
+  grep -Fq 'chmod 4755' scripts/test-patching-real-distros.sh
+  grep -Fq 'DEBIAN/postinst' scripts/test-patching-real-distros.sh
+  grep -Fq 'umask 0022' scripts/test-patching-real-distros.sh
+  grep -Fq '"4755"' scripts/test-patching-real-distros.sh
+  grep -Fq '"644"' scripts/test-patching-real-distros.sh
+
+  tmpdir="$(mktemp -d /tmp/hostgrid-sysv-umask.XXXXXX)"
+  mkdir -p "$tmpdir/bin"
+  cat > "$tmpdir/bin/fake-agent" <<EOF
+#!/bin/sh
+trap 'kill "\$child" 2>/dev/null || true; exit 0' TERM INT
+umask > "$tmpdir/daemon.umask"
+printf 'shared\n' > "$tmpdir/daemon-created.txt"
+sleep 30 &
+child=\$!
+wait "\$child"
+EOF
+  chmod 0755 "$tmpdir/bin/fake-agent"
+  cat > "$tmpdir/bin/logger" <<EOF
+#!/bin/sh
+cat > "$tmpdir/syslog.out"
+EOF
+  chmod 0755 "$tmpdir/bin/logger"
+  printf '{"host_id":"umask-test"}\n' > "$tmpdir/agent.json"
+
+  wait_for_umask() {
+    attempts=0
+    while [ ! -s "$tmpdir/daemon.umask" ] && [ "$attempts" -lt 40 ]; do
+      sleep 0.05
+      attempts=$((attempts + 1))
+    done
+  }
+
+  # Logfile mode under bash (kcov-traced) and /bin/sh
+  for runner in bash /bin/sh; do
+    rm -f "$tmpdir/daemon.umask" "$tmpdir/daemon-created.txt" "$tmpdir/agent.log" "$tmpdir/agent.pid"
+    run env PATH="$tmpdir/bin:$PATH" \
+      NAME="fake-agent" \
+      DAEMON="$tmpdir/bin/fake-agent" \
+      CONFIG="$tmpdir/agent.json" \
+      PIDFILE="$tmpdir/agent.pid" \
+      LOGFILE="$tmpdir/agent.log" \
+      HOSTGRID_SYSLOG=0 \
+      "$runner" deploy/sysvinit/hostgrid-agent start
+    [ "$status" -eq 0 ]
+    wait_for_umask
+    [ "$(cat "$tmpdir/daemon.umask")" = "0022" ]
+    [ "$(stat -c '%a' "$tmpdir/daemon-created.txt")" = "644" ]
+    [ "$(stat -c '%a' "$tmpdir/agent.log")" = "600" ]
+    [ "$(stat -c '%a' "$tmpdir/agent.pid")" = "600" ]
+    run env PATH="$tmpdir/bin:$PATH" \
+      NAME="fake-agent" \
+      DAEMON="$tmpdir/bin/fake-agent" \
+      CONFIG="$tmpdir/agent.json" \
+      PIDFILE="$tmpdir/agent.pid" \
+      LOGFILE="$tmpdir/agent.log" \
+      HOSTGRID_SYSLOG=0 \
+      "$runner" deploy/sysvinit/hostgrid-agent stop
+    [ "$status" -eq 0 ]
+  done
+
+  # Syslog FIFO mode under bash (kcov-traced): daemon gets umask 0022 while FIFO and PID stay 0600
+  rm -f "$tmpdir/daemon.umask" "$tmpdir/daemon-created.txt" "$tmpdir/agent.pid" "$tmpdir/agent.pid.pipe"
+  run env PATH="$tmpdir/bin:$PATH" \
+    NAME="fake-agent" \
+    DAEMON="$tmpdir/bin/fake-agent" \
+    CONFIG="$tmpdir/agent.json" \
+    PIDFILE="$tmpdir/agent.pid" \
+    LOGFILE="$tmpdir/agent.log" \
+    HOSTGRID_SYSLOG=1 \
+    bash deploy/sysvinit/hostgrid-agent start
+  [ "$status" -eq 0 ]
+  wait_for_umask
+  [ "$(cat "$tmpdir/daemon.umask")" = "0022" ]
+  [ "$(stat -c '%a' "$tmpdir/daemon-created.txt")" = "644" ]
+  [ "$(stat -c '%a' "$tmpdir/agent.pid")" = "600" ]
+  [ "$(stat -c '%a' "$tmpdir/agent.pid.pipe")" = "600" ]
+  run env PATH="$tmpdir/bin:$PATH" \
+    NAME="fake-agent" \
+    DAEMON="$tmpdir/bin/fake-agent" \
+    CONFIG="$tmpdir/agent.json" \
+    PIDFILE="$tmpdir/agent.pid" \
+    LOGFILE="$tmpdir/agent.log" \
+    HOSTGRID_SYSLOG=1 \
+    bash deploy/sysvinit/hostgrid-agent stop
+  [ "$status" -eq 0 ]
+
+  rm -rf "$tmpdir"
+}
+
+@test "I-M1: install-host.sh and packaged hostgrid-agent postinst preserve /etc/hostgrid 0750 with hostgrid group and 0700 without" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-im1.XXXXXX)"
+  printf '#!/bin/sh\nexit 0\n' > "$tmpdir/fake-agent"
+  chmod 0755 "$tmpdir/fake-agent"
+  printf 'hostgrid:x:999:\n' > "$tmpdir/group-present"
+  : > "$tmpdir/group-absent"
+
+  for kind in with-grp no-grp no-getent; do
+    mkdir -p "$tmpdir/bin-$kind"
+    for tool in sh bash dirname mkdir chmod cp chown sed grep id; do
+      tp="$(command -v "$tool" 2>/dev/null || true)"
+      [ -n "$tp" ] && ln -sf "$tp" "$tmpdir/bin-$kind/$tool"
+    done
+  done
+  printf '#!/bin/sh\nexit 0\n' > "$tmpdir/bin-with-grp/getent"
+  printf '#!/bin/sh\nexit 2\n' > "$tmpdir/bin-no-grp/getent"
+  chmod 0755 "$tmpdir/bin-with-grp/getent" "$tmpdir/bin-no-grp/getent"
+
+  # 1. deploy/install-host.sh --role agent with hostgrid group present -> 0750 /etc/hostgrid, 0700 tools
+  for runner in bash /bin/sh; do
+    stage="$tmpdir/stage-present-$(basename "$runner")"
+    run env PATH="$tmpdir/bin-with-grp" HOSTGRID_GROUP_FILE="$tmpdir/group-present" \
+      "$runner" deploy/install-host.sh --role agent --binary "$tmpdir/fake-agent" --init none --destdir "$stage"
+    [ "$status" -eq 0 ]
+    [ "$(stat -c '%a' "$stage/etc/hostgrid")" = "750" ]
+    [ "$(stat -c '%a' "$stage/opt/hostgrid/tools")" = "700" ]
+  done
+
+  # 2. deploy/install-host.sh --role agent --dry-run (no --destdir) with hostgrid group logs chown + 0750 (kcov-traced)
+  run env PATH="$tmpdir/bin-with-grp" HOSTGRID_GROUP_FILE="$tmpdir/group-present" \
+    bash deploy/install-host.sh --role agent --binary "$tmpdir/fake-agent" --init none --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[dry-run] chmod 0700 /opt/hostgrid/tools"* ]]
+  [[ "$output" == *"[dry-run] chown root:hostgrid /etc/hostgrid"* ]]
+  [[ "$output" == *"[dry-run] chmod 0750 /etc/hostgrid"* ]]
+
+  # 3. deploy/install-host.sh --role agent without hostgrid group -> 0700 /etc/hostgrid, 0700 tools
+  for runner in bash /bin/sh; do
+    stage="$tmpdir/stage-absent-$(basename "$runner")"
+    run env PATH="$tmpdir/bin-no-grp" HOSTGRID_GROUP_FILE="$tmpdir/group-absent" \
+      "$runner" deploy/install-host.sh --role agent --binary "$tmpdir/fake-agent" --init none --destdir "$stage"
+    [ "$status" -eq 0 ]
+    [ "$(stat -c '%a' "$stage/etc/hostgrid")" = "700" ]
+    [ "$(stat -c '%a' "$stage/opt/hostgrid/tools")" = "700" ]
+  done
+
+  # 4. Fallback when getent is absent and group exists in /etc/group
+  run env PATH="$tmpdir/bin-no-getent" HOSTGRID_GROUP_FILE="$tmpdir/group-present" \
+    /bin/sh deploy/install-host.sh --role agent --binary "$tmpdir/fake-agent" --init none --destdir "$tmpdir/stage-fallback"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' "$tmpdir/stage-fallback/etc/hostgrid")" = "750" ]
+  [ "$(stat -c '%a' "$tmpdir/stage-fallback/opt/hostgrid/tools")" = "700" ]
+
+  # 5. Staged tools-packaging/build_linux_packages.sh agent postinst + RPM %post parity
+  sed -n '/^write_agent_post_body()/,/^}/p' tools-packaging/build_linux_packages.sh > "$tmpdir/agent-fn.sh"
+  sed -n '/^write_agent_postinst()/,/^}/p' tools-packaging/build_linux_packages.sh >> "$tmpdir/agent-fn.sh"
+  sh -c '. "$1"; write_agent_postinst "$2"' _ "$tmpdir/agent-fn.sh" "$tmpdir/agent.postinst"
+  run sh -n "$tmpdir/agent.postinst"
+  [ "$status" -eq 0 ]
+  grep -Fq 'post_block=$(write_agent_post_body)' tools-packaging/build_linux_packages.sh
+  ! grep -Fq 'chmod 0700 /etc/hostgrid /opt/hostgrid/tools' tools-packaging/build_linux_packages.sh
+
+  run env PATH="$tmpdir/bin-with-grp" HOSTGRID_GROUP_FILE="$tmpdir/group-present" \
+    HOSTGRID_ETC_DIR="$tmpdir/pkg-etc-present" HOSTGRID_TOOLS_DIR="$tmpdir/pkg-tools-present" \
+    /bin/sh "$tmpdir/agent.postinst"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' "$tmpdir/pkg-etc-present")" = "750" ]
+  [ "$(stat -c '%a' "$tmpdir/pkg-tools-present")" = "700" ]
+
+  run env PATH="$tmpdir/bin-no-grp" HOSTGRID_GROUP_FILE="$tmpdir/group-absent" \
+    HOSTGRID_ETC_DIR="$tmpdir/pkg-etc-absent" HOSTGRID_TOOLS_DIR="$tmpdir/pkg-tools-absent" \
+    /bin/sh "$tmpdir/agent.postinst"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' "$tmpdir/pkg-etc-absent")" = "700" ]
+  [ "$(stat -c '%a' "$tmpdir/pkg-tools-absent")" = "700" ]
+
+  rm -rf "$tmpdir"
+}
+
+@test "W-M5: web/docker-entrypoint.sh rejects zero, leading-zero, out-of-range, and overflowing upstream ports under bash kcov and sh" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-web-port.XXXXXX)"
+  for bad_url in \
+    "http://server:0" \
+    "http://server:08000" \
+    "https://server:65536" \
+    "http://server:99999999999999999999"; do
+    for runner in bash /bin/sh; do
+      run env HOSTGRID_WEB_UPSTREAM_URL="$bad_url" \
+        HOSTGRID_NGINX_CONF_OUT="$tmpdir/bad.conf" \
+        HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/bad-headers.conf" \
+        "$runner" web/docker-entrypoint.sh --render-only
+      [ "$status" -eq 2 ]
+    done
+  done
+
+  for ok_url in \
+    "http://server:1" \
+    "https://server:65535"; do
+    run env HOSTGRID_WEB_UPSTREAM_URL="$ok_url" \
+      HOSTGRID_NGINX_CONF_OUT="$tmpdir/ok.conf" \
+      HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/ok-headers.conf" \
+      bash web/docker-entrypoint.sh --render-only
+    [ "$status" -eq 0 ]
+    grep -Fq "proxy_pass $ok_url;" "$tmpdir/ok.conf"
+  done
+
+  rm -rf "$tmpdir"
+}
+
+@test "G-H3/G-H4/G-M3/G-M4: agentless/collect_posix.sh handles JSON escaping, dpkg hold, FreeBSD netstat -an, and INI .repo filtering across bash, sh, and busybox awk" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-r3.XXXXXX)"
+  mkdir -p "$tmpdir/root/etc/apt" "$tmpdir/root/etc/yum.repos.d" "$tmpdir/root/var/lib/dpkg"
+
+  # G-H4 fixture: hold ok installed MUST be included; deinstall & half-installed excluded
+  cat > "$tmpdir/root/var/lib/dpkg/status" <<'EOF'
+Package: openssh-server
+Status: install ok installed
+Architecture: amd64
+Source: openssh
+Version: 1:9.2p1-2
+
+Package: linux-image-6.1
+Status: hold ok installed
+Architecture: amd64
+Version: 6.1.99-1
+
+Package: old-removed-pkg
+Status: deinstall ok config-files
+Architecture: amd64
+Version: 1.0-1
+
+Package: broken-half-pkg
+Status: install ok half-installed
+Architecture: amd64
+Version: 2.0-1
+EOF
+
+  # G-H3 fixture: strings containing backslash, double-quote, tab, and ampersand
+  special_host="$(printf 'host\\name\t"a&b"')"
+  special_repo="$(printf 'deb https://repo.example/a&b\\c\t"q" main\n')"
+  printf '%s\n' "$special_repo" > "$tmpdir/root/etc/apt/sources.list"
+
+  # G-M4 fixture: disabled repo + active repo with spaced baseurl and empty mirrorlist
+  cat > "$tmpdir/root/etc/yum.repos.d/test.repo" <<'EOF'
+[disabled]
+name=Disabled Repo
+enabled=0
+baseurl=https://disabled.example.invalid/rpm/
+
+[active]
+name=Active Repo
+enabled = 1
+baseurl = https://packages.example.com/el9/x86_64/
+mirrorlist=
+EOF
+
+  # G-M3 isolated PATH fixtures (host awk + optional busybox awk wrapper, no ss binary)
+  mkdir -p "$tmpdir/bsd-host"
+  for tool in sh bash awk tr sed sha256sum shasum openssl date uname cat cut basename; do
+    tp="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tp" ] && ln -sf "$tp" "$tmpdir/bsd-host/$tool"
+  done
+  cat > "$tmpdir/bsd-host/netstat" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-tulnp" ]; then
+  exit 1
+fi
+printf 'Proto Recv-Q Send-Q Local Address          Foreign Address        (state)\n'
+printf 'tcp4       0      0 *.80                   *.*                    LISTEN\n'
+printf 'tcp6       0      0 ::1.22                 *.*                    LISTEN\n'
+printf 'tcp6       0      0 fe80::1%%lo0.443        *.*                    LISTEN\n'
+EOF
+  chmod 0755 "$tmpdir/bsd-host/netstat"
+
+  path_modes=("$tmpdir/bsd-host")
+  bb_path="$(command -v busybox 2>/dev/null || true)"
+  if [ -n "$bb_path" ] && "$bb_path" awk 'BEGIN{exit 0}' >/dev/null 2>&1; then
+    mkdir -p "$tmpdir/bsd-busybox"
+    for tool in sh bash tr sed sha256sum shasum openssl date uname cat cut basename; do
+      tp="$(command -v "$tool" 2>/dev/null || true)"
+      [ -n "$tp" ] && ln -sf "$tp" "$tmpdir/bsd-busybox/$tool"
+    done
+    cp "$tmpdir/bsd-host/netstat" "$tmpdir/bsd-busybox/netstat"
+    cat > "$tmpdir/bsd-busybox/awk" <<EOF
+#!/bin/sh
+exec "$bb_path" awk "\$@"
+EOF
+    chmod 0755 "$tmpdir/bsd-busybox/awk"
+    path_modes+=("$tmpdir/bsd-busybox")
+  fi
+
+  cat > "$tmpdir/verify.py" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+
+# G-H3: exact round-trip of backslash, double-quote, tab, and ampersand
+assert data["hostname"] == 'host\\name\t"a&b"', repr(data["hostname"])
+sources = data["repos"]["configured_sources"]
+assert sources == [
+    'deb https://repo.example/a&b\\c\t"q" main',
+    "baseurl=https://packages.example.com/el9/x86_64/",
+], repr(sources)
+
+# G-H4: install ok installed + hold ok installed included; deinstall & half-installed excluded
+pkg_names = [p["name"] for p in data["packages"]]
+assert pkg_names == ["openssh-server", "linux-image-6.1"], repr(pkg_names)
+
+# G-M3: FreeBSD netstat -an emits all 3 valid sockets
+sockets = [
+    (s["proto"], s["local_addr"], s["port"])
+    for s in data["network"]["listening_sockets"]
+]
+assert sockets == [
+    ("tcp", "0.0.0.0", 80),
+    ("tcp6", "::1", 22),
+    ("tcp6", "fe80::1", 443),
+], repr(sockets)
+PY
+
+  for pdir in "${path_modes[@]}"; do
+    for runner in bash /bin/sh; do
+      run env PATH="$pdir" \
+        HOSTGRID_ROOT_DIR="$tmpdir/root" \
+        HOSTGRID_HOSTNAME="$special_host" \
+        HOSTGRID_DISABLE_HOST_BINARIES=0 \
+        "$runner" agentless/collect_posix.sh
+      [ "$status" -eq 0 ]
+      printf '%s\n' "$output" > "$tmpdir/out.json"
+      run python3 "$tmpdir/verify.py" "$tmpdir/out.json"
+      [ "$status" -eq 0 ]
+    done
+  done
 
   rm -rf "$tmpdir"
 }

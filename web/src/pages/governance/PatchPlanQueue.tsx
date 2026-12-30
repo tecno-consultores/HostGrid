@@ -120,8 +120,11 @@ export function PatchPlanQueue({
   const [stepUpCodes, setStepUpCodes] = useState<Record<string, string>>({});
   const [waveCounts, setWaveCounts] = useState<Record<string, WaveCounts>>({});
 
+  const waveKeyFor = (plan: PatchPlanItem): string =>
+    `${plan.id}:${plan.active_wave_number ?? 1}`;
+
   const getWaveCounts = (plan: PatchPlanItem): WaveCounts => {
-    const existing = waveCounts[plan.id];
+    const existing = waveCounts[waveKeyFor(plan)];
     if (existing) return existing;
     const waveNum = plan.active_wave_number ?? 1;
     const wave = plan.waves.find((w) => w.wave_number === waveNum);
@@ -138,11 +141,17 @@ export function PatchPlanQueue({
     const waveCount = wave?.host_ids.length ?? 1;
     const threshold = plan.policy.max_failed_hosts ?? 0;
     const neededFailures = Math.max(1, threshold + 1);
-    const failedHosts = simulateFailure ? Math.min(waveCount, neededFailures) : 0;
-    const unreachableHosts = simulateFailure && failedHosts <= threshold ? 1 : 0;
+    let failedHosts = simulateFailure ? Math.min(waveCount, neededFailures) : 0;
+    let unreachableHosts = 0;
+    let healthyHosts = simulateFailure ? Math.max(0, waveCount - failedHosts) : waveCount;
+    if (simulateFailure && failedHosts <= threshold) {
+      unreachableHosts = 1;
+      failedHosts = Math.max(0, waveCount - 1);
+      healthyHosts = 0;
+    }
     onReportWave(plan, {
       wave_number: waveNum,
-      healthy_hosts: simulateFailure ? Math.max(0, waveCount - failedHosts) : waveCount,
+      healthy_hosts: healthyHosts,
       failed_hosts: failedHosts,
       unreachable_hosts: unreachableHosts,
     });
@@ -181,6 +190,7 @@ export function PatchPlanQueue({
             {plans.map((plan) => {
               const isCreator = user?.id === plan.created_by;
               const canCancel = canOperate && CANCELLABLE_STATUSES.has(plan.status);
+              const waveKey = waveKeyFor(plan);
               const counts = getWaveCounts(plan);
 
               return (
@@ -293,7 +303,7 @@ export function PatchPlanQueue({
                               setRationales((prev) => ({ ...prev, [plan.id]: e.target.value }))
                             }
                             placeholder="Justificación auditable para WORM..."
-                            className="min-w-[220px] flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                            className="min-w-[220px] flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                           />
                           {user?.mfa_enabled && (
                             <div>
@@ -430,7 +440,7 @@ export function PatchPlanQueue({
                               onChange={(e) =>
                                 setWaveCounts((prev) => ({
                                   ...prev,
-                                  [plan.id]: { ...counts, healthy: e.target.value },
+                                  [waveKey]: { ...counts, healthy: e.target.value },
                                 }))
                               }
                               className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100"
@@ -448,7 +458,7 @@ export function PatchPlanQueue({
                               onChange={(e) =>
                                 setWaveCounts((prev) => ({
                                   ...prev,
-                                  [plan.id]: { ...counts, failed: e.target.value },
+                                  [waveKey]: { ...counts, failed: e.target.value },
                                 }))
                               }
                               className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100"
@@ -466,7 +476,7 @@ export function PatchPlanQueue({
                               onChange={(e) =>
                                 setWaveCounts((prev) => ({
                                   ...prev,
-                                  [plan.id]: { ...counts, unreachable: e.target.value },
+                                  [waveKey]: { ...counts, unreachable: e.target.value },
                                 }))
                               }
                               className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100"
@@ -524,7 +534,7 @@ export function PatchPlanQueue({
                             setCancelRationales((prev) => ({ ...prev, [plan.id]: e.target.value }));
                           }}
                           placeholder="Motivo de cancelación (opcional, mín. 3 chars)..."
-                          className="min-w-[200px] flex-1 rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500"
+                          className="min-w-[200px] flex-1 rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 placeholder-slate-400"
                         />
                         <button
                           type="button"

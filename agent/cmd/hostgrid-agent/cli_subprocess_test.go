@@ -263,6 +263,22 @@ func TestAgentCLISubprocessExitCodesAndGracefulSIGTERM(t *testing.T) {
 		t.Fatalf("expected invalid --mode exit 1, got code=%d out=%q", codeBad, outBad)
 	}
 
+	// 3b. Exit 1 on unexpected positional arguments across every flag-parsed subcommand
+	positionalCases := [][]string{
+		{"run", "extra", "--allow-mutation"},
+		{"enroll", "--server", "https://127.0.0.1:8443", "--token", "tok", "extra"},
+		{"scan", "extra"},
+		{"scan", "--offline-export", filepath.Join(t.TempDir(), "out.bundle"), "extra"},
+		{"patch", "extra", "--allow-mutation"},
+		{"rotate-credential", "extra"},
+	}
+	for _, tcArgs := range positionalCases {
+		outPos, codePos := runAgentSubprocess(t, tcArgs...)
+		if codePos != 1 || !strings.Contains(outPos, "unexpected positional arguments") {
+			t.Fatalf("args=%v: expected exit 1 with unexpected positional arguments, got code=%d out=%q", tcArgs, codePos, outPos)
+		}
+	}
+
 	// 4. Graceful SIGTERM shutdown on live daemon subprocess (exit 0)
 	gotSnapshot := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -323,5 +339,26 @@ func TestAgentCLISubprocessExitCodesAndGracefulSIGTERM(t *testing.T) {
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("expected graceful SIGTERM exit 0 for agent subprocess, got %v", err)
+	}
+}
+
+func TestAgentSubcommandParsersRejectUnexpectedPositionalArgs(t *testing.T) {
+	if _, err := parseEnrollFlags([]string{"--server", "https://cp.internal:8443", "--token", "tok", "extra"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected parseEnrollFlags positional arg error, got %v", err)
+	}
+	if err := runScan([]string{"extra"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected runScan positional arg error, got %v", err)
+	}
+	if err := runScan([]string{"--offline-export", filepath.Join(t.TempDir(), "x.bundle"), "extra"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected runScan --offline-export positional arg error, got %v", err)
+	}
+	if err := runDaemon([]string{"extra", "--allow-mutation"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected runDaemon positional arg error, got %v", err)
+	}
+	if err := runPatch([]string{"extra", "--allow-mutation"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected runPatch positional arg error, got %v", err)
+	}
+	if err := runRotateCredential([]string{"extra"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected runRotateCredential positional arg error, got %v", err)
 	}
 }

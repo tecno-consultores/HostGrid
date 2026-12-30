@@ -107,7 +107,7 @@ export function LoginPage() {
                 value={mfaCode}
                 onChange={(e) => setMfaCode(e.target.value)}
                 placeholder={useRecovery ? "XXXX-XXXX-XXXX-XXXX" : "123456"}
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-base tracking-[0.25em] text-slate-100 placeholder-slate-500 focus:border-sky-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-base tracking-[0.25em] text-slate-100 placeholder-slate-400 focus:border-sky-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
               />
             </div>
 
@@ -167,7 +167,7 @@ export function LoginPage() {
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-400 focus:border-sky-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 placeholder="operador"
               />
             </div>
@@ -184,7 +184,7 @@ export function LoginPage() {
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-400 focus:border-sky-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 placeholder="••••••••••••"
               />
             </div>

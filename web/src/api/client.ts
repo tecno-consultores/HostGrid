@@ -542,8 +542,10 @@ export const hostGridApi = {
     );
   },
 
-  getPatchPlan(planId: string): Promise<PatchPlanItem> {
-    return apiRequest<PatchPlanItem>(`/api/v1/patching/plans/${encodeURIComponent(planId)}`);
+  getPatchPlan(planId: string, signal?: AbortSignal): Promise<PatchPlanItem> {
+    return apiRequest<PatchPlanItem>(`/api/v1/patching/plans/${encodeURIComponent(planId)}`, {
+      signal,
+    });
   },
 
   createPatchPlan(payload: PatchPlanCreateRequest, idempotencyKey?: string): Promise<PatchPlanItem> {

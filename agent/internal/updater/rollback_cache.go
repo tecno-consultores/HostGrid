@@ -87,7 +87,7 @@ type pmCacheSpec struct {
 
 var pmCacheSpecs = map[PackageManager]pmCacheSpec{
 	PackageManagerAPT:    {relDirs: []string{"var/cache/apt/archives"}, ext: ".deb"},
-	PackageManagerDNF:    {relDirs: []string{"var/cache/dnf", "var/cache/yum"}, ext: ".rpm"},
+	PackageManagerDNF:    {relDirs: []string{"var/cache/libdnf5", "var/cache/dnf", "var/cache/yum"}, ext: ".rpm"},
 	PackageManagerYUM:    {relDirs: []string{"var/cache/dnf", "var/cache/yum"}, ext: ".rpm"},
 	PackageManagerZypper: {relDirs: []string{"var/cache/zypp/packages"}, ext: ".rpm"},
 	PackageManagerAPK:    {relDirs: []string{"etc/apk/cache"}, ext: ".apk"},

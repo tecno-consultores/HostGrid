@@ -619,3 +619,103 @@ func TestCollectActiveReposSanitizesCheckDetailToSingleLine255Runes(t *testing.T
 		t.Fatalf("CheckDetail must be 1..255 runes, got len=%d detail=%q", gotLen, repos.CheckDetail)
 	}
 }
+
+type trackingDryRunner struct {
+	plans []string
+}
+
+func (r *trackingDryRunner) DryRun(_ context.Context, req updater.PatchRequest) (updater.DryRunReport, error) {
+	r.plans = append(r.plans, req.PlanID)
+	return updater.DryRunReport{
+		PlanID:         req.PlanID,
+		PackageManager: updater.PackageManagerAPT,
+		Succeeded:      true,
+		PlannedChanges: []updater.PackageChange{{Name: req.Packages[0], TargetVersion: "2.0", Action: "upgrade"}},
+	}, nil
+}
+
+type trackingCancellingApplier struct {
+	cancel  context.CancelFunc
+	applied []string
+}
+
+func (a *trackingCancellingApplier) ApplyPackages(_ context.Context, req updater.PatchRequest) error {
+	a.applied = append(a.applied, req.PlanID)
+	if req.PlanID == "plan-cancel-1" {
+		a.cancel()
+		return errors.New("apply aborted by SIGTERM")
+	}
+	return nil
+}
+
+func TestProcessPendingPatchJobsStopsAfterContextCancel(t *testing.T) {
+	var plan1Result transport.PatchJobResult
+	var plan1Reports atomic.Int32
+	var plan2Reports atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/agents/h-cancel-q/patch-jobs":
+			_ = json.NewEncoder(w).Encode([]transport.PatchJob{
+				{PlanID: "plan-cancel-1", Title: "Job 1", Mode: "apply", Packages: []string{"curl"}, SafeModeEnabled: true, RollbackOnFailure: true},
+				{PlanID: "plan-cancel-2", Title: "Job 2", Mode: "apply", Packages: []string{"openssl"}, SafeModeEnabled: true, RollbackOnFailure: true},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/h-cancel-q/patch-jobs/plan-cancel-1/result":
+			if err := json.NewDecoder(r.Body).Decode(&plan1Result); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			plan1Reports.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents/h-cancel-q/patch-jobs/plan-cancel-2/result":
+			plan2Reports.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    srv.URL,
+		Credential:   "hg_agent_cancel_q",
+		AgentVersion: "0.3.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dryRunner := &trackingDryRunner{}
+	applier := &trackingCancellingApplier{cancel: cancel}
+	exec := &updater.Executor{
+		Verifier:      stubPatchVerifier{},
+		Runner:        dryRunner,
+		Applier:       applier,
+		Guard:         stubSafeModeGuard{},
+		AllowMutation: true,
+	}
+
+	if err := processPendingPatchJobs(ctx, client, "h-cancel-q", exec); err != nil {
+		t.Fatalf("processPendingPatchJobs returned unexpected error: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("expected context to be cancelled by job 1")
+	}
+	if plan1Reports.Load() != 1 || plan1Result.Status != string(updater.StatusRolledBack) || !plan1Result.RolledBack {
+		t.Fatalf("expected job 1 to report rolled_back once, got count=%d body=%+v", plan1Reports.Load(), plan1Result)
+	}
+	if plan2Reports.Load() != 0 {
+		t.Fatalf("expected job 2 NOT to be reported after ctx cancel, got %d reports", plan2Reports.Load())
+	}
+	if len(dryRunner.plans) != 1 || dryRunner.plans[0] != "plan-cancel-1" {
+		t.Fatalf("expected only job 1 dry-run before cancel, got %v", dryRunner.plans)
+	}
+	if len(applier.applied) != 1 || applier.applied[0] != "plan-cancel-1" {
+		t.Fatalf("expected only job 1 applied before cancel, got %v", applier.applied)
+	}
+}

@@ -41,7 +41,9 @@ export function CreatePatchPlanForm({
   // Paginated searchable target host selector (supports >100 hosts)
   const [hostSearch, setHostSearch] = useState("");
   const [hostOffset, setHostOffset] = useState(0);
-  const [selectorHosts, setSelectorHosts] = useState<readonly HostListItem[]>(initialHosts);
+  const [selectorHosts, setSelectorHosts] = useState<readonly HostListItem[]>(() =>
+    initialHosts.slice(0, HOST_SELECTOR_LIMIT)
+  );
   const [selectorTotal, setSelectorTotal] = useState(initialHostsTotal);
   const [selectorLoading, setSelectorLoading] = useState(false);
   const [selectorError, setSelectorError] = useState<string | null>(null);
@@ -57,7 +59,7 @@ export function CreatePatchPlanForm({
 
   useEffect(() => {
     if (!hostSearch.trim() && hostOffset === 0) {
-      setSelectorHosts(initialHosts);
+      setSelectorHosts(initialHosts.slice(0, HOST_SELECTOR_LIMIT));
       setSelectorTotal(initialHostsTotal);
       setSelectorError(null);
     }
@@ -236,7 +238,7 @@ export function CreatePatchPlanForm({
               }}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="Ej: Parcheo OpenSSH CVE-2024-6387"
-              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             />
             {titleInvalid && (
               <p id="plan-title-err" className="mt-1 text-[11px] text-red-300">
@@ -268,7 +270,7 @@ export function CreatePatchPlanForm({
               }}
               onChange={(e) => setPackagesInput(e.target.value)}
               placeholder="openssh-server, openssl"
-              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             />
             {packagesInvalid && (
               <p id="plan-packages-err" className="mt-1 text-[11px] text-red-300">
@@ -427,7 +429,7 @@ export function CreatePatchPlanForm({
                 setHostSearch(e.target.value);
               }}
               placeholder="Buscar servidor objetivo..."
-              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             />
           </div>
           {selectorError && (

@@ -40,7 +40,10 @@ from app.schemas.host import (
 )
 from app.schemas.snapshot import PackageRecordResponse, SnapshotSummaryResponse
 from app.services.drift.engine import get_snapshot_drift
-from app.services.eol.service import _rescore_snapshot_existing_findings
+from app.services.eol.service import (
+    _recompute_snapshot_drift,
+    _rescore_snapshot_existing_findings,
+)
 from app.services.normalizer.scoring import build_sarif_report
 from app.services.reporting import render_html_report, render_markdown_report
 from app.services.worm import append_audit_log, serialize_audit_log
@@ -227,8 +230,13 @@ async def update_host(
         ).scalar_one_or_none()
         if latest is not None:
             await _rescore_snapshot_existing_findings(
-                session, host, latest, is_eol=(host.eol_status == "eol")
+                session,
+                host,
+                latest,
+                is_eol=(host.eol_status == "eol"),
+                include_eol=True,
             )
+            await _recompute_snapshot_drift(session, latest)
     await append_audit_log(
         session,
         actor_id=actor.actor_id,

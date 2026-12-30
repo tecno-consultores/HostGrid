@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -63,8 +64,9 @@ func TestZypperPackageManagerWorkflow(t *testing.T) {
 	dryRunner := &updater.NativeDryRunner{
 		Env: zypperEnv,
 		Run: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
-			if !strings.Contains(strings.Join(args, " "), "--dry-run") {
-				t.Fatalf("expected --dry-run in zypper args, got %v", args)
+			wantArgs := []string{"--non-interactive", "-v", "update", "--dry-run", "--", "openssh"}
+			if !reflect.DeepEqual(args, wantArgs) {
+				t.Fatalf("unexpected zypper dry-run args: got %v, want %v", args, wantArgs)
 			}
 			return []byte("The following package is going to be upgraded:\n  openssh (8.4p1-1.1 -> 8.4p1-2.1)\n"), nil
 		},

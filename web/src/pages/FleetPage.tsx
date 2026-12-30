@@ -262,7 +262,7 @@ export function FleetPage() {
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             placeholder="srv-prod-..."
-            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           />
         </div>
         <div>
@@ -418,7 +418,7 @@ export function FleetPage() {
                     </td>
                     <td data-label="CVEs Crít. / Altos" className="px-3 py-2.5 text-right font-mono tabular-nums">
                       <span className="font-semibold text-red-300">{host.critical_cves_count}</span>
-                      <span className="mx-1 text-slate-500">/</span>
+                      <span className="mx-1 text-slate-400">/</span>
                       <span className="font-semibold text-orange-300">{host.high_cves_count}</span>
                     </td>
                     <td data-label="Repositorios" className="px-3 py-2.5">

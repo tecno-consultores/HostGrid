@@ -61,7 +61,7 @@
       "unique-id": "hostgrid-postgres",
       "node-type": "database",
       "name": "HostGrid PostgreSQL 17 Data Store",
-      "description": "PostgreSQL 17 persistence store with Alembic DDL migrations (0001-0008), one-shot db-migrate least-privilege runtime role hostgrid_app (NOSUPERUSER NOBYPASSRLS), database-enforced WORM BEFORE UPDATE/DELETE trigger, HMAC-SHA256 hash-chained audit_logs serialized via pg_advisory_xact_lock, and Vault-encrypted secrets."
+      "description": "PostgreSQL 17 persistence store with Alembic DDL migrations (0001-0009), one-shot db-migrate least-privilege runtime role hostgrid_app (NOSUPERUSER NOBYPASSRLS), database-enforced WORM BEFORE UPDATE/DELETE trigger, HMAC-SHA256 hash-chained audit_logs serialized via pg_advisory_xact_lock, and Vault-encrypted secrets."
     },
     {
       "unique-id": "hostgrid-syslog-siem",

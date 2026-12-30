@@ -225,13 +225,14 @@ func TestZypperArgBuildersAndParsers(t *testing.T) {
 	if got := strings.Join(zypperRepoCheckArgs(), " "); !strings.Contains(got, "lr -E") {
 		t.Fatalf("unexpected zypper repo args: %s", got)
 	}
-	if got := strings.Join(zypperDryRunArgs([]string{"openssl"}), " "); !strings.Contains(got, "update -v --dry-run -- openssl") {
-		t.Fatalf("expected -v and --dry-run in zypper dry-run args, got: %s", got)
+	wantDryRun := []string{"--non-interactive", "-v", "update", "--dry-run", "--", "openssl"}
+	if got := zypperDryRunArgs([]string{"openssl"}); !reflect.DeepEqual(got, wantDryRun) {
+		t.Fatalf("unexpected zypper dry-run args: got %v, want %v", got, wantDryRun)
 	}
 	if got := strings.Join(zypperApplyArgs([]string{"openssl"}), " "); !strings.Contains(got, "update -- openssl") {
 		t.Fatalf("unexpected zypper apply args: %s", got)
 	}
-	if got := strings.Join(zypperRollbackArgs([]string{"openssl-3.0"}), " "); !strings.Contains(got, "--oldpackage") {
+	if got := strings.Join(zypperRollbackArgs([]string{"openssl=3.0"}), " "); !strings.Contains(got, "--oldpackage") {
 		t.Fatalf("unexpected zypper rollback args: %s", got)
 	}
 	if got := strings.Join(zypperRemoveArgs([]string{"extra"}), " "); !strings.Contains(got, "remove -- extra") {
@@ -742,5 +743,105 @@ func TestRollbackCacheScopesTargetsSkipsSymlinksAndPrunesRetention(t *testing.T)
 	}
 	if _, ok := inspectRollbackPlanEntry(tmp, stubErrDirEntry{name: "vanished"}); ok {
 		t.Fatal("expected inspectRollbackPlanEntry false when DirEntry.Info fails")
+	}
+}
+
+func TestFormatRollbackSpecAndZypperPrefetchUsesEqualsSeparator(t *testing.T) {
+	specCases := []struct {
+		pm   PackageManager
+		pkg  string
+		ver  string
+		want string
+	}{
+		{PackageManagerZypper, "openssh", "8.4p1-1.1", "openssh=8.4p1-1.1"},
+		{PackageManagerAPT, "openssh-server", "1:9.2p1-2+deb12u1", "openssh-server=1:9.2p1-2+deb12u1"},
+		{PackageManagerAPK, "openssl", "3.3.2-r0", "openssl=3.3.2-r0"},
+		{PackageManagerDNF, "openssh", "8.4p1-1.1", "openssh-8.4p1-1.1"},
+		{PackageManagerYUM, "openssh", "8.4p1-1.1", "openssh-8.4p1-1.1"},
+	}
+	for _, tc := range specCases {
+		got, err := formatRollbackSpec(tc.pm, tc.pkg, tc.ver)
+		if err != nil || got != tc.want {
+			t.Fatalf("formatRollbackSpec(%s, %q, %q) = (%q, %v), want %q", tc.pm, tc.pkg, tc.ver, got, err, tc.want)
+		}
+	}
+
+	zypperEnv := probe.Env{
+		LookPath: func(bin string) (string, error) {
+			if bin == "zypper" {
+				return "/usr/bin/zypper", nil
+			}
+			return "", errors.New("missing")
+		},
+	}
+	bin, args, extraEnv, ok := resolvePrefetchInvocation(
+		zypperEnv,
+		PackageManagerZypper,
+		"/tmp/plan",
+		map[string]string{"openssh": "8.4p1-1.1"},
+	)
+	wantArgs := []string{"--non-interactive", "--pkg-cache-dir", "/tmp/plan", "download", "--", "openssh=8.4p1-1.1"}
+	if !ok || bin != "/usr/bin/zypper" || !reflect.DeepEqual(args, wantArgs) {
+		t.Fatalf("unexpected zypper prefetch invocation: ok=%v bin=%q args=%v wantArgs=%v", ok, bin, args, wantArgs)
+	}
+	if !reflect.DeepEqual(extraEnv, []string{"LC_ALL=C"}) {
+		t.Fatalf("expected LC_ALL=C for zypper prefetch, got %v", extraEnv)
+	}
+}
+
+func TestDNF5Libdnf5CacheDirectoryAchievesFullOfflineCoverage(t *testing.T) {
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "hostroot")
+	dnf5PkgDir := filepath.Join(rootDir, "var", "cache", "libdnf5", "updates-abc", "packages")
+	if err := os.MkdirAll(dnf5PkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rpmName := "openssh-server-9.9p1-5.fc41.x86_64.rpm"
+	if err := os.WriteFile(filepath.Join(dnf5PkgDir, rpmName), []byte("dnf5-rpm-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	versions := map[string]string{"openssh-server": "9.9p1-5.fc41"}
+	targets := []string{"openssh-server"}
+	if cov := InspectHostRollbackCoverage(rootDir, PackageManagerDNF, versions, targets); cov != RollbackCoverageFullOffline {
+		t.Fatalf("expected full_offline from var/cache/libdnf5, got %s", cov)
+	}
+
+	var prefetchCalled bool
+	env := probe.Env{
+		RootDir: rootDir,
+		LookPath: func(bin string) (string, error) {
+			if bin == "dnf" {
+				return "/usr/bin/dnf", nil
+			}
+			return "", errors.New("missing")
+		},
+	}
+	rbBase := filepath.Join(tmp, "rollback-store")
+	manifest, err := SaveRollbackCacheWithPrefetch(
+		context.Background(),
+		env,
+		func(_ context.Context, _ []string, _ string, _ ...string) ([]byte, error) {
+			prefetchCalled = true
+			return nil, errors.New("prefetch should not be called when libdnf5 cache already has archive")
+		},
+		rbBase,
+		"plan-dnf5-cache",
+		PackageManagerDNF,
+		versions,
+		targets,
+	)
+	if err != nil {
+		t.Fatalf("SaveRollbackCacheWithPrefetch failed: %v", err)
+	}
+	if prefetchCalled {
+		t.Fatal("expected no prefetch call when archive exists under var/cache/libdnf5")
+	}
+	if manifest.RollbackCoverage != RollbackCoverageFullOffline {
+		t.Fatalf("expected full_offline coverage from libdnf5 cache, got %s (cached=%v)", manifest.RollbackCoverage, manifest.CachedFiles)
+	}
+	cachedPath, ok := manifest.CachedFiles["openssh-server"]
+	if !ok || filepath.Base(cachedPath) != rpmName {
+		t.Fatalf("expected cached %s in manifest, got %v", rpmName, manifest.CachedFiles)
 	}
 }

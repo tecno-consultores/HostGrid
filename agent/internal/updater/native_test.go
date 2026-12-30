@@ -597,3 +597,57 @@ func TestRollbackFallbackStrictlyBoundedToTargetPackagesAndFailsClosed(t *testin
 		t.Fatalf("fail-closed rollback MUST NOT invoke package manager, got %d calls", runCount)
 	}
 }
+
+func TestZypperAndRPMOnlineRollbackSpecFormatting(t *testing.T) {
+	cases := []struct {
+		pmBin    string
+		wantArgs []string
+	}{
+		{
+			pmBin:    "zypper",
+			wantArgs: []string{"--non-interactive", "install", "--oldpackage", "--force", "--", "openssh=8.4p1-1.1"},
+		},
+		{
+			pmBin:    "dnf",
+			wantArgs: []string{"-y", "downgrade", "--", "openssh-8.4p1-1.1"},
+		},
+		{
+			pmBin:    "yum",
+			wantArgs: []string{"-y", "downgrade", "--", "openssh-8.4p1-1.1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.pmBin, func(t *testing.T) {
+			env := probe.Env{
+				RootDir: t.TempDir(),
+				LookPath: func(bin string) (string, error) {
+					if bin == tc.pmBin {
+						return "/usr/bin/" + tc.pmBin, nil
+					}
+					return "", errors.New("not found")
+				},
+			}
+			var gotArgs []string
+			guard := &updater.NativeSafeModeGuard{
+				Env:              env,
+				RollbackCacheDir: t.TempDir(),
+				Run: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+					gotArgs = append([]string(nil), args...)
+					return []byte("ok"), nil
+				},
+			}
+			pre := updater.PrePatchSnapshot{
+				PlanID:          "plan-spec-" + tc.pmBin,
+				PackageVersions: map[string]string{"openssh": "8.4p1-1.1"},
+				TargetPackages:  []string{"openssh"},
+			}
+			if err := guard.Rollback(context.Background(), pre); err != nil {
+				t.Fatalf("%s online rollback failed: %v", tc.pmBin, err)
+			}
+			if !reflect.DeepEqual(gotArgs, tc.wantArgs) {
+				t.Fatalf("%s online rollback args = %v, want %v", tc.pmBin, gotArgs, tc.wantArgs)
+			}
+		})
+	}
+}

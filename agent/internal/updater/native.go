@@ -673,9 +673,8 @@ func buildRollbackSpecs(pm PackageManager, versions map[string]string) ([]string
 }
 
 var rpmFamilyPMs = map[PackageManager]bool{
-	PackageManagerDNF:    true,
-	PackageManagerYUM:    true,
-	PackageManagerZypper: true,
+	PackageManagerDNF: true,
+	PackageManagerYUM: true,
 }
 
 func formatRollbackSpec(pm PackageManager, pkg, ver string) (string, error) {

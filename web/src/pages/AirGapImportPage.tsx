@@ -234,7 +234,7 @@ export function AirGapImportPage() {
             value={agentlessJson}
             onChange={(e) => setAgentlessJson(e.target.value)}
             placeholder='{"hostname":"legacy-01","machine_id_hash":"...","connectivity_mode":"agentless",...}'
-            className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+            className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           />
           <button
             type="submit"

@@ -56,6 +56,7 @@ export function GovernancePage() {
   const plansAbortRef = useRef<AbortController | null>(null);
   const hostsAbortRef = useRef<AbortController | null>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   const hostNameById = new Map<string, string>(discoveredHostNames);
   for (const h of hosts) {
@@ -162,24 +163,40 @@ export function GovernancePage() {
     ]);
   }, [loadPlans, loadHosts, loadAuditLogs, plansOffset, statusFilter, auditOffset]);
 
+  useEffect(() => {
+    return () => {
+      detailAbortRef.current?.abort();
+    };
+  }, []);
+
   const closeDetailDialog = () => {
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
     closeModalDialog(detailDialogRef.current);
     setDetailPlan(null);
     setDetailLoading(false);
   };
 
   const handleInspectPlan = async (planId: string) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     setDetailPlan(null);
     setDetailLoading(true);
     openModalDialog(detailDialogRef.current);
     try {
-      const full = await hostGridApi.getPatchPlan(planId);
+      const full = await hostGridApi.getPatchPlan(planId, controller.signal);
+      if (controller.signal.aborted) return;
       setDetailPlan(full);
     } catch (err) {
+      if (controller.signal.aborted) return;
       closeModalDialog(detailDialogRef.current);
       setError(err instanceof ApiError ? err.detail : "Error consultando detalle del plan.");
     } finally {
-      setDetailLoading(false);
+      if (!controller.signal.aborted) {
+        detailAbortRef.current = null;
+        setDetailLoading(false);
+      }
     }
   };
 

@@ -13,19 +13,23 @@ if [ "$ROOT" = "/" ]; then
 fi
 DISABLE_BIN="${HOSTGRID_DISABLE_HOST_BINARIES:-0}"
 
-# Pure POSIX awk JSON string escaper (zero GNU sed extensions).
+# Pure POSIX awk JSON string escaper (zero GNU sed extensions or gsub ambiguity).
 json_escape() {
     printf '%s' "$1" \
         | tr -d '\000-\010\013\014\015\016-\037\177' \
         | awk '
             BEGIN { RS = "\n"; ORS = "" }
             {
-                s = $0
-                gsub(/\\/, "\\\\", s)
-                gsub(/"/, "\\\"", s)
-                gsub(/\t/, "\\t", s)
                 if (NR > 1) printf "\\n"
-                printf "%s", s
+                n = length($0)
+                for (i = 1; i <= n; i++) {
+                    c = substr($0, i, 1)
+                    if (c == "\\") printf "\\\\"
+                    else if (c == "\"") printf "\\\""
+                    else if (c == "\t") printf "\\t"
+                    else if (c == "\r") printf ""
+                    else printf "%s", c
+                }
             }
         '
 }
@@ -142,7 +146,7 @@ emit_dpkg_awk() {
     cat <<'EOF'
 BEGIN { pkg=""; ver=""; src=""; arch="unknown"; inst=0 }
 /^Package:/ { pkg=$2 }
-/^Status:/ { inst=($0 ~ /install ok installed/) ? 1 : 0 }
+/^Status:/ { inst=(NF >= 4 && $4 == "installed") ? 1 : 0 }
 /^Source:/ { src=$2 }
 /^Version:/ { ver=$2 }
 /^Architecture:/ { arch=$2 }
@@ -351,8 +355,9 @@ emit_sockets() {
                 n=split(ep, p, ":")
                 port=p[n]
                 sub(/:[^:]*$/, "", ep)
-                gsub(/[\[\]]/, "", ep)
                 sub(/%.*$/, "", ep)
+                gsub(/\[/, "", ep)
+                gsub(/\]/, "", ep)
                 if (ep == "*" || ep == "") ep="0.0.0.0"
                 print $1 "\t" ep "\t" port "\t" proc
             }
@@ -372,23 +377,32 @@ emit_sockets() {
                     n=split(ep, p, ":")
                     port=p[n]
                     sub(/:[^:]*$/, "", ep)
-                    gsub(/[\[\]]/, "", ep)
                     sub(/%.*$/, "", ep)
+                    gsub(/\[/, "", ep)
+                    gsub(/\]/, "", ep)
                     if (ep == "*" || ep == "") ep="0.0.0.0"
                     print $1 "\t" ep "\t" port "\t" proc
                 }
             ' | emit_socket_rows_json
         else
             netstat -an 2>/dev/null | awk '
-                /LISTEN/ && ($1 ~ /^(tcp|tcp4|tcp6)/) {
-                    proto = ($1 ~ /6/) ? "tcp6" : "tcp"
+                (/LISTEN/ && ($1 ~ /^(tcp|tcp4|tcp6)/)) || (($1 ~ /^(udp|udp4|udp6)/) && ($5 == "*.*" || $5 == "0.0.0.0:*" || $5 == ":::*" || $5 == "[::]:*")) {
+                    base = ($1 ~ /^udp/) ? "udp" : "tcp"
+                    proto = ($1 ~ /6/) ? base "6" : base
                     ep = $4
-                    sep = (index(ep, ":") > 0) ? ":" : "."
-                    n = split(ep, p, sep)
-                    port = p[n]
-                    pat = (sep == ":") ? ":[^:]*$" : "\\.[^.]*$"
-                    sub(pat, "", ep)
-                    if (ep == "*" || ep == "") ep = (proto == "tcp6" ? "::" : "0.0.0.0")
+                    if (match(ep, /\.[0-9]+$/)) {
+                        port = substr(ep, RSTART + 1)
+                        ep = substr(ep, 1, RSTART - 1)
+                    } else if (match(ep, /:[0-9]+$/)) {
+                        port = substr(ep, RSTART + 1)
+                        ep = substr(ep, 1, RSTART - 1)
+                    } else {
+                        next
+                    }
+                    sub(/%.*$/, "", ep)
+                    gsub(/\[/, "", ep)
+                    gsub(/\]/, "", ep)
+                    if (ep == "*" || ep == "") ep = (proto ~ /6$/ ? "::" : "0.0.0.0")
                     print proto "\t" ep "\t" port "\t"
                 }
             ' | emit_socket_rows_json
@@ -596,6 +610,44 @@ END { flush_stanza() }
 EOF
 }
 
+emit_ini_repo_awk() {
+    cat <<'EOF'
+BEGIN { disabled = 0; n_urls = 0 }
+function flush_ini(    i) {
+    if (!disabled) {
+        for (i = 1; i <= n_urls; i++) print urls[i]
+    }
+    disabled = 0; n_urls = 0
+}
+{
+    line = $0
+    if (NR == 1) sub(/^\357\273\277/, "", line)
+    sub(/\r$/, "", line)
+    sub(/^[[:space:]]+/, "", line)
+    sub(/[[:space:]]+$/, "", line)
+    if (line == "" || line ~ /^[#;]/) next
+    if (line ~ /^\[.*\]$/) {
+        flush_ini()
+        next
+    }
+    eq = index(line, "=")
+    if (eq == 0) next
+    key = tolower(substr(line, 1, eq - 1))
+    sub(/[[:space:]]+$/, "", key)
+    val = substr(line, eq + 1)
+    sub(/^[[:space:]]+/, "", val)
+    if (key == "enabled") {
+        lval = tolower(val)
+        disabled = (lval == "0" || lval == "false" || lval == "no" || lval == "off") ? 1 : 0
+    } else if ((key == "baseurl" || key == "mirrorlist" || key == "metalink") && val != "") {
+        n_urls++
+        urls[n_urls] = key "=" val
+    }
+}
+END { flush_ini() }
+EOF
+}
+
 emit_repo_sources() {
     printf '['
     {
@@ -613,11 +665,12 @@ emit_repo_sources() {
                 awk "$deb822_awk" "$f"
             done
         fi
+        ini_awk=$(emit_ini_repo_awk)
         for repodir in "$ROOT/etc/yum.repos.d" "$ROOT/etc/zypp/repos.d"; do
             [ -d "$repodir" ] || continue
             for f in "$repodir"/*.repo; do
                 [ -r "$f" ] || continue
-                awk 'tolower($0) ~ /^[[:space:]]*(baseurl|mirrorlist|metalink)=/ {gsub(/^[[:space:]]+/,""); print $0}' "$f"
+                awk "$ini_awk" "$f"
             done
         done
         if [ -r "$ROOT/etc/apk/repositories" ]; then

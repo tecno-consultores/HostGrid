@@ -327,7 +327,10 @@ export function OpsTelemetryPanel({
               <summary className="font-medium text-sky-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">
                 Ver exposición Prometheus 0.0.4 en texto plano
               </summary>
-              <pre className="hg-scroller mt-2 max-h-56 overflow-auto rounded border border-slate-800 bg-[#090e1a] p-2.5 font-mono text-[11px] leading-relaxed text-slate-200">
+              <pre
+                tabIndex={0}
+                className="hg-scroller mt-2 max-h-56 overflow-auto rounded border border-slate-800 bg-[#090e1a] p-2.5 font-mono text-[11px] leading-relaxed text-slate-200"
+              >
                 {rawMetrics}
               </pre>
             </details>

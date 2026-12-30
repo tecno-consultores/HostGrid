@@ -282,7 +282,7 @@ export function ToolBundlesSection({ isAdmin, onAnnounce }: ToolBundlesSectionPr
               }}
               onChange={(e) => setBundleVersion(e.target.value)}
               placeholder="3.1.4"
-              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+              className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-400"
             />
             {bundleVersionInvalid && (
               <p id="bundle-version-err" className="mt-1 text-[11px] text-red-300">
@@ -351,7 +351,7 @@ export function ToolBundlesSection({ isAdmin, onAnnounce }: ToolBundlesSectionPr
             value={bundleSig}
             onChange={(e) => setBundleSig(e.target.value)}
             placeholder="Dejar vacío para firma automática del servidor o pegar .manifest.sig"
-            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500"
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-400"
           />
         </div>
 

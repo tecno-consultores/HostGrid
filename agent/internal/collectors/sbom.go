@@ -102,8 +102,13 @@ func recordDpkgHeader(stanza map[string]string, line string) {
 	}
 }
 
+func isDpkgInstalledStatus(status string) bool {
+	fields := strings.Fields(status)
+	return len(fields) == 3 && fields[2] == "installed"
+}
+
 func appendDpkgStanza(packages []PackageItem, stanza map[string]string) []PackageItem {
-	if stanza["Status"] != "install ok installed" || stanza["Package"] == "" || stanza["Version"] == "" {
+	if !isDpkgInstalledStatus(stanza["Status"]) || stanza["Package"] == "" || stanza["Version"] == "" {
 		return packages
 	}
 	epoch, version := splitEpoch(stanza["Version"])

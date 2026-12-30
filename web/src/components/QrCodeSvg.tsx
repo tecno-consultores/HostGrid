@@ -190,11 +190,6 @@ export function encodeQrMatrix(text: string): readonly (readonly boolean[])[] {
   drawFinder(0, size - 7);
   drawFinder(size - 7, 0);
 
-  for (let i = 8; i < size - 8; i += 1) {
-    setFixed(6, i, i % 2 === 0);
-    setFixed(i, 6, i % 2 === 0);
-  }
-
   for (const r of spec.alignment) {
     for (const c of spec.alignment) {
       if (reserved[r]?.[c]) continue;
@@ -205,6 +200,11 @@ export function encodeQrMatrix(text: string): readonly (readonly boolean[])[] {
         }
       }
     }
+  }
+
+  for (let i = 8; i < size - 8; i += 1) {
+    setFixed(6, i, i % 2 === 0);
+    setFixed(i, 6, i % 2 === 0);
   }
 
   setFixed(size - 8, 8, true); // Dark module

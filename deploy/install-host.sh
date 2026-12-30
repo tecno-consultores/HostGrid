@@ -11,6 +11,7 @@ INIT_MODE="auto"
 PREFIX="/usr/local"
 DESTDIR=""
 DRY_RUN=0
+GROUP_FILE="${HOSTGRID_GROUP_FILE:-/etc/group}"
 
 usage() {
     cat <<'EOF'
@@ -192,9 +193,21 @@ STAGE_LOGROTATE="${DESTDIR}/etc/logrotate.d"
 STAGE_RELAY_CACHE="${DESTDIR}/var/cache/hostgrid-relay"
 run_cmd mkdir -p "$STAGE_BIN_DIR"
 
+hostgrid_group_exists() {
+    getent group hostgrid >/dev/null 2>&1 || grep -q '^hostgrid:' "$GROUP_FILE" 2>/dev/null
+}
+
 if [ "$ROLE" = "agent" ]; then
     run_cmd mkdir -p "$STAGE_ETC" "$STAGE_TOOLS"
-    run_cmd chmod 0700 "$STAGE_ETC" "$STAGE_TOOLS"
+    run_cmd chmod 0700 "$STAGE_TOOLS"
+    if hostgrid_group_exists; then
+        if [ -z "$DESTDIR" ]; then
+            run_cmd chown root:hostgrid "$STAGE_ETC"
+        fi
+        run_cmd chmod 0750 "$STAGE_ETC"
+    else
+        run_cmd chmod 0700 "$STAGE_ETC"
+    fi
     run_cmd cp "$BINARY" "$STAGE_BIN_DIR/hostgrid-agent"
     run_cmd chmod 0755 "$STAGE_BIN_DIR/hostgrid-agent"
 

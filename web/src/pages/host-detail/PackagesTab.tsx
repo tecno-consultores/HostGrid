@@ -90,7 +90,7 @@ export function PackagesTab({
             })
           }
           placeholder="Filtrar paquete (ej. openssh-server, openssl)..."
-          className="w-full max-w-sm rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="w-full max-w-sm rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         />
         <p className="text-[11px] text-slate-400">
           SBOM correspondiente al último snapshot registrado

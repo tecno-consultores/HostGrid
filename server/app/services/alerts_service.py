@@ -36,12 +36,24 @@ from app.services.worm import append_audit_log
 ALERT_WEBHOOK_VAULT_PURPOSE = "alert_webhook_secret"
 _OUTBOX_BACKOFF_SECONDS: tuple[int, ...] = (5, 30, 120, 600, 1800)
 _OUTBOX_LEASE_SECONDS = 120
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 
 
 def _is_ip_blocked(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return not addr.is_global
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr in _NAT64_WELL_KNOWN:
+            return True
+    return (
+        not addr.is_global
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+        or addr.is_link_local
+        or addr.is_loopback
+        or addr.is_private
+    )
 
 
 def _validate_ip_literal(raw: str, *, allow_private: bool) -> bool:
@@ -86,7 +98,7 @@ def _ensure_idna_hostname(normalized: str) -> None:
 
 
 def _ensure_hostname_allowed(host: str, *, allow_private: bool) -> None:
-    normalized = host.strip().lower()
+    normalized = host.strip().rstrip(".").lower()
     if not normalized:
         raise DomainError(
             status_code=422,
@@ -158,7 +170,8 @@ async def _resolve_safe_pinned_target(
     port = parsed.port or default_port
     loop = asyncio.get_running_loop()
     try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        ascii_host = host.encode("idna").decode("ascii")
+        infos = await loop.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError) as exc:
         raise DomainError(
             status_code=502,
@@ -171,8 +184,8 @@ async def _resolve_safe_pinned_target(
     pinned_url = urlunparse(
         (parsed.scheme, f"{host_part}:{port}", parsed.path or "/", parsed.params, parsed.query, "")
     )
-    host_header = host if port == default_port else f"{host}:{port}"
-    return pinned_url, host_header, host
+    host_header = ascii_host if port == default_port else f"{ascii_host}:{port}"
+    return pinned_url, host_header, ascii_host
 
 
 def _pick_validated_ip(

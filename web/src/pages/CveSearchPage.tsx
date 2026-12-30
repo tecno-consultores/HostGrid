@@ -324,7 +324,7 @@ export function CveSearchPage() {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Ej: CVE-2024-6387, openssh-server, openssl..."
-          className="min-w-[260px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          className="min-w-[260px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         />
         <button
           type="submit"
@@ -444,7 +444,7 @@ export function CveSearchPage() {
                     value={feedEcosystem}
                     onChange={(e) => setFeedEcosystem(e.target.value)}
                     placeholder="Ej: Debian:12, Ubuntu:22.04, RedHat:9"
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                   />
                 </div>
               </div>
@@ -462,7 +462,7 @@ export function CveSearchPage() {
                   value={feedPayload}
                   onChange={(e) => setFeedPayload(e.target.value)}
                   placeholder='{"vulns":[...]} o reporte Trivy JSON / OVAL XML / [{"cve_id":"CVE-..."}]'
-                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 />
               </div>
 
@@ -693,7 +693,7 @@ export function CveSearchPage() {
                   value={eolJsonPayload}
                   onChange={(e) => setEolJsonPayload(e.target.value)}
                   placeholder='[{"os_family":"debian","os_version":"12","codename":"bookworm","standard_eol_date":"2026-06-10","notes":"LTS"}]'
-                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                  className="w-full rounded border border-slate-700 bg-slate-950 p-2.5 font-mono text-xs text-slate-100 placeholder-slate-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 />
               </div>
 

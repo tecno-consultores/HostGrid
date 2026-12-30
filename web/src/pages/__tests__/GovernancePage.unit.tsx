@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, hostGridApi, setStoredToken } from "../../api/client";
 import { AuthProvider } from "../../context/AuthContext";
-import type { PatchPlanItem } from "../../types/api";
+import type { HostListItem, PatchPlanItem } from "../../types/api";
 import { GovernancePage } from "../GovernancePage";
 import { CreatePatchPlanForm } from "../governance/CreatePatchPlanForm";
 import { PatchPlanDetailDialog } from "../governance/PatchPlanDetailDialog";
@@ -906,5 +906,309 @@ describe("GovernancePage and subcomponents", () => {
     await waitFor(() => expect(abortSigs).toHaveLength(3));
     rAborts.unmount();
     expect(abortSigs.every((s) => s.aborted)).toBe(true);
+  });
+
+  it("slices CreatePatchPlanForm Page 1 to 20 hosts, paginates Page 2 with offset=20, and preserves Page 1 selections across pages", async () => {
+    const user = userEvent.setup({ delay: null });
+    const makeHost = (idx: number): HostListItem => ({
+      id: `h-${String(idx).padStart(2, "0")}`,
+      hostname: `srv-${String(idx).padStart(2, "0")}.internal`,
+      os_family: "debian",
+      os_name: "Debian",
+      os_version: "12",
+      kernel_version: "6.1.0",
+      arch: "amd64",
+      init_system: "systemd",
+      connectivity_mode: "lan",
+      environment: "prod",
+      eol_status: "supported",
+      eol_date: null,
+      repo_access_ok: true,
+      gpg_verified: true,
+      last_hardening_index: 82,
+      last_hardening_delta: 0,
+      last_lynis_version: "3.1.4",
+      critical_cves_count: 0,
+      high_cves_count: 0,
+      last_seen_at: null,
+    });
+    const allHosts = Array.from({ length: 25 }, (_, i) => makeHost(i + 1));
+    const listHostsSpy = vi.spyOn(hostGridApi, "listHosts").mockResolvedValueOnce({
+      items: allHosts.slice(20, 25),
+      total: 25,
+      limit: 20,
+      offset: 20,
+    });
+
+    render(
+      <CreatePatchPlanForm
+        initialHosts={allHosts}
+        initialHostsTotal={25}
+        onCreated={async () => undefined}
+        onError={() => undefined}
+      />
+    );
+
+    const group = screen.getByRole("group", { name: /Servidores objetivo/i });
+    expect(within(group).getAllByRole("checkbox")).toHaveLength(20);
+    expect(within(group).getByLabelText(/srv-01\.internal/i)).toBeInTheDocument();
+    expect(within(group).getByLabelText(/srv-20\.internal/i)).toBeInTheDocument();
+    expect(within(group).queryByLabelText(/srv-21\.internal/i)).not.toBeInTheDocument();
+
+    await user.click(within(group).getByLabelText(/srv-01\.internal/i));
+    await user.click(within(group).getByLabelText(/srv-20\.internal/i));
+    expect(within(group).getByLabelText(/srv-01\.internal/i)).toBeChecked();
+    expect(within(group).getByLabelText(/srv-20\.internal/i)).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() =>
+      expect(listHostsSpy).toHaveBeenCalledWith(
+        { search: undefined },
+        expect.objectContaining({ limit: 20, offset: 20, signal: expect.any(AbortSignal) })
+      )
+    );
+    await waitFor(() => expect(within(group).getAllByRole("checkbox")).toHaveLength(5));
+    expect(within(group).getByLabelText(/srv-21\.internal/i)).toBeInTheDocument();
+    await user.click(within(group).getByLabelText(/srv-21\.internal/i));
+    expect(within(group).getByLabelText(/srv-21\.internal/i)).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "Anterior" }));
+    await waitFor(() => expect(within(group).getAllByRole("checkbox")).toHaveLength(20));
+    expect(listHostsSpy).toHaveBeenCalledTimes(1);
+    expect(within(group).getByLabelText(/srv-01\.internal/i)).toBeChecked();
+    expect(within(group).getByLabelText(/srv-20\.internal/i)).toBeChecked();
+  });
+
+  it("aborts superseded/closed/unmounted getPatchPlan requests so stale responses or errors never corrupt or close Plan B", async () => {
+    const user = userEvent.setup({ delay: null });
+    setStoredToken("jwt-adm-detail-race");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "adm",
+      email: "adm@hostgrid.local",
+      role: "admin",
+      is_active: true,
+      mfa_enabled: false,
+    });
+    const planA: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-race-a",
+      title: "Plan Alfa",
+      packages: ["openssl-alfa"],
+    };
+    const planB: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-race-b",
+      title: "Plan Beta",
+      packages: ["nginx-beta"],
+    };
+    vi.spyOn(hostGridApi, "listPatchPlans").mockResolvedValue({
+      items: [planA, planB],
+      total: 2,
+      limit: 25,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "listHosts").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 100,
+      offset: 0,
+    });
+    vi.spyOn(hostGridApi, "listAuditLogs").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 25,
+      offset: 0,
+    });
+
+    let sig1: AbortSignal | undefined;
+    let reject1: ((reason?: unknown) => void) | undefined;
+    let sig2: AbortSignal | undefined;
+    let resolve2: ((val: PatchPlanItem) => void) | undefined;
+    let sig3: AbortSignal | undefined;
+    let sig4: AbortSignal | undefined;
+
+    vi.spyOn(hostGridApi, "getPatchPlan")
+      .mockImplementationOnce((_id, signal) => {
+        sig1 = signal;
+        return new Promise<PatchPlanItem>((_res, rej) => {
+          reject1 = rej;
+        });
+      })
+      .mockImplementationOnce((_id, signal) => {
+        sig2 = signal;
+        return new Promise<PatchPlanItem>((res) => {
+          resolve2 = res;
+        });
+      })
+      .mockImplementationOnce((_id, signal) => {
+        sig3 = signal;
+        return Promise.resolve(planB);
+      })
+      .mockImplementationOnce((_id, signal) => {
+        sig4 = signal;
+        return new Promise<PatchPlanItem>(() => undefined);
+      });
+
+    const { unmount } = render(
+      <AuthProvider>
+        <GovernancePage />
+      </AuthProvider>
+    );
+
+    expect(await screen.findByText("Plan Alfa")).toBeInTheDocument();
+    const dialog = document.querySelector("dialog");
+    expect(dialog).not.toBeNull();
+
+    // 1. Close modal while Plan A is in-flight -> aborts sig1 and ignores late rejection
+    await user.click(screen.getByRole("button", { name: "Ver detalle de Plan Alfa" }));
+    await waitFor(() => expect(sig1).toBeDefined());
+    expect(dialog).toHaveAttribute("open", "");
+    await user.click(screen.getByRole("button", { name: /^Cerrar$/i, hidden: true }));
+    expect(sig1?.aborted).toBe(true);
+    expect(dialog).not.toHaveAttribute("open");
+    await act(async () => {
+      reject1?.(new DOMException("Aborted", "AbortError"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // 2. Overlapping Plan A (slow, resolves late) -> Plan B (fast) aborts Plan A; Plan B stays open with Plan B content
+    await user.click(screen.getByRole("button", { name: "Ver detalle de Plan Alfa" }));
+    await waitFor(() => expect(sig2).toBeDefined());
+    await user.click(screen.getByRole("button", { name: "Ver detalle de Plan Beta" }));
+    await waitFor(() => expect(sig3).toBeDefined());
+    expect(sig2?.aborted).toBe(true);
+    expect(sig3?.aborted).toBe(false);
+
+    expect(await screen.findByText("Detalle de Plan: Plan Beta")).toBeInTheDocument();
+    expect(dialog).toHaveAttribute("open", "");
+
+    await act(async () => {
+      resolve2?.({ ...planA, title: "Plan Alfa Obsoleto", packages: ["openssl-stale"] });
+      await Promise.resolve();
+    });
+    expect(dialog).toHaveAttribute("open", "");
+    expect(screen.getByText("Detalle de Plan: Plan Beta")).toBeInTheDocument();
+    expect(screen.queryByText(/Plan Alfa Obsoleto/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Close settled dialog cleanly (detailAbortRef already cleared in finally)
+    await user.click(screen.getByRole("button", { name: /^Cerrar$/i, hidden: true }));
+    expect(dialog).not.toHaveAttribute("open");
+
+    // 3. Unmount while Plan A is in-flight aborts sig4
+    await user.click(screen.getByRole("button", { name: "Ver detalle de Plan Alfa" }));
+    await waitFor(() => expect(sig4).toBeDefined());
+    unmount();
+    expect(sig4?.aborted).toBe(true);
+  });
+
+  it("isolates custom waveCounts per wave number and conserves waveCount in triggerQuickWave when max_failed_hosts >= waveCount", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onReportWave = vi.fn();
+
+    const wave1Plan: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-wave-iso",
+      status: "CANARY_WAVE",
+      active_wave_number: 1,
+      waves: [
+        { wave_number: 1, is_canary: true, host_ids: ["h1"] },
+        { wave_number: 2, is_canary: false, host_ids: ["h2", "h3", "h4"] },
+      ],
+    };
+    const wave2Plan: PatchPlanItem = {
+      ...wave1Plan,
+      status: "ROLLOUT_IN_PROGRESS",
+      active_wave_number: 2,
+    };
+
+    const baseProps = {
+      user: { id: "u-adm", username: "adm", email: "a@b.c", role: "admin" as const, is_active: true },
+      total: 1,
+      limit: 25,
+      offset: 0,
+      statusFilter: "",
+      loading: false,
+      busyPlanId: null,
+      canOperate: true,
+      canApprove: true,
+      hostNameById: new Map<string, string>(),
+      onChangeStatusFilter: () => undefined,
+      onPageChange: () => undefined,
+      onInspectPlan: () => undefined,
+      onSubmitDryRun: () => undefined,
+      onDecision: async () => true,
+      onCancelPlan: async () => true,
+      onStartCanary: async () => true,
+      onReportWave,
+    };
+
+    const { rerender } = render(<PatchPlanQueue {...baseProps} plans={[wave1Plan]} />);
+
+    // Customize Wave 1 counts
+    const healthyIn = screen.getByLabelText(/^Saludables$/i);
+    const failedIn = screen.getByLabelText(/^Fallidos$/i);
+    const unreachIn = screen.getByLabelText(/^Inalcanzables$/i);
+    await user.clear(healthyIn);
+    await user.type(healthyIn, "0");
+    await user.clear(failedIn);
+    await user.type(failedIn, "1");
+    await user.clear(unreachIn);
+    await user.type(unreachIn, "0");
+
+    // Advance to Wave 2 -> defaults cleanly to Wave 2 host count (3), zero leak from Wave 1
+    rerender(<PatchPlanQueue {...baseProps} plans={[wave2Plan]} />);
+    expect(screen.getByLabelText(/^Saludables$/i)).toHaveValue(3);
+    expect(screen.getByLabelText(/^Fallidos$/i)).toHaveValue(0);
+    expect(screen.getByLabelText(/^Inalcanzables$/i)).toHaveValue(0);
+
+    await user.click(screen.getByRole("button", { name: /Reportar Conteos Ola #2/i }));
+    expect(onReportWave).toHaveBeenLastCalledWith(wave2Plan, {
+      wave_number: 2,
+      healthy_hosts: 3,
+      failed_hosts: 0,
+      unreachable_hosts: 0,
+    });
+
+    // triggerQuickWave(..., true) with max_failed_hosts: 2 and waveCount: 1 conserves sum === 1
+    const highThresholdOneHost: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-safe-1",
+      status: "CANARY_WAVE",
+      active_wave_number: 1,
+      policy: {
+        canary_percent: 50,
+        max_wave_percent: 50,
+        safe_mode_enabled: true,
+        max_failed_hosts: 2,
+        rollback_on_unreachable: true,
+      },
+      waves: [{ wave_number: 1, is_canary: true, host_ids: ["h1"] }],
+    };
+    rerender(<PatchPlanQueue {...baseProps} plans={[highThresholdOneHost]} />);
+    await user.click(screen.getByRole("button", { name: /Activar Rollback Safe Mode/i }));
+    expect(onReportWave).toHaveBeenLastCalledWith(highThresholdOneHost, {
+      wave_number: 1,
+      healthy_hosts: 0,
+      failed_hosts: 0,
+      unreachable_hosts: 1,
+    });
+
+    // And with max_failed_hosts: 2 and waveCount: 2 conserves sum === 2 (0 + 1 + 1)
+    const highThresholdTwoHosts: PatchPlanItem = {
+      ...highThresholdOneHost,
+      id: "p-safe-2",
+      waves: [{ wave_number: 1, is_canary: true, host_ids: ["h1", "h2"] }],
+    };
+    rerender(<PatchPlanQueue {...baseProps} plans={[highThresholdTwoHosts]} />);
+    await user.click(screen.getByRole("button", { name: /Activar Rollback Safe Mode/i }));
+    expect(onReportWave).toHaveBeenLastCalledWith(highThresholdTwoHosts, {
+      wave_number: 1,
+      healthy_hosts: 0,
+      failed_hosts: 1,
+      unreachable_hosts: 1,
+    });
   });
 });

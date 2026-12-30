@@ -62,11 +62,14 @@ export function WormAuditTable({
                 </td>
                 <td data-label="Detalles" className="px-3 py-2 text-slate-300">
                   {Object.keys(log.details ?? {}).length === 0 ? (
-                    <span className="text-slate-500">—</span>
+                    <span className="text-slate-400">—</span>
                   ) : (
                     <details>
                       <summary className="cursor-pointer text-[11px] text-sky-300">JSON</summary>
-                      <pre className="mt-1 max-w-xs overflow-auto rounded border border-slate-800 bg-slate-950 p-1.5 text-[10px]">
+                      <pre
+                        tabIndex={0}
+                        className="mt-1 max-w-xs overflow-auto rounded border border-slate-800 bg-slate-950 p-1.5 text-[10px]"
+                      >
                         {JSON.stringify(log.details, null, 2)}
                       </pre>
                     </details>

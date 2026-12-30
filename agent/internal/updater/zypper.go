@@ -17,7 +17,7 @@ func zypperRepoCheckArgs() []string {
 }
 
 func zypperDryRunArgs(packages []string) []string {
-	return append([]string{"--non-interactive", "update", "-v", "--dry-run", "--"}, packages...)
+	return append([]string{"--non-interactive", "-v", "update", "--dry-run", "--"}, packages...)
 }
 
 func zypperApplyArgs(packages []string) []string {

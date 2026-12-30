@@ -7,6 +7,7 @@ from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -343,6 +344,32 @@ async def ensure_bootstrap_admin(session: AsyncSession, settings: Settings) -> b
     return True
 
 
+async def _try_insert_revoked_jti(
+    session: AsyncSession,
+    *,
+    jti: str,
+    user_id: UUID,
+    expires_at: datetime,
+    revoked_at: datetime,
+    reason: str,
+) -> bool:
+    try:
+        async with session.begin_nested():
+            session.add(
+                RevokedToken(
+                    jti=jti,
+                    user_id=user_id,
+                    expires_at=expires_at,
+                    revoked_at=revoked_at,
+                    reason=reason,
+                )
+            )
+            await session.flush()
+    except IntegrityError:
+        return False
+    return True
+
+
 async def _revoke_token_jti(
     session: AsyncSession,
     *,
@@ -350,27 +377,23 @@ async def _revoke_token_jti(
     user_id: UUID,
     raw_token: str,
     reason: str,
-) -> tuple[str, datetime]:
+) -> tuple[str, datetime, bool]:
     claims = decode_access_token(raw_token, settings.hostgrid_jwt_secret)
     jti = str(claims.get("jti", ""))
     exp_ts = int(claims.get("exp", int(utc_now().timestamp())))
     exp_dt = datetime.fromtimestamp(exp_ts, tz=UTC)
     now = utc_now()
-    if jti:
-        existing = (
-            await session.execute(select(RevokedToken).where(RevokedToken.jti == jti))
-        ).scalar_one_or_none()
-        if existing is None:
-            session.add(
-                RevokedToken(
-                    jti=jti,
-                    user_id=user_id,
-                    expires_at=exp_dt,
-                    revoked_at=now,
-                    reason=reason,
-                )
-            )
-    return jti, now
+    if not jti:
+        return jti, now, True
+    newly_revoked = await _try_insert_revoked_jti(
+        session,
+        jti=jti,
+        user_id=user_id,
+        expires_at=exp_dt,
+        revoked_at=now,
+        reason=reason,
+    )
+    return jti, now, newly_revoked
 
 
 async def logout_user(
@@ -382,23 +405,24 @@ async def logout_user(
     raw_token: str,
 ) -> LogoutResponse:
     """Revoke current JWT JTI in persistent store and record WORM logout event."""
-    jti, now = await _revoke_token_jti(
+    jti, now, newly_revoked = await _revoke_token_jti(
         session,
         settings=settings,
         user_id=user.id,
         raw_token=raw_token,
         reason="logout",
     )
-    await append_audit_log(
-        session,
-        actor_id=actor.actor_id,
-        actor_username=actor.username,
-        action="auth.logout",
-        resource_type="user",
-        resource_id=str(user.id),
-        details={"jti": jti},
-    )
-    await session.commit()
+    if newly_revoked:
+        await append_audit_log(
+            session,
+            actor_id=actor.actor_id,
+            actor_username=actor.username,
+            action="auth.logout",
+            resource_type="user",
+            resource_id=str(user.id),
+            details={"jti": jti},
+        )
+        await session.commit()
     return LogoutResponse(revoked_at=format_rfc3339(now))
 
 
@@ -414,13 +438,20 @@ async def refresh_user_session(
     claims = decode_access_token(raw_token, settings.hostgrid_jwt_secret)
     session_started_at = _ensure_session_within_max_lifetime(claims, settings)
     max_exp_ts = session_started_at + (settings.hostgrid_session_max_lifetime_minutes * 60)
-    previous_jti, _ = await _revoke_token_jti(
+    previous_jti, _, newly_revoked = await _revoke_token_jti(
         session,
         settings=settings,
         user_id=user.id,
         raw_token=raw_token,
         reason="refresh",
     )
+    if not newly_revoked:
+        raise DomainError(
+            status_code=401,
+            title="Unauthorized",
+            detail="Authentication session has been revoked.",
+            error_type="urn:hostgrid:error:auth",
+        )
     token, expires_at = create_access_token(
         user_id=user.id,
         username=user.username,

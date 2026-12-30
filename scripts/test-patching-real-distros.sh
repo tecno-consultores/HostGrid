@@ -62,7 +62,7 @@ build_deb() {
     out_file="$4"
     stage="/tmp/pkg-${pkg}-${ver}"
     rm -rf "$stage"
-    mkdir -p "$stage/DEBIAN" "$stage/usr/local/lib/hostgrid-canary"
+    mkdir -p "$stage/DEBIAN" "$stage/usr/local/lib/hostgrid-canary" "$stage/usr/local/bin"
     cat > "$stage/DEBIAN/control" <<EOF
 Package: ${pkg}
 Version: ${ver}
@@ -73,6 +73,15 @@ Maintainer: HostGrid QA <qa@hostgrid.local>
 Description: HostGrid real dpkg/apt canary verification package (${ver})
 EOF
     printf "%s\n" "$healthy" > "$stage/usr/local/lib/hostgrid-canary/${pkg}.healthy"
+    printf "#!/bin/sh\nexit 0\n" > "$stage/usr/local/bin/${pkg}-suid"
+    chmod 4755 "$stage/usr/local/bin/${pkg}-suid"
+    cat > "$stage/DEBIAN/postinst" <<EOF
+#!/bin/sh
+set -eu
+rm -f "/usr/local/lib/hostgrid-canary/${pkg}.shared"
+printf "%s\n" "${ver}" > "/usr/local/lib/hostgrid-canary/${pkg}.shared"
+EOF
+    chmod 0755 "$stage/DEBIAN/postinst"
     dpkg-deb --build --root-owner-group "$stage" "$out_file" >/dev/null
     rm -rf "$stage"
 }
@@ -85,6 +94,7 @@ build_deb "hostgrid-canary-bad" "2.0.0" "0" "$REPO_DIR/hostgrid-canary-bad_2.0.0
 build_deb "hostgrid-canary-ok" "1.0.0" "1" "$REPO_DIR/hostgrid-canary-ok_1.0.0_all.deb"
 build_deb "hostgrid-canary-ok" "2.0.0" "1" "$REPO_DIR/hostgrid-canary-ok_2.0.0_all.deb"
 
+umask 0022
 # Install v1.0.0 baseline packages using real dpkg
 dpkg -i "$REPO_DIR/hostgrid-canary-bad_1.0.0_all.deb" "$REPO_DIR/hostgrid-canary-ok_1.0.0_all.deb" >/dev/null
 
@@ -127,5 +137,21 @@ exit 0
 EOF
 chmod 0755 /etc/init.d/hostgrid-canary-svc
 
+umask 0022
 /usr/local/bin/updater-real.test -test.v -test.run "^TestRealDebianAptUpgradeAndSafeModeRollback$"
+
+# Verify Safe Mode rollback (hostgrid-canary-bad=1.0.0) and upgrade (hostgrid-canary-ok=2.0.0)
+# preserved 4755 SUID bit and 644 postinst-created shared file permissions under umask 0022.
+for spec in "hostgrid-canary-bad:1.0.0" "hostgrid-canary-ok:2.0.0"; do
+    pkg="${spec%%:*}"
+    want_ver="${spec#*:}"
+    suid_mode="$(stat -c "%a" "/usr/local/bin/${pkg}-suid")"
+    shared_mode="$(stat -c "%a" "/usr/local/lib/hostgrid-canary/${pkg}.shared")"
+    shared_ver="$(cat "/usr/local/lib/hostgrid-canary/${pkg}.shared")"
+    if [ "$suid_mode" != "4755" ] || [ "$shared_mode" != "644" ] || [ "$shared_ver" != "$want_ver" ]; then
+        printf "ERROR: %s post-patch permissions/version mismatch: suid=%s shared=%s ver=%s (want 4755/644/%s)\n" \
+            "$pkg" "$suid_mode" "$shared_mode" "$shared_ver" "$want_ver" >&2
+        exit 1
+    fi
+done
 '

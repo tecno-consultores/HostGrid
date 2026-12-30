@@ -226,16 +226,13 @@ async def _rescore_snapshot_existing_findings(
     latest: Snapshot,
     *,
     is_eol: bool,
+    include_eol: bool = False,
 ) -> None:
     ctx = ScoringContext(is_eol=is_eol, environment=host.environment)
-    rows = (
-        await session.execute(
-            select(Finding).where(
-                Finding.snapshot_id == latest.id,
-                Finding.source_tool != "eol_engine",
-            )
-        )
-    ).scalars().all()
+    stmt = select(Finding).where(Finding.snapshot_id == latest.id)
+    if not include_eol:
+        stmt = stmt.where(Finding.source_tool != "eol_engine")
+    rows = (await session.execute(stmt)).scalars().all()
     by_cve_pkg: dict[tuple[str, str], Finding] = {}
     for row in rows:
         _rescore_finding_row(row, ctx)
@@ -318,6 +315,15 @@ async def _reevaluate_hosts_eol(session: AsyncSession) -> tuple[int, int, int]:
     return len(hosts), eol_count, approaching_count
 
 
+def _deduplicate_eol_entries(entries: list[EolCatalogEntryIn]) -> list[EolCatalogEntryIn]:
+    deduped: dict[tuple[str, str], EolCatalogEntryIn] = {}
+    for entry in entries:
+        family = entry.os_family.strip().lower()
+        ver_key = normalize_os_version_key(family, entry.os_version)
+        deduped[(family, ver_key)] = entry
+    return list(deduped.values())
+
+
 async def import_eol_catalog(
     session: AsyncSession,
     *,
@@ -326,7 +332,8 @@ async def import_eol_catalog(
 ) -> EolCatalogImportResponse:
     """Upsert offline Linux EOL entries and optionally re-evaluate fleet hosts."""
     require_roles(actor, ADMIN_ONLY)
-    for entry in payload.entries:
+    unique_entries = _deduplicate_eol_entries(payload.entries)
+    for entry in unique_entries:
         await _upsert_eol_entry(session, entry)
     await session.flush()
 
@@ -344,7 +351,7 @@ async def import_eol_catalog(
         resource_type="eol_catalog",
         resource_id="offline_import",
         details={
-            "upserted": len(payload.entries),
+            "upserted": len(unique_entries),
             "reevaluate_fleet": payload.reevaluate_fleet,
             "hosts_reevaluated": hosts_reevaluated,
             "eol_hosts_count": eol_count,
@@ -353,7 +360,7 @@ async def import_eol_catalog(
     )
     await session.commit()
     return EolCatalogImportResponse(
-        upserted=len(payload.entries),
+        upserted=len(unique_entries),
         hosts_reevaluated=hosts_reevaluated,
         eol_hosts_count=eol_count,
         approaching_eol_count=approaching_count,

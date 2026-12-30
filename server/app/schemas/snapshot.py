@@ -188,7 +188,7 @@ class AgentlessIngestRequest(StrictBaseModel):
 
     hostname: str = Field(min_length=1, max_length=255)
     machine_id_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    environment: EnvironmentType = "prod"
+    environment: EnvironmentType | None = None
     collected_at: datetime
     agent_version: str = Field(default="agentless-posix-1.0", min_length=1, max_length=32)
     connectivity_mode: Literal["agentless"] = "agentless"

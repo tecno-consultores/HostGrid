@@ -80,12 +80,11 @@ esac
 case "$upstream_authority" in
   *:*)
     upstream_port="${upstream_authority#*:}"
-    case "$upstream_port" in
-      *[!0-9]*)
-        echo "ERROR: HOSTGRID_WEB_UPSTREAM_URL port must be numeric." >&2
-        exit 2
-        ;;
-    esac
+    validate_positive_int "$upstream_port" "HOSTGRID_WEB_UPSTREAM_URL port"
+    if [ "${#upstream_port}" -gt 5 ] || [ "$upstream_port" -gt 65535 ]; then
+      echo "ERROR: HOSTGRID_WEB_UPSTREAM_URL port must be between 1 and 65535." >&2
+      exit 2
+    fi
     ;;
 esac
 

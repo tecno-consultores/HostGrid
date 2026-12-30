@@ -237,9 +237,11 @@ async def _execute_job_handler(
     actor_username = str(job.payload_json.get("actor_username") or "system-worker")
     if job.job_type == JOB_TYPE_CVE_RESCAN_FLEET:
         async def _update_progress(done: int, total: int) -> None:
+            now = utc_now()
             job.progress_current = done
             job.progress_total = total
-            job.updated_at = utc_now()
+            job.updated_at = now
+            job.locked_at = now
 
         res = await rescan_fleet_cves_batched(
             session,
@@ -284,6 +286,22 @@ async def _mark_job_failed(session: AsyncSession, job: BackgroundJob, exc: Excep
     await session.commit()
 
 
+async def _release_cancelled_job(session: AsyncSession, job: BackgroundJob) -> None:
+    await session.rollback()
+    refreshed = (
+        await session.execute(select(BackgroundJob).where(BackgroundJob.id == job.id))
+    ).scalar_one_or_none()
+    if refreshed is None:
+        return
+    now = utc_now()
+    refreshed.status = "pending"
+    refreshed.attempts = max(0, refreshed.attempts - 1)
+    refreshed.locked_by = None
+    refreshed.locked_at = None
+    refreshed.updated_at = now
+    await session.commit()
+
+
 async def process_next_background_job(
     session: AsyncSession,
     *,
@@ -303,7 +321,12 @@ async def process_next_background_job(
         job.finished_at = now
         job.updated_at = now
         job.locked_by = None
+        job.locked_at = None
         await session.commit()
+    except asyncio.CancelledError:
+        _WORKER_LOGGER.info("background_job_cancelled id=%s type=%s", job.id, job.job_type)
+        await _release_cancelled_job(session, job)
+        raise
     except Exception as exc:
         _WORKER_LOGGER.warning(
             "background_job_failed id=%s type=%s err=%s", job.id, job.job_type, exc

@@ -314,11 +314,14 @@ func splitHostPort(endpoint string) (string, int, bool) {
 	return cleanEndpointAddr(endpoint[:idx]), port, true
 }
 
+var endpointBracketReplacer = strings.NewReplacer("[", "", "]", "")
+
 func cleanEndpointAddr(raw string) string {
-	addr := strings.Trim(strings.TrimSpace(raw), "[]")
+	addr := strings.TrimSpace(raw)
 	if before, _, found := strings.Cut(addr, "%"); found {
 		addr = before
 	}
+	addr = strings.TrimSpace(endpointBracketReplacer.Replace(addr))
 	if addr == "*" || addr == "" {
 		return "0.0.0.0"
 	}

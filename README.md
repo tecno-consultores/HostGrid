@@ -81,7 +81,7 @@ make build-agent        # Compila hostgrid-agent estático Go 1.27 (CGO_ENABLED=
 make build-relay        # Compila hostgrid-relay estático Go 1.27 (CGO_ENABLED=0) para amd64 y arm64
 make qa-lint            # Compuerta L01-L02: gofmt/vet/golangci-lint (CC<=5), ruff, mypy --strict, tsc/eslint, shellcheck, lint_workflows, compose y secretos
 make qa-unit            # Compuerta L03: pytest (>=95%), go test, vitest (>=95% líneas/stmts/funcs/ramas) y BATS
-make qa-parity          # Compuerta L04: integración real PostgreSQL 17, migraciones 0001-0008, rol hostgrid_app y trigger WORM HMAC-SHA256
+make qa-parity          # Compuerta L04: integración real PostgreSQL 17, migraciones 0001-0009, rol hostgrid_app y trigger WORM HMAC-SHA256
 make qa-contracts       # Compuerta L05: salud topológica AST, cero vistas UI huérfanas, paridad ORM (22/22), API <-> UI (73/73), PG17 migration safety y spec conformance
 make qa-bdd             # Compuerta L06: contratos API caja negra con Karate Labs
 make qa-e2e-browser     # Compuerta L07: Playwright Chromium real + @axe-core/playwright + web/e2e/accessibility.e2e.ts (WCAG 2.2 AA)

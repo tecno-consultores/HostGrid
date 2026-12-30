@@ -299,6 +299,20 @@ func attachHealthClientCert(tlsCfg *tls.Config, clientCert, clientKey string) er
 	return nil
 }
 
+func parseStrictFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return rejectPositionalArgs(fs)
+}
+
+func rejectPositionalArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	return nil
+}
+
 func runHealthcheck(args []string) error {
 	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
 	defaultTLS := os.Getenv("HOSTGRID_RELAY_TLS_CERT") != ""
@@ -307,7 +321,7 @@ func runHealthcheck(args []string) error {
 	caCert := fs.String("ca-cert", envOrDefault("HOSTGRID_RELAY_HEALTH_CA", os.Getenv("HOSTGRID_RELAY_TLS_CERT")), "CA or server cert PEM")
 	clientCert := fs.String("client-cert", os.Getenv("HOSTGRID_RELAY_HEALTH_CLIENT_CERT"), "Optional mTLS client cert")
 	clientKey := fs.String("client-key", os.Getenv("HOSTGRID_RELAY_HEALTH_CLIENT_KEY"), "Optional mTLS client key")
-	if err := fs.Parse(args); err != nil {
+	if err := parseStrictFlags(fs, args); err != nil {
 		return err
 	}
 	tlsCfg, err := buildHealthcheckTLS(*caCert, *clientCert, *clientKey)
@@ -561,7 +575,7 @@ func parseRelayArgs(args []string) (relayConfig, error) {
 	fs.DurationVar(&raw.upstreamTimeout, "upstream-timeout", defaultUpstreamTO, "Upstream JSON request timeout")
 	fs.Int64Var(&raw.forwardMB, "max-forward-mb", defaultMaxForwardMB, "Max forwarded request body in MiB")
 	fs.Int64Var(&raw.bundleMB, "max-bundle-mb", defaultMaxBundleMB, "Max single cached tool bundle in MiB")
-	if err := fs.Parse(args); err != nil {
+	if err := parseStrictFlags(fs, args); err != nil {
 		return relayConfig{}, err
 	}
 	if err := applyRelayLimits(&cfg, collectVisitedFlags(fs), raw); err != nil {

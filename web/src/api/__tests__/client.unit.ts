@@ -766,6 +766,7 @@ describe("hostGridApi client resilience", () => {
       hostGridApi.listAlertWebhooks(100, 0, { signal: controller.signal })
     ).rejects.toThrow(/Aborted/i);
     await expect(hostGridApi.listPatchPlans(undefined, 25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.getPatchPlan("p1", controller.signal)).rejects.toThrow(/Aborted/i);
     await expect(hostGridApi.listAuditLogs(25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
     await expect(hostGridApi.listUsers(25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
     await expect(hostGridApi.getVaultStatus(controller.signal)).rejects.toThrow(/Aborted/i);

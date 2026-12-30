@@ -264,12 +264,33 @@ async def _bootstrap_startup_state(
         await session.commit()
 
 
+_EMBEDDED_WORKER_SHUTDOWN_TIMEOUT_SEC = 5.0
+
+
 def _log_embedded_worker_exit(task: asyncio.Task[None]) -> None:
     if task.cancelled():
         return
     exc = task.exception()
     if exc is not None:
         _ACCESS_LOGGER.error("embedded_worker_crashed: %s", exc, exc_info=exc)
+
+
+async def _stop_embedded_worker(
+    worker_task: asyncio.Task[None] | None,
+    stop_event: asyncio.Event,
+) -> None:
+    stop_event.set()
+    if worker_task is None:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.shield(worker_task),
+            timeout=_EMBEDDED_WORKER_SHUTDOWN_TIMEOUT_SEC,
+        )
+    except (TimeoutError, asyncio.CancelledError):
+        worker_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker_task
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -309,11 +330,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            stop_event.set()
-            if worker_task is not None:
-                worker_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker_task
+            await _stop_embedded_worker(worker_task, stop_event)
             await asyncio.to_thread(flush_syslog_sink, 2.0)
             application.state.metrics.cleanup_worker_file()
             await engine.dispose()

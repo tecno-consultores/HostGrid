@@ -669,14 +669,20 @@ func TestRelayCLISubprocessExitCodesAndGracefulSIGTERM(t *testing.T) {
 		t.Fatalf("expected --help exit 0, got %d", codeHelp)
 	}
 
-	// 2. Exit 2 on invalid config flag
+	// 2. Exit 2 on invalid config flag and unexpected positional args (e.g. `serve --client-ca ...`)
 	if _, codeBad := runRelaySubprocess(t, "--max-forward-mb=0"); codeBad != 2 {
 		t.Fatalf("expected invalid flag exit 2, got %d", codeBad)
 	}
+	if outPos, codePos := runRelaySubprocess(t, "serve", "--client-ca", "/etc/hostgrid/ca.pem"); codePos != 2 || !strings.Contains(outPos, "unexpected positional arguments") {
+		t.Fatalf("expected unexpected positional args exit 2, got code=%d out=%q", codePos, outPos)
+	}
 
-	// 3. Exit 1 on failing healthcheck
+	// 3. Exit 1 on failing healthcheck or unexpected healthcheck positional args
 	if _, codeHC := runRelaySubprocess(t, "healthcheck", "--url", "http://127.0.0.1:1/healthz"); codeHC != 1 {
 		t.Fatalf("expected unreachable healthcheck exit 1, got %d", codeHC)
+	}
+	if outHCPos, codeHCPos := runRelaySubprocess(t, "healthcheck", "extra", "--ca-cert", "/etc/hostgrid/ca.pem"); codeHCPos != 1 || !strings.Contains(outHCPos, "unexpected positional arguments") {
+		t.Fatalf("expected healthcheck positional args exit 1, got code=%d out=%q", codeHCPos, outHCPos)
 	}
 
 	// 4. Live relay process shuts down cleanly (exit 0) on SIGTERM
@@ -734,5 +740,14 @@ func TestRelayCLISubprocessExitCodesAndGracefulSIGTERM(t *testing.T) {
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("expected graceful SIGTERM exit 0 for relay subprocess, got %v", err)
+	}
+}
+
+func TestRelayFlagParsersRejectUnexpectedPositionalArgs(t *testing.T) {
+	if _, err := parseRelayArgs([]string{"serve", "--client-ca", "/etc/hostgrid/ca.pem"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected parseRelayArgs positional arg error, got %v", err)
+	}
+	if err := runHealthcheck([]string{"extra", "--ca-cert", "/etc/hostgrid/ca.pem"}); err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") {
+		t.Fatalf("expected runHealthcheck positional arg error, got %v", err)
 	}
 }
