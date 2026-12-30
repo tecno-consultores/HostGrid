@@ -23,22 +23,45 @@ import (
 	"github.com/tecno-consultores/HostGrid/agent/internal/updater"
 )
 
-var version = "0.3.2"
+var (
+	version                  = "0.3.2"
+	exitProcess              = os.Exit
+	allowedConnectivityModes = map[string]bool{
+		"lan":   true,
+		"relay": true,
+	}
+	allowedEnvironments = map[string]bool{
+		"prod":    true,
+		"staging": true,
+		"dev":     true,
+		"dmz":     true,
+	}
+)
 
 func main() {
-	if len(os.Args) < 2 {
+	if code := runCLI(os.Args[1:]); code != 0 {
+		exitProcess(code)
+	}
+}
+
+func isHelpArg(arg string) bool {
+	return arg == "-h" || arg == "--help" || arg == "help"
+}
+
+func runCLI(args []string) int {
+	if len(args) == 0 {
 		printUsage()
-		os.Exit(2)
+		return 2
 	}
-	if os.Args[1] == "version" {
+	if isHelpArg(args[0]) {
+		printUsage()
+		return 0
+	}
+	if args[0] == "version" {
 		fmt.Printf("hostgrid-agent %s\n", version)
-		return
+		return 0
 	}
-	err := dispatchCommand(os.Args[1], os.Args[2:])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "hostgrid-agent error: %v\n", err)
-		os.Exit(1)
-	}
+	return executeSubcommand(args[0], args[1:])
 }
 
 var subcommandHandlers = map[string]func([]string) error{
@@ -49,13 +72,21 @@ var subcommandHandlers = map[string]func([]string) error{
 	"rotate-credential": runRotateCredential,
 }
 
-func dispatchCommand(cmd string, args []string) error {
+func executeSubcommand(cmd string, args []string) int {
 	handler, ok := subcommandHandlers[cmd]
 	if !ok {
 		printUsage()
-		os.Exit(2)
+		return 2
 	}
-	return handler(args)
+	return handleCommandError(handler(args))
+}
+
+func handleCommandError(err error) int {
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "hostgrid-agent error: %v\n", err)
+	return 1
 }
 
 func printUsage() {
@@ -89,11 +120,30 @@ func parseEnrollFlags(args []string) (enrollFlags, error) {
 	if err := fs.Parse(args); err != nil {
 		return f, err
 	}
-	if f.serverURL == "" || f.token == "" {
-		return f, fmt.Errorf("--server and --token are required")
+	f.mode = strings.TrimSpace(f.mode)
+	f.envName = strings.TrimSpace(f.envName)
+	if err := validateEnrollFlags(f); err != nil {
+		return f, err
 	}
 	f.proxyURL = strings.Trim(f.proxyURL, " ")
 	return f, nil
+}
+
+func validateEnrollFlags(f enrollFlags) error {
+	if f.serverURL == "" || f.token == "" {
+		return fmt.Errorf("--server and --token are required")
+	}
+	return validateEnrollModeAndEnv(f.mode, f.envName)
+}
+
+func validateEnrollModeAndEnv(mode, envName string) error {
+	if !allowedConnectivityModes[mode] {
+		return fmt.Errorf("--mode must be one of: lan, relay")
+	}
+	if !allowedEnvironments[envName] {
+		return fmt.Errorf("--env must be one of: prod, staging, dev, dmz")
+	}
+	return nil
 }
 
 func runEnroll(args []string) error {
@@ -368,6 +418,9 @@ func resolveScanFn(opts daemonOptions) func(context.Context) (transport.Snapshot
 		return opts.scanFn
 	}
 	return func(sctx context.Context) (transport.SnapshotPayload, error) {
+		if opts.client != nil {
+			return executeOnlineScanWithClient(sctx, opts.client, opts.cfg, "", opts.skipLynis)
+		}
 		return executeOnlineScan(sctx, opts.cfg, "", opts.skipLynis)
 	}
 }
@@ -521,6 +574,16 @@ func executeOnlineScan(
 	if err != nil {
 		return transport.SnapshotPayload{}, err
 	}
+	return executeOnlineScanWithClient(ctx, client, cfg, explicitLynisDir, skipLynis)
+}
+
+func executeOnlineScanWithClient(
+	ctx context.Context,
+	client *transport.Client,
+	cfg *config.AgentConfig,
+	explicitLynisDir string,
+	skipLynis bool,
+) (transport.SnapshotPayload, error) {
 	resolvedLynisDir := explicitLynisDir
 	if shouldFetchManagedLynis(explicitLynisDir, skipLynis, cfg) {
 		resolvedLynisDir = resolveManagedLynisDir(ctx, client, cfg)

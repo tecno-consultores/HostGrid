@@ -2,7 +2,7 @@
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, hostGridApi, setStoredToken } from "../../api/client";
 import { AuthProvider } from "../../context/AuthContext";
@@ -616,5 +616,349 @@ describe("HostDetailPage and subcomponents", () => {
 
     expect(await screen.findByText("srv-fallback")).toBeInTheDocument();
     expect(screen.getByLabelText(/Snapshot:/i)).toHaveValue("s-fallback-1");
+  });
+
+  it("H-04: verifies single-fetch on FindingsTab filter/snapshot change from offset=25, DriftTab abort, and PackagesTab reset + abort on hostId switch", async () => {
+    const user = userEvent.setup();
+    const mkFinding = (id: string) => ({
+      id,
+      snapshot_id: "s1",
+      host_id: "h1",
+      fingerprint: "f".repeat(64),
+      rule_id: "CVE-2026-1",
+      source_tool: "cve_engine",
+      category: "cve",
+      severity: "high" as const,
+      base_severity: "high" as const,
+      confidence: "high",
+      title: `Hallazgo ${id}`,
+      description: "Desc",
+      evidence: {},
+      remediation: "Patch",
+      reference_ids: [],
+      contextual_score: 80,
+      contextual_factors: [],
+    });
+
+    const findingsSpy = vi.spyOn(hostGridApi, "listSnapshotFindings").mockResolvedValue({
+      items: [mkFinding("f1")],
+      total: 40,
+      limit: 25,
+      offset: 0,
+    });
+
+    const { rerender, unmount: unmountFindings } = render(<FindingsTab snapshotId="s1" />);
+    expect(await screen.findByText("Hallazgo f1")).toBeInTheDocument();
+    expect(findingsSpy).toHaveBeenCalledTimes(1);
+
+    // Go to page 2 (offset=25)
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() =>
+      expect(findingsSpy).toHaveBeenLastCalledWith("s1", undefined, undefined, 25, 25, expect.any(AbortSignal))
+    );
+    expect(findingsSpy).toHaveBeenCalledTimes(2);
+
+    // Change severity filter from offset=25 -> SINGLE fetch directly at offset=0 (no double-fetch!)
+    findingsSpy.mockClear();
+    await user.selectOptions(screen.getByLabelText(/Filtrar por severidad/i), "high");
+    await waitFor(() => expect(findingsSpy).toHaveBeenCalledTimes(1));
+    expect(findingsSpy).toHaveBeenCalledWith("s1", "high", undefined, 25, 0, expect.any(AbortSignal));
+
+    // Move back to offset=25, then change category filter -> SINGLE fetch at offset=0
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() =>
+      expect(findingsSpy).toHaveBeenLastCalledWith("s1", "high", undefined, 25, 25, expect.any(AbortSignal))
+    );
+    findingsSpy.mockClear();
+    await user.selectOptions(screen.getByLabelText(/Filtrar por categoría/i), "cve");
+    await waitFor(() => expect(findingsSpy).toHaveBeenCalledTimes(1));
+    expect(findingsSpy).toHaveBeenCalledWith("s1", "high", "cve", 25, 0, expect.any(AbortSignal));
+
+    // Move back to offset=25, then switch snapshotId prop -> SINGLE fetch at offset=0
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() =>
+      expect(findingsSpy).toHaveBeenLastCalledWith("s1", "high", "cve", 25, 25, expect.any(AbortSignal))
+    );
+    findingsSpy.mockClear();
+    rerender(<FindingsTab snapshotId="s2" />);
+    await waitFor(() => expect(findingsSpy).toHaveBeenCalledTimes(1));
+    expect(findingsSpy).toHaveBeenCalledWith("s2", "high", "cve", 25, 0, expect.any(AbortSignal));
+    unmountFindings();
+
+    // Abort in-flight FindingsTab & DriftTab requests cleanly on unmount
+    let findSignal: AbortSignal | undefined;
+    let driftSignal: AbortSignal | undefined;
+    findingsSpy.mockImplementationOnce((_id, _s, _c, _l, _o, sig) => {
+      findSignal = sig;
+      return new Promise((_res, rej) => {
+        sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    vi.spyOn(hostGridApi, "getSnapshotDrift").mockImplementationOnce((_id, sig) => {
+      driftSignal = sig;
+      return new Promise((_res, rej) => {
+        sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    const rAbort = render(
+      <>
+        <FindingsTab snapshotId="s-abort" />
+        <DriftTab snapshotId="s-abort" />
+      </>
+    );
+    await waitFor(() => {
+      expect(findSignal).toBeDefined();
+      expect(driftSignal).toBeDefined();
+    });
+    rAbort.unmount();
+    expect(findSignal?.aborted).toBe(true);
+    expect(driftSignal?.aborted).toBe(true);
+
+    // PackagesTab resets offset, searchInput, and debouncedSearch + aborts in-flight fetch on hostId switch
+    const pkgSignals: AbortSignal[] = [];
+    const pkgSpy = vi.spyOn(hostGridApi, "listHostPackages").mockImplementation((_h, _s, _l, offset, sig) => {
+      if (sig) pkgSignals.push(sig);
+      return Promise.resolve({
+        items: [
+          {
+            package_manager: "dpkg",
+            name: offset === 50 ? "zlib1g" : "openssl",
+            source_package: "openssl-src",
+            epoch: null,
+            version: "3.0.11",
+            release: null,
+            arch: "amd64",
+          },
+        ],
+        total: 80,
+        limit: 50,
+        offset: offset ?? 0,
+      });
+    });
+
+    const rPkg = render(
+      <PackagesTab hostId="h1" hostname="srv-1" latestSnapshotAt="2026-12-29T00:00:00Z" />
+    );
+    expect(await screen.findByText("openssl")).toBeInTheDocument();
+
+    // Type search & paginate to offset=50
+    const searchBox = screen.getByLabelText(/Filtrar paquetes instalados/i);
+    await user.type(searchBox, "open");
+    await waitFor(() =>
+      expect(pkgSpy).toHaveBeenLastCalledWith("h1", "open", 50, 0, expect.any(AbortSignal))
+    );
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() =>
+      expect(pkgSpy).toHaveBeenLastCalledWith("h1", "open", 50, 50, expect.any(AbortSignal))
+    );
+
+    // Switch hostId to h2 -> searchInput cleared immediately and single fetch at offset=0 without search
+    pkgSpy.mockClear();
+    rPkg.rerender(
+      <PackagesTab hostId="h2" hostname="srv-2" latestSnapshotAt="2026-12-29T00:00:00Z" />
+    );
+    expect(searchBox).toHaveValue("");
+    await waitFor(() =>
+      expect(pkgSpy).toHaveBeenCalledWith("h2", undefined, 50, 0, expect.any(AbortSignal))
+    );
+    expect(pkgSpy).toHaveBeenCalledTimes(1);
+    expect(pkgSignals.at(-2)?.aborted).toBe(true);
+    rPkg.unmount();
+  });
+
+  it("H-04: lazy-loads tabs on HostDetailPage, syncs snapshot pagination <select> with snapshotsLoading, aborts on hostId switch, and supports manual refresh", async () => {
+    setStoredToken("jwt-op-h04");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u1",
+      username: "op",
+      email: "op@hostgrid.local",
+      role: "operator",
+      is_active: true,
+    });
+    const mkHost = (id: string, hostname: string, latestSnap: string) => ({
+      id,
+      hostname,
+      machine_id_hash: "a".repeat(64),
+      os_family: "debian",
+      os_name: "Debian",
+      os_version: "12",
+      kernel_version: "6.1.0",
+      arch: "amd64",
+      init_system: "systemd",
+      connectivity_mode: "lan" as const,
+      environment: "prod",
+      eol_status: "supported" as const,
+      eol_date: null,
+      repo_access_ok: true,
+      gpg_verified: true,
+      last_hardening_index: 82,
+      last_hardening_delta: 2,
+      last_lynis_version: "3.1.4",
+      critical_cves_count: 0,
+      high_cves_count: 0,
+      last_seen_at: "2026-12-29T20:00:00.000Z",
+      capabilities: {},
+      latest_snapshot_id: latestSnap,
+      latest_snapshot_at: "2026-12-29T20:00:00.000Z",
+      total_snapshots: 60,
+      has_active_credential: true,
+    });
+    const mkSnap = (id: string, hostId: string) => ({
+      id,
+      host_id: hostId,
+      previous_snapshot_id: null,
+      ingestion_source: "agent_pull",
+      agent_version: "0.3.2",
+      collected_at: "2026-12-29T20:00:00.000Z",
+      ingested_at: "2026-12-29T20:00:01.000Z",
+      hardening_index: 82,
+      lynis_version: "3.1.4",
+      tests_executed: 100,
+      tests_skipped: 0,
+      warnings_count: 0,
+      suggestions_count: 0,
+      critical_cves_count: 0,
+      high_cves_count: 0,
+      bundle_sha256: null,
+    });
+
+    const getHostSignals: AbortSignal[] = [];
+    const getHostSpy = vi.spyOn(hostGridApi, "getHost").mockImplementation((id, sig) => {
+      if (sig) getHostSignals.push(sig);
+      if (id === "h-slow") {
+        return new Promise((_res, rej) => {
+          sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+        });
+      }
+      return Promise.resolve(mkHost(id, `srv-${id}`, `snap-${id}-1`));
+    });
+
+    let resolveSnapPage2!: (val: { items: ReturnType<typeof mkSnap>[]; total: number; limit: number; offset: number }) => void;
+    let snapPageAbortSignal: AbortSignal | undefined;
+    const listSnapSpy = vi
+      .spyOn(hostGridApi, "listHostSnapshots")
+      // 1. Initial load for h1
+      .mockResolvedValueOnce({ items: [mkSnap("snap-h1-1", "h1")], total: 60, limit: 50, offset: 0 })
+      // 2. Paginate to page 2 (deferred so we assert snapshotsLoading disables pagination buttons)
+      .mockImplementationOnce(
+        (_id, _lim, _off, sig) =>
+          new Promise((res, rej) => {
+            resolveSnapPage2 = res;
+            sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+          })
+      )
+      // 3. Paginate back to page 1 containing snap-h1-51 (tests prev-still-present branch)
+      .mockResolvedValueOnce({ items: [mkSnap("snap-h1-51", "h1")], total: 60, limit: 50, offset: 0 })
+      // 4. Manual refresh on h1
+      .mockResolvedValueOnce({ items: [mkSnap("snap-h1-1", "h1")], total: 60, limit: 50, offset: 0 })
+      // 5. Pending snapshot pagination that gets aborted on hostId switch
+      .mockImplementationOnce((_id, _lim, _off, sig) => {
+        snapPageAbortSignal = sig;
+        return new Promise((_res, rej) => {
+          sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+        });
+      })
+      // 6. Switch live to h2
+      .mockResolvedValueOnce({ items: [mkSnap("snap-h2-1", "h2")], total: 1, limit: 50, offset: 0 })
+      // 7. Separate h-slow mount aborted on unmount
+      .mockImplementationOnce(
+        (_id, _lim, _off, sig) =>
+          new Promise((_res, rej) => {
+            sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+          })
+      );
+
+    const findingsSpy = vi.spyOn(hostGridApi, "listSnapshotFindings").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 25,
+      offset: 0,
+    });
+    const driftSpy = vi.spyOn(hostGridApi, "getSnapshotDrift").mockResolvedValue({
+      snapshot_id: "snap-h1-1",
+      previous_snapshot_id: null,
+      hardening_index_current: 82,
+      hardening_index_previous: null,
+      hardening_index_delta: null,
+      summary: { new: 0, resolved: 0, persisted: 0 },
+      items: [],
+    });
+    const pkgSpy = vi.spyOn(hostGridApi, "listHostPackages").mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/hosts/h1"]}>
+        <AuthProvider>
+          <Routes>
+            <Route
+              path="/hosts/:hostId"
+              element={
+                <>
+                  <HostDetailPage />
+                  <Link to="/hosts/h2">Cambiar a h2</Link>
+                </>
+              }
+            />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    // 1. Initial render on overview tab must NOT fire hidden Findings, Drift, or Packages fetches
+    expect(await screen.findByText("srv-h1")).toBeInTheDocument();
+    expect(findingsSpy).not.toHaveBeenCalled();
+    expect(driftSpy).not.toHaveBeenCalled();
+    expect(pkgSpy).not.toHaveBeenCalled();
+
+    // 2. Snapshot pagination disables buttons while loading & syncs selectedSnapshotId to page 2 item
+    const nextSnapBtn = screen.getByRole("button", { name: "Siguiente" });
+    await user.click(nextSnapBtn);
+    expect(nextSnapBtn).toBeDisabled();
+    resolveSnapPage2({ items: [mkSnap("snap-h1-51", "h1")], total: 60, limit: 50, offset: 50 });
+    await waitFor(() => expect(screen.getByLabelText(/Snapshot:/i)).toHaveValue("snap-h1-51"));
+
+    // Paginate back when snap-h1-51 is still present -> keeps snap-h1-51 selected
+    await user.click(screen.getByRole("button", { name: "Anterior" }));
+    await waitFor(() => expect(listSnapSpy).toHaveBeenCalledTimes(3));
+    expect(screen.getByLabelText(/Snapshot:/i)).toHaveValue("snap-h1-51");
+
+    // 3. Open Findings tab lazily -> fires Findings API only now
+    await user.click(screen.getByRole("tab", { name: /Hallazgos/i }));
+    await waitFor(() => expect(findingsSpy).toHaveBeenCalledTimes(1));
+    expect(driftSpy).not.toHaveBeenCalled();
+    expect(pkgSpy).not.toHaveBeenCalled();
+
+    // 4. Manual refresh button triggers fresh host + snapshot + visited tab fetch
+    await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+    await waitFor(() => expect(getHostSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(findingsSpy).toHaveBeenCalledTimes(2));
+
+    // 5. Start pending snapshot pagination then switch live hostId from h1 -> h2 (hits hostChanged + aborts pending snapshot page)
+    await user.click(screen.getByRole("tab", { name: /Capacidades/i }));
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() => expect(snapPageAbortSignal).toBeDefined());
+    await user.click(screen.getByRole("link", { name: "Cambiar a h2" }));
+    expect(snapPageAbortSignal?.aborted).toBe(true);
+    expect(await screen.findByText("srv-h2")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Snapshot:/i)).toHaveValue("snap-h2-1");
+
+    // 6. Unmounting while getHost is pending aborts its AbortController cleanly
+    const rSwitch = render(
+      <MemoryRouter initialEntries={["/hosts/h-slow"]}>
+        <AuthProvider>
+          <Routes>
+            <Route path="/hosts/:hostId" element={<HostDetailPage />} />
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(getHostSignals.length).toBeGreaterThanOrEqual(4));
+    rSwitch.unmount();
+    expect(getHostSignals.at(-1)?.aborted).toBe(true);
   });
 });

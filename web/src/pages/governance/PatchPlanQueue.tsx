@@ -26,6 +26,22 @@ const STATUS_STYLE: Readonly<Record<PatchPlanStatus, { cls: string; marker: stri
   ROLLED_BACK: { cls: "border-orange-700 bg-orange-950 text-orange-200", marker: "↺" },
 };
 
+const ALL_PATCH_PLAN_STATUSES: readonly PatchPlanStatus[] = [
+  "DRAFT",
+  "REPO_PRECHECK",
+  "FAILED_PRECHECK",
+  "DRY_RUN_READY",
+  "FAILED_DRY_RUN",
+  "PENDING_APPROVAL",
+  "APPROVED",
+  "REJECTED",
+  "CANCELLED",
+  "CANARY_WAVE",
+  "ROLLOUT_IN_PROGRESS",
+  "COMPLETED",
+  "ROLLED_BACK",
+];
+
 const CANCELLABLE_STATUSES = new Set<PatchPlanStatus>([
   "DRY_RUN_READY",
   "PENDING_APPROVAL",
@@ -71,9 +87,9 @@ interface PatchPlanQueueProps {
     decision: "approved" | "rejected",
     rationale: string,
     stepUpCode: string
-  ) => void;
-  readonly onCancelPlan: (plan: PatchPlanItem, rationale: string) => void;
-  readonly onStartCanary: (planId: string, stepUpCode: string) => void;
+  ) => Promise<boolean>;
+  readonly onCancelPlan: (plan: PatchPlanItem, rationale: string) => Promise<boolean>;
+  readonly onStartCanary: (planId: string, stepUpCode: string) => Promise<boolean>;
   readonly onReportWave: (plan: PatchPlanItem, payload: WaveHealthReportInput) => void;
 }
 
@@ -100,6 +116,7 @@ export function PatchPlanQueue({
 }: PatchPlanQueueProps) {
   const [rationales, setRationales] = useState<Record<string, string>>({});
   const [cancelRationales, setCancelRationales] = useState<Record<string, string>>({});
+  const [cancelErrors, setCancelErrors] = useState<Record<string, string | null>>({});
   const [stepUpCodes, setStepUpCodes] = useState<Record<string, string>>({});
   const [waveCounts, setWaveCounts] = useState<Record<string, WaveCounts>>({});
 
@@ -144,14 +161,11 @@ export function PatchPlanQueue({
           className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <option value="">Todos los estados</option>
-          <option value="DRY_RUN_READY">DRY_RUN_READY</option>
-          <option value="FAILED_DRY_RUN">FAILED_DRY_RUN</option>
-          <option value="PENDING_APPROVAL">PENDING_APPROVAL</option>
-          <option value="APPROVED">APPROVED</option>
-          <option value="CANARY_WAVE">CANARY_WAVE</option>
-          <option value="COMPLETED">COMPLETED</option>
-          <option value="ROLLED_BACK">ROLLED_BACK</option>
-          <option value="CANCELLED">CANCELLED</option>
+          {ALL_PATCH_PLAN_STATUSES.map((st) => (
+            <option key={st} value={st}>
+              {st}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -311,13 +325,17 @@ export function PatchPlanQueue({
                             type="button"
                             disabled={busyPlanId === plan.id}
                             onClick={() => {
-                              onDecision(
+                              void onDecision(
                                 plan,
                                 "approved",
                                 rationales[plan.id] ?? "",
                                 stepUpCodes[plan.id] ?? ""
-                              );
-                              setStepUpCodes((prev) => ({ ...prev, [plan.id]: "" }));
+                              ).then((ok) => {
+                                if (ok) {
+                                  setRationales((prev) => ({ ...prev, [plan.id]: "" }));
+                                  setStepUpCodes((prev) => ({ ...prev, [plan.id]: "" }));
+                                }
+                              });
                             }}
                             className="inline-flex min-h-7 items-center gap-1 rounded-md bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-300"
                           >
@@ -328,13 +346,17 @@ export function PatchPlanQueue({
                             type="button"
                             disabled={busyPlanId === plan.id}
                             onClick={() => {
-                              onDecision(
+                              void onDecision(
                                 plan,
                                 "rejected",
                                 rationales[plan.id] ?? "",
                                 stepUpCodes[plan.id] ?? ""
-                              );
-                              setStepUpCodes((prev) => ({ ...prev, [plan.id]: "" }));
+                              ).then((ok) => {
+                                if (ok) {
+                                  setRationales((prev) => ({ ...prev, [plan.id]: "" }));
+                                  setStepUpCodes((prev) => ({ ...prev, [plan.id]: "" }));
+                                }
+                              });
                             }}
                             className="inline-flex min-h-7 items-center gap-1 rounded-md border border-red-700 bg-red-950 px-3 py-1.5 font-semibold text-red-200 hover:bg-red-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                           >
@@ -378,8 +400,11 @@ export function PatchPlanQueue({
                         type="button"
                         disabled={busyPlanId === plan.id}
                         onClick={() => {
-                          onStartCanary(plan.id, stepUpCodes[plan.id] ?? "");
-                          setStepUpCodes((prev) => ({ ...prev, [plan.id]: "" }));
+                          void onStartCanary(plan.id, stepUpCodes[plan.id] ?? "").then((ok) => {
+                            if (ok) {
+                              setStepUpCodes((prev) => ({ ...prev, [plan.id]: "" }));
+                            }
+                          });
                         }}
                         className="inline-flex min-h-7 items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-300"
                       >
@@ -485,35 +510,54 @@ export function PatchPlanQueue({
                     )}
 
                   {canCancel && (
-                    <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-2">
-                      <label htmlFor={`cancel-reason-${plan.id}`} className="sr-only">
-                        Motivo de cancelación
-                      </label>
-                      <input
-                        id={`cancel-reason-${plan.id}`}
-                        type="text"
-                        value={cancelRationales[plan.id] ?? ""}
-                        onChange={(e) =>
-                          setCancelRationales((prev) => ({ ...prev, [plan.id]: e.target.value }))
-                        }
-                        placeholder="Motivo de cancelación (opcional, mín. 3 chars)..."
-                        className="min-w-[200px] flex-1 rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500"
-                      />
-                      <button
-                        type="button"
-                        disabled={busyPlanId === plan.id}
-                        onClick={() =>
-                          onCancelPlan(
-                            plan,
-                            (cancelRationales[plan.id] ?? "").trim() ||
-                              "Plan cancelado por operador"
-                          )
-                        }
-                        className="inline-flex min-h-7 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
-                      >
-                        <Ban className="h-3 w-3" aria-hidden="true" />
-                        <span>Cancelar Plan</span>
-                      </button>
+                    <div className="space-y-1.5 border-t border-slate-800 pt-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label htmlFor={`cancel-reason-${plan.id}`} className="sr-only">
+                          Motivo de cancelación
+                        </label>
+                        <input
+                          id={`cancel-reason-${plan.id}`}
+                          type="text"
+                          value={cancelRationales[plan.id] ?? ""}
+                          onChange={(e) => {
+                            setCancelErrors((prev) => ({ ...prev, [plan.id]: null }));
+                            setCancelRationales((prev) => ({ ...prev, [plan.id]: e.target.value }));
+                          }}
+                          placeholder="Motivo de cancelación (opcional, mín. 3 chars)..."
+                          className="min-w-[200px] flex-1 rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyPlanId === plan.id}
+                          onClick={() => {
+                            const trimmed = (cancelRationales[plan.id] ?? "").trim();
+                            if (trimmed.length > 0 && trimmed.length < 3) {
+                              setCancelErrors((prev) => ({
+                                ...prev,
+                                [plan.id]:
+                                  "El motivo de cancelación debe tener al menos 3 caracteres (o déjalo vacío).",
+                              }));
+                              return;
+                            }
+                            setCancelErrors((prev) => ({ ...prev, [plan.id]: null }));
+                            const effectiveRationale = trimmed || "Plan cancelado por operador";
+                            void onCancelPlan(plan, effectiveRationale).then((ok) => {
+                              if (ok) {
+                                setCancelRationales((prev) => ({ ...prev, [plan.id]: "" }));
+                              }
+                            });
+                          }}
+                          className="inline-flex min-h-7 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                        >
+                          <Ban className="h-3 w-3" aria-hidden="true" />
+                          <span>Cancelar Plan</span>
+                        </button>
+                      </div>
+                      {cancelErrors[plan.id] && (
+                        <p role="alert" className="text-[11px] text-red-300">
+                          {cancelErrors[plan.id]}
+                        </p>
+                      )}
                     </div>
                   )}
 

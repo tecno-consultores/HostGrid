@@ -13,3 +13,5 @@ scan:
     - "**/vendor"
     - "**/.venv"
     - "**/mutants"
+    - "**/deploy/certs"
+    - "**/tools-packaging/keys"

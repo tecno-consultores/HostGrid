@@ -75,22 +75,24 @@ func runNetCmd(
 
 func collectProcNetSockets(root string) []ListeningSocket {
 	sockets := []ListeningSocket{}
-	for _, spec := range []struct{ rel, proto string }{
-		{"proc/net/tcp", "tcp"},
-		{"proc/net/tcp6", "tcp6"},
+	for _, spec := range []struct{ rel, proto, stateHex string }{
+		{"proc/net/tcp", "tcp", "0A"},
+		{"proc/net/tcp6", "tcp6", "0A"},
+		{"proc/net/udp", "udp", "07"},
+		{"proc/net/udp6", "udp6", "07"},
 	} {
-		sockets = append(sockets, readProcNetFile(filepath.Join(root, spec.rel), spec.proto)...)
+		sockets = append(sockets, readProcNetFile(filepath.Join(root, spec.rel), spec.proto, spec.stateHex)...)
 	}
 	return sockets
 }
 
-func readProcNetFile(path, proto string) []ListeningSocket {
-	f, err := os.Open(path) // #nosec G304 -- fixed /proc/net/tcp* path under validated rootDir
+func readProcNetFile(path, proto, stateHex string) []ListeningSocket {
+	f, err := os.Open(path) // #nosec G304 -- fixed /proc/net/{tcp,udp}* path under validated rootDir
 	if err != nil {
 		return nil
 	}
 	defer func() { _ = f.Close() }()
-	return ParseProcNetTCP(f, proto)
+	return parseProcNetWithState(f, proto, stateHex)
 }
 
 // ParseSSOutput parses output from `ss -tulnp`.
@@ -105,12 +107,27 @@ func ParseSSOutput(r io.Reader) []ListeningSocket {
 	return sockets
 }
 
+func isListeningSSState(proto, state string) bool {
+	if proto == "tcp" || proto == "tcp6" {
+		return state == "LISTEN"
+	}
+	return state == "UNCONN"
+}
+
+func resolveSSProto(fields []string) string {
+	proto := normalizeProto(fields[0])
+	if proto == "" || !isListeningSSState(proto, fields[1]) {
+		return ""
+	}
+	return proto
+}
+
 func parseSSLine(line string) (ListeningSocket, bool) {
 	fields := strings.Fields(line)
 	if len(fields) < 5 {
 		return ListeningSocket{}, false
 	}
-	proto := normalizeProto(fields[0])
+	proto := resolveSSProto(fields)
 	addr, port, ok := splitHostPort(fields[4])
 	if proto == "" || !ok {
 		return ListeningSocket{}, false
@@ -156,12 +173,27 @@ func ParseNetstatOutput(r io.Reader) []ListeningSocket {
 	return sockets
 }
 
+func isListeningNetstatState(proto, state string) bool {
+	if proto == "tcp" || proto == "tcp6" {
+		return state == "LISTEN"
+	}
+	return state != "ESTABLISHED"
+}
+
+func resolveNetstatProto(fields []string) string {
+	proto := normalizeProto(fields[0])
+	if proto == "" || !isListeningNetstatState(proto, fields[5]) {
+		return ""
+	}
+	return proto
+}
+
 func parseNetstatLine(line string) (ListeningSocket, bool) {
 	fields := strings.Fields(line)
 	if len(fields) < 6 {
 		return ListeningSocket{}, false
 	}
-	proto := normalizeProto(fields[0])
+	proto := resolveNetstatProto(fields)
 	addr, port, ok := splitHostPort(fields[3])
 	if proto == "" || !ok {
 		return ListeningSocket{}, false
@@ -187,22 +219,26 @@ func extractNetstatProcess(candidates []string) (string, *int) {
 
 // ParseProcNetTCP decodes Linux /proc/net/tcp and /proc/net/tcp6 LISTEN (0A) sockets.
 func ParseProcNetTCP(r io.Reader, proto string) []ListeningSocket {
+	return parseProcNetWithState(r, proto, "0A")
+}
+
+func parseProcNetWithState(r io.Reader, proto, wantState string) []ListeningSocket {
 	scanner := bufio.NewScanner(r)
 	sockets := []ListeningSocket{}
 	if !scanner.Scan() {
 		return sockets
 	}
 	for scanner.Scan() {
-		if sock, ok := parseProcNetTCPLine(scanner.Text(), proto); ok {
+		if sock, ok := parseProcNetLine(scanner.Text(), proto, wantState); ok {
 			sockets = append(sockets, sock)
 		}
 	}
 	return sockets
 }
 
-func parseProcNetTCPLine(line, proto string) (ListeningSocket, bool) {
+func parseProcNetLine(line, proto, wantState string) (ListeningSocket, bool) {
 	fields := strings.Fields(line)
-	if len(fields) < 4 || fields[3] != "0A" {
+	if len(fields) < 4 || !strings.EqualFold(fields[3], wantState) {
 		return ListeningSocket{}, false
 	}
 	ipStr, port, ok := parseProcEndpoint(fields[1])
@@ -217,12 +253,20 @@ func parseProcEndpoint(raw string) (string, int, bool) {
 	if !ok {
 		return "", 0, false
 	}
-	port64, err := strconv.ParseInt(hexPort, 16, 32)
+	port, portOK := parseProcHexPort(hexPort)
 	ipStr, ipOK := decodeProcHexIP(hexIP)
-	if err != nil || !ipOK {
+	if !portOK || !ipOK {
 		return "", 0, false
 	}
-	return ipStr, int(port64), true
+	return ipStr, port, true
+}
+
+func parseProcHexPort(hexPort string) (int, bool) {
+	port64, err := strconv.ParseInt(hexPort, 16, 32)
+	if err != nil || port64 < 0 || port64 > 65535 {
+		return 0, false
+	}
+	return int(port64), true
 }
 
 func decodeProcHexIP(hexAddr string) (string, bool) {

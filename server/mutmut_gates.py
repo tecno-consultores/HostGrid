@@ -51,6 +51,8 @@ def _load_cicd_stats(stats_path: Path) -> dict[str, int]:
 
 
 def _run_mutmut_suite(mutmut_bin: str) -> Path:
+    stats_path = Path("mutants/mutmut-cicd-stats.json")
+    stats_path.unlink(missing_ok=True)
     subprocess.run([mutmut_bin, "run", "--max-children", "2"], check=False)  # noqa: S603
     export_proc = subprocess.run(  # noqa: S603
         [mutmut_bin, "export-cicd-stats"],
@@ -60,7 +62,7 @@ def _run_mutmut_suite(mutmut_bin: str) -> Path:
     )
     if export_proc.returncode != 0:
         raise RuntimeError(export_proc.stderr or "mutmut export-cicd-stats failed")
-    return Path("mutants/mutmut-cicd-stats.json")
+    return stats_path
 
 
 def _write_summary(report_path: Path, counts: dict[str, int], msi: float) -> None:

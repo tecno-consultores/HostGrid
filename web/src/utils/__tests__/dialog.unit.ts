@@ -44,6 +44,44 @@ describe("dialog and file download utilities", () => {
     expect(fallbackDialog.hasAttribute("open")).toBe(false);
   });
 
+  it("places focus on [data-autofocus], falls back to first focusable control, or focuses dialog with tabIndex=-1", () => {
+    const autoDialog = document.createElement("dialog");
+    const firstInput = document.createElement("input");
+    const cancelBtn = document.createElement("button");
+    cancelBtn.setAttribute("data-autofocus", "");
+    autoDialog.append(firstInput, cancelBtn);
+    document.body.appendChild(autoDialog);
+
+    const firstFocusDialog = document.createElement("dialog");
+    const disabledBtn = document.createElement("button");
+    disabledBtn.disabled = true;
+    const enabledBtn = document.createElement("button");
+    firstFocusDialog.append(disabledBtn, enabledBtn);
+    document.body.appendChild(firstFocusDialog);
+
+    const emptyDialog = document.createElement("dialog");
+    const text = document.createElement("p");
+    text.textContent = "Solo texto";
+    emptyDialog.append(text);
+    document.body.appendChild(emptyDialog);
+
+    try {
+      openModalDialog(autoDialog);
+      expect(document.activeElement).toBe(cancelBtn);
+
+      openModalDialog(firstFocusDialog);
+      expect(document.activeElement).toBe(enabledBtn);
+
+      openModalDialog(emptyDialog);
+      expect(emptyDialog.tabIndex).toBe(-1);
+      expect(document.activeElement).toBe(emptyDialog);
+    } finally {
+      autoDialog.remove();
+      firstFocusDialog.remove();
+      emptyDialog.remove();
+    }
+  });
+
   it("creates and revokes object URLs for both string and Blob downloads", () => {
     const origCreate = URL.createObjectURL;
     const origRevoke = URL.revokeObjectURL;

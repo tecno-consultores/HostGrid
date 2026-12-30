@@ -9,9 +9,9 @@ ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 PY_IMAGE="${PY_IMAGE:-python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}"
 GO_IMAGE="${GO_IMAGE:-golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa}"
 
-TMP_BASE="${HOSTGRID_PATCH_TMP_BASE:-$ROOT_DIR}"
-TMP_DIR="$TMP_BASE/.tmp-patch-real-$$"
-mkdir -p "$TMP_DIR"
+TMP_BASE="${HOSTGRID_PATCH_TMP_BASE:-${TMPDIR:-/tmp}}"
+mkdir -p "$TMP_BASE"
+TMP_DIR=$(mktemp -d "${TMP_BASE%/}/hostgrid-patch-real.XXXXXX")
 chmod 0700 "$TMP_DIR"
 
 cleanup() {
@@ -34,6 +34,7 @@ ARCH=$(detect_arch)
 
 # Compile static Go test binary for real-distro updater verification (--network none)
 docker run --rm --restart=no --init --network none --cpus=2 --memory=2g --pids-limit=256 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \

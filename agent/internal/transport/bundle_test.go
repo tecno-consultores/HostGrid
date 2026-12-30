@@ -5,8 +5,11 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -93,10 +96,56 @@ func TestExportOfflineBundleEd25519AndHMAC(t *testing.T) {
 		t.Fatalf("expected hmac_host signature_mode, got %s", hmacManifest.SignatureMode)
 	}
 
-	// Verify HKDF-SHA256 derived signature matches RFC 5869 contract shared with Python server.
-	expectedSig := transport.DeriveExpectedBundleHMACForTest("hg_agent_test_credential_value", hmacEntries["manifest.json"])
+	// Verify HKDF-SHA256 derived signature matches independent RFC 5869 contract shared with Python server.
+	expectedSig := independentHKDFBundleHMAC("hg_agent_test_credential_value", hmacEntries["manifest.json"])
 	if string(hmacEntries["manifest.sig"]) != expectedSig {
 		t.Fatalf("HMAC signature does not use HKDF-SHA256 contract: got=%q want=%q", string(hmacEntries["manifest.sig"]), expectedSig)
+	}
+}
+
+func independentRFC5869HKDFSHA256Block1(ikm, salt, info []byte) []byte {
+	ext := hmac.New(sha256.New, salt)
+	_, _ = ext.Write(ikm)
+	prk := ext.Sum(nil)
+
+	exp := hmac.New(sha256.New, prk)
+	_, _ = exp.Write(info)
+	_, _ = exp.Write([]byte{0x01})
+	return exp.Sum(nil)
+}
+
+func independentHKDFBundleHMAC(agentCredential string, manifestBytes []byte) string {
+	credSum := sha256.Sum256([]byte(agentCredential))
+	ikm := []byte(hex.EncodeToString(credSum[:]))
+	okm := independentRFC5869HKDFSHA256Block1(
+		ikm,
+		[]byte("hostgrid-bundle-hmac-v1"),
+		[]byte("hostgrid:bundle:hmac_host:v1"),
+	)
+	mac := hmac.New(sha256.New, okm)
+	_, _ = mac.Write(manifestBytes)
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func TestIndependentRFC5869HKDFPinnedKATVectors(t *testing.T) {
+	// RFC 5869 Appendix A.1 Test Case 1 (first 32 bytes of OKM).
+	ikm, _ := hex.DecodeString("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+	salt, _ := hex.DecodeString("000102030405060708090a0b0c")
+	info, _ := hex.DecodeString("f0f1f2f3f4f5f6f7f8f9")
+	gotA1 := hex.EncodeToString(independentRFC5869HKDFSHA256Block1(ikm, salt, info))
+	const wantA1 = "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+	if gotA1 != wantA1 {
+		t.Fatalf("RFC 5869 A.1 mismatch: got=%s want=%s", gotA1, wantA1)
+	}
+
+	// Pinned HostGrid bundle HMAC KAT vector matching Python server derive_bundle_hmac_key.
+	const (
+		katCred     = "hg_agent_kat_credential_v1"
+		katManifest = `{"bundle_format_version":"1.0","bundle_id":"00000000-0000-4000-8000-000000000001"}`
+		katWantSig  = "f97SpWpfCsIQ1lx9LY5Dea4dSLDw7xfHDzPXxhcl/rI="
+	)
+	if got := independentHKDFBundleHMAC(katCred, []byte(katManifest)); got != katWantSig {
+		t.Fatalf("HostGrid KAT vector mismatch: got=%q want=%q", got, katWantSig)
 	}
 }
 

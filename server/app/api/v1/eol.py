@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from app.api.deps import DbSession, UserActor
-from app.schemas.common import PaginatedResponse
+from app.schemas.common import PaginatedResponse, sanitize_query_optional
 from app.schemas.eol import (
     EolCatalogImportRequest,
     EolCatalogImportResponse,
@@ -35,7 +35,7 @@ async def get_eol_catalog(
     return await list_eol_catalog(
         session,
         actor=actor,
-        os_family=os_family,
+        os_family=sanitize_query_optional(os_family),
         limit=limit,
         offset=offset,
     )

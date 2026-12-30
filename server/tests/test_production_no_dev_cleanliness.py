@@ -16,7 +16,7 @@ from app.core.config import Settings
 from app.main import create_app
 
 DEV_ONLY_PACKAGES = frozenset(
-    {"pytest", "pytest-asyncio", "pytest-cov", "mypy", "ruff", "mutmut"}
+    {"pytest", "pytest-asyncio", "pytest-cov", "mypy", "ruff", "mutmut", "hypothesis"}
 )
 
 
@@ -30,6 +30,21 @@ def test_pyproject_production_dependencies_exclude_dev_packages() -> None:
         for dep in runtime_deps
     }
     assert normalized.isdisjoint(DEV_ONLY_PACKAGES)
+
+
+def test_uv_lock_project_version_matches_pyproject() -> None:
+    """M-04: Ensure uv.lock hostgrid-server package version stays synced with pyproject.toml."""
+    server_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((server_root / "pyproject.toml").read_text(encoding="utf-8"))
+    uv_lock = tomllib.loads((server_root / "uv.lock").read_text(encoding="utf-8"))
+    expected_version = str(pyproject["project"]["version"])
+    project_name = str(pyproject["project"]["name"])
+    locked_versions = [
+        str(pkg.get("version", ""))
+        for pkg in uv_lock.get("package", [])
+        if isinstance(pkg, dict) and pkg.get("name") == project_name
+    ]
+    assert locked_versions == [expected_version]
 
 
 async def test_production_app_hides_openapi_docs_and_rejects_unauthenticated_endpoints(

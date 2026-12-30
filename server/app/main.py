@@ -302,6 +302,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     settings=resolved_settings,
                     stop_event=stop_event,
                     metrics=application.state.metrics,
+                    mode="embedded",
                 )
             )
             worker_task.add_done_callback(_log_embedded_worker_exit)

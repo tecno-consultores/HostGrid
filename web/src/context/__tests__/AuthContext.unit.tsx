@@ -608,6 +608,7 @@ describe("REQ-007 AuthContext STIG idle timeout, sliding refresh, JWT hydration,
       });
     });
     const removeEvtSpy = vi.spyOn(window, "removeEventListener");
+    const removeDocSpy = vi.spyOn(document, "removeEventListener");
     const clearIntSpy = vi.spyOn(window, "clearInterval");
     unmount();
     expect(removeEvtSpy).toHaveBeenCalledWith("pointerdown", expect.any(Function));
@@ -615,6 +616,423 @@ describe("REQ-007 AuthContext STIG idle timeout, sliding refresh, JWT hydration,
     expect(removeEvtSpy).toHaveBeenCalledWith("scroll", expect.any(Function));
     expect(removeEvtSpy).toHaveBeenCalledWith("touchstart", expect.any(Function));
     expect(removeEvtSpy).toHaveBeenCalledWith("focus", expect.any(Function));
+    expect(removeDocSpy).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
     expect(clearIntSpy).toHaveBeenCalled();
+  });
+
+  it("H-01: immediately enforces STIG idle logout on tab wake (focus & visibilitychange) after system sleep without advancing timers", async () => {
+    vi.useFakeTimers();
+    const startMs = new Date("2026-12-29T16:00:00.000Z").getTime();
+    vi.setSystemTime(startMs);
+
+    const logoutSpy = vi
+      .spyOn(hostGridApi, "logout")
+      .mockResolvedValue({ status: "logged_out", revoked_at: "2026-12-29T16:11:00.000Z" });
+
+    // (a) Focus event after 11m wall-clock jump (no timer advancement) logs out immediately instead of resetting lastActivityRef
+    const rFocus = render(
+      <AuthProvider>
+        <SessionProbe seedUser={ADMIN_USER} />
+      </AuthProvider>
+    );
+    await act(async () => {
+      screen.getByRole("button", { name: "seed" }).click();
+    });
+    expect(screen.getByTestId("user")).toHaveTextContent("admin_sec");
+
+    vi.setSystemTime(startMs + 11 * 60_000);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    expect(logoutSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("user")).toHaveTextContent("anon");
+    expect(screen.getByTestId("idle")).toHaveTextContent(/10 minutos de inactividad/i);
+    rFocus.unmount();
+
+    // (b) visibilitychange ignored when hidden, immediately triggers idle logout when visible after 11m jump
+    vi.setSystemTime(startMs);
+    const origVis = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    let visState: DocumentVisibilityState = "hidden";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visState,
+    });
+
+    try {
+      const rVis = render(
+        <AuthProvider>
+          <SessionProbe seedUser={ADMIN_USER} />
+        </AuthProvider>
+      );
+      await act(async () => {
+        screen.getByRole("button", { name: "seed" }).click();
+      });
+      expect(screen.getByTestId("user")).toHaveTextContent("admin_sec");
+
+      vi.setSystemTime(startMs + 11 * 60_000);
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await Promise.resolve();
+      });
+      // Still hidden -> must not trigger logout yet
+      expect(logoutSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("user")).toHaveTextContent("admin_sec");
+
+      visState = "visible";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await Promise.resolve();
+      });
+      expect(logoutSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("user")).toHaveTextContent("anon");
+      expect(screen.getByTestId("idle")).toHaveTextContent(/10 minutos de inactividad/i);
+      rVis.unmount();
+    } finally {
+      if (origVis) {
+        Object.defineProperty(document, "visibilityState", origVis);
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+    }
+  });
+
+  it("H-02: prevents deferred refreshSession() from resurrecting session during or after logout() and awaits caches.delete()", async () => {
+    vi.useFakeTimers();
+    const startMs = new Date("2026-12-29T17:00:00.000Z").getTime();
+    vi.setSystemTime(startMs);
+
+    const origCaches = Object.getOwnPropertyDescriptor(window, "caches");
+    let resolveCacheDelete!: (v: boolean) => void;
+    const deleteCacheSpy = vi.fn().mockImplementation(
+      () =>
+        new Promise<boolean>((res) => {
+          resolveCacheDelete = res;
+        })
+    );
+    const keysCacheSpy = vi.fn().mockResolvedValue(["hg-sensitive-v1"]);
+    Object.defineProperty(window, "caches", {
+      configurable: true,
+      value: { keys: keysCacheSpy, delete: deleteCacheSpy },
+    });
+
+    try {
+      let ctxRef: ReturnType<typeof useAuth> | null = null;
+      function RaceProbe() {
+        const ctx = useAuth();
+        ctxRef = ctx;
+        return <span data-testid="race-user">{ctx.user?.username ?? "anon"}</span>;
+      }
+
+      // 1. Deferred refreshSession settling DURING in-flight logout must NEVER resurrect token/user,
+      //    and logout() must await caches.delete() before resolving.
+      let resolveRefreshDuring!: (v: TokenResponse) => void;
+      let resolveLogoutApi!: (v: { status: "logged_out"; revoked_at: string }) => void;
+      vi.spyOn(hostGridApi, "refreshSession").mockImplementationOnce(
+        () =>
+          new Promise<TokenResponse>((res) => {
+            resolveRefreshDuring = res;
+          })
+      );
+      vi.spyOn(hostGridApi, "logout").mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveLogoutApi = res;
+          })
+      );
+
+      const { unmount } = render(
+        <AuthProvider>
+          <RaceProbe />
+        </AuthProvider>
+      );
+
+      await act(async () => {
+        ctxRef!.applySession({
+          access_token: "tok-race-1",
+          token_type: "bearer",
+          expires_at: new Date(startMs + 4 * 60_000).toISOString(),
+          user: ADMIN_USER,
+        });
+      });
+      // Advance 61s so refreshSession() is in flight
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(61_000);
+      });
+
+      let logoutFinished = false;
+      let logoutPromise!: Promise<void>;
+      act(() => {
+        logoutPromise = ctxRef!.logout().then(() => {
+          logoutFinished = true;
+        });
+      });
+
+      // Refresh resolves WHILE logout is still in flight -> must be discarded
+      await act(async () => {
+        resolveRefreshDuring({
+          access_token: "mock-tok-zombie-during",
+          token_type: "bearer",
+          expires_at: new Date(startMs + 20 * 60_000).toISOString(),
+          user: ADMIN_USER,
+        });
+        await Promise.resolve();
+      });
+      expect(getStoredToken()).not.toBe("mock-tok-zombie-during");
+
+      // Complete server logout -> caches.delete() starts, but logout() must still wait for it
+      await act(async () => {
+        resolveLogoutApi({ status: "logged_out", revoked_at: "2026-12-29T17:01:02.000Z" });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(deleteCacheSpy).toHaveBeenCalledWith("hg-sensitive-v1");
+      expect(logoutFinished).toBe(false);
+
+      await act(async () => {
+        resolveCacheDelete(true);
+        await logoutPromise;
+      });
+      expect(logoutFinished).toBe(true);
+      expect(getStoredToken()).toBeNull();
+      expect(screen.getByTestId("race-user")).toHaveTextContent("anon");
+
+      // 2. Deferred refreshSession settling AFTER logout completes (logoutInFlightRef is null, sessionGenRef advanced)
+      let resolveRefreshAfter!: (v: TokenResponse) => void;
+      vi.spyOn(hostGridApi, "refreshSession").mockImplementationOnce(
+        () =>
+          new Promise<TokenResponse>((res) => {
+            resolveRefreshAfter = res;
+          })
+      );
+      vi.spyOn(hostGridApi, "logout").mockResolvedValueOnce({
+        status: "logged_out",
+        revoked_at: "2026-12-29T17:05:00.000Z",
+      });
+      deleteCacheSpy.mockResolvedValue(true);
+
+      await act(async () => {
+        ctxRef!.applySession({
+          access_token: "tok-race-2",
+          token_type: "bearer",
+          expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
+          user: ADMIN_USER,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(61_000);
+      });
+      await act(async () => {
+        await ctxRef!.logout();
+      });
+      expect(getStoredToken()).toBeNull();
+
+      await act(async () => {
+        resolveRefreshAfter({
+          access_token: "mock-tok-zombie-after",
+          token_type: "bearer",
+          expires_at: new Date(Date.now() + 20 * 60_000).toISOString(),
+          user: ADMIN_USER,
+        });
+        await Promise.resolve();
+      });
+      expect(getStoredToken()).toBeNull();
+      expect(screen.getByTestId("race-user")).toHaveTextContent("anon");
+
+      // 3. Deferred refreshSession rejecting after logout + pre-call guard when logout is in flight + caches.keys error
+      let rejectRefreshAfter!: (err: Error) => void;
+      const refreshSpy = vi.spyOn(hostGridApi, "refreshSession").mockImplementationOnce(
+        () =>
+          new Promise<TokenResponse>((_res, rej) => {
+            rejectRefreshAfter = rej;
+          })
+      );
+      keysCacheSpy.mockRejectedValueOnce(new Error("cache blocked"));
+      vi.spyOn(hostGridApi, "logout").mockResolvedValueOnce({
+        status: "logged_out",
+        revoked_at: "2026-12-29T17:06:00.000Z",
+      });
+      await act(async () => {
+        ctxRef!.applySession({
+          access_token: "tok-race-3",
+          token_type: "bearer",
+          expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
+          user: ADMIN_USER,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(61_000);
+      });
+      await act(async () => {
+        await ctxRef!.logout();
+      });
+      await act(async () => {
+        rejectRefreshAfter(new Error("late 503"));
+        await Promise.resolve();
+      });
+      expect(getStoredToken()).toBeNull();
+
+      // 4. Refresh timer skips API call when logout is already in flight OR when idle limit already exceeded
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      refreshSpy.mockClear();
+      let finishSlowLogout!: (v: { status: "logged_out"; revoked_at: string }) => void;
+      vi.spyOn(hostGridApi, "logout").mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            finishSlowLogout = res;
+          })
+      );
+      await act(async () => {
+        ctxRef!.applySession({
+          access_token: "tok-precall",
+          token_type: "bearer",
+          expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
+          user: ADMIN_USER,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(55_000);
+      });
+      let slowLogoutP!: Promise<void>;
+      act(() => {
+        slowLogoutP = ctxRef!.logout();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(refreshSpy).not.toHaveBeenCalled();
+      await act(async () => {
+        finishSlowLogout({ status: "logged_out", revoked_at: "2026-12-29T17:07:00.000Z" });
+        await slowLogoutP;
+      });
+
+      // Idle guard inside refresh timer callback (refresh scheduled at 32s, between 30s and 45s idleInterval ticks)
+      refreshSpy.mockClear();
+      await act(async () => {
+        ctxRef!.applySession({
+          access_token: "tok-idle-skip",
+          token_type: "bearer",
+          expires_at: new Date(Date.now() + 3 * 60_000 + 32_000).toISOString(),
+          user: ADMIN_USER,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(refreshSpy).not.toHaveBeenCalled();
+
+      // Unauthorized 401 handler clears session cleanly
+      await act(async () => {
+        ctxRef!.applySession({
+          access_token: "tok-401-check",
+          token_type: "bearer",
+          expires_at: new Date(Date.now() + 15 * 60_000).toISOString(),
+          user: DEMO_USER,
+        });
+      });
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Expired" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      await act(async () => {
+        await hostGridApi.me().catch(() => undefined);
+      });
+      expect(getStoredToken()).toBeNull();
+      expect(screen.getByTestId("race-user")).toHaveTextContent("anon");
+      unmount();
+    } finally {
+      if (origCaches) {
+        Object.defineProperty(window, "caches", origCaches);
+      } else {
+        Reflect.deleteProperty(window, "caches");
+      }
+    }
+  });
+
+  it("validates decodeJwtExpiresAtIso edge cases, 401 vs 503 ApiError retry branching, and unmount timer cleanup", async () => {
+    const b64url = (raw: string) =>
+      globalThis.btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+
+    expect(decodeJwtExpiresAtIso("only.two")).toBeNull();
+    expect(decodeJwtExpiresAtIso("a.b.c.d")).toBeNull();
+    expect(decodeJwtExpiresAtIso("header..sig")).toBeNull();
+    expect(decodeJwtExpiresAtIso(`h.${b64url("null")}.s`)).toBeNull();
+    expect(decodeJwtExpiresAtIso(`h.${b64url("123")}.s`)).toBeNull();
+    expect(decodeJwtExpiresAtIso(`h.${b64url(JSON.stringify({ exp: "999" }))}.s`)).toBeNull();
+    expect(decodeJwtExpiresAtIso(`h.${b64url(JSON.stringify({ exp: 0 }))}.s`)).toBeNull();
+    expect(decodeJwtExpiresAtIso(`h.${b64url(JSON.stringify({ exp: -5 }))}.s`)).toBeNull();
+    // Payload with length % 4 !== 0 and '-' / '_' characters forces base64url padding logic
+    const expSec = 1_900_000_000;
+    const unpaddedPayload = b64url(JSON.stringify({ sub: "u?>~", exp: expSec }));
+    expect(unpaddedPayload.length % 4).not.toBe(0);
+    expect(decodeJwtExpiresAtIso(`h.${unpaddedPayload}.s`)).toBe(
+      new Date(expSec * 1000).toISOString()
+    );
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-29T18:00:00.000Z"));
+    let ctxRef: ReturnType<typeof useAuth> | null = null;
+    function Probe() {
+      const ctx = useAuth();
+      ctxRef = ctx;
+      return <span data-testid="p-user">{ctx.user?.username ?? "anon"}</span>;
+    }
+
+    const refreshSpy = vi
+      .spyOn(hostGridApi, "refreshSession")
+      .mockRejectedValueOnce(new ApiError(503, "Transient"))
+      .mockRejectedValueOnce(new ApiError(401, "Revoked"));
+
+    const { unmount } = render(
+      <AuthProvider>
+        <Probe />
+      </AuthProvider>
+    );
+    await act(async () => {
+      ctxRef!.applySession({
+        access_token: "mock-retry-503",
+        token_type: "bearer",
+        expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
+        user: DEMO_USER,
+      });
+    });
+
+    // First refresh fires at 60s -> ApiError(503) MUST schedule retry at 15s
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_500);
+    });
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+    // Retry fires at +15s -> ApiError(401) MUST NOT schedule another retry
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_500);
+    });
+    expect(refreshSpy).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(65_000);
+    });
+    expect(refreshSpy).toHaveBeenCalledTimes(2);
+
+    // Unmount clears pending timer cleanly
+    refreshSpy.mockClear();
+    await act(async () => {
+      ctxRef!.applySession({
+        access_token: "mock-unmount",
+        token_type: "bearer",
+        expires_at: new Date(Date.now() + 4 * 60_000).toISOString(),
+        user: DEMO_USER,
+      });
+    });
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(refreshSpy).not.toHaveBeenCalled();
   });
 });

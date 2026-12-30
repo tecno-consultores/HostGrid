@@ -7,7 +7,11 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_single_line
+from app.schemas.common import (
+    StrictBaseModel,
+    normalize_optional_blank_to_none,
+    normalize_single_line,
+)
 from app.schemas.patching import PatchPlanCreateRequest
 
 
@@ -19,10 +23,10 @@ class McpJsonRpcRequest(StrictBaseModel):
     method: str = Field(min_length=1, max_length=128)
     params: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("method")
+    @field_validator("method", mode="before")
     @classmethod
-    def _clean_method(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_method(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class McpToolCallParams(StrictBaseModel):
@@ -31,10 +35,10 @@ class McpToolCallParams(StrictBaseModel):
     name: str = Field(min_length=1, max_length=128)
     arguments: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("name")
+    @field_validator("name", mode="before")
     @classmethod
-    def _clean_name(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_name(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class EmptyArgs(StrictBaseModel):
@@ -51,6 +55,11 @@ class ListHostsArgs(StrictBaseModel):
     repo_access_ok: bool | None = None
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
+
+    @field_validator("search", "os_family", "eol_status", "connectivity_mode", mode="before")
+    @classmethod
+    def _clean_filters(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
 
 
 class HostIdArgs(StrictBaseModel):
@@ -74,16 +83,21 @@ class SnapshotFindingsArgs(StrictBaseModel):
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
 
+    @field_validator("severity", "category", mode="before")
+    @classmethod
+    def _clean_filters(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
+
 
 class SearchCvesArgs(StrictBaseModel):
     """Arguments for search_cves MCP tool."""
 
     query: str = Field(min_length=1, max_length=128)
 
-    @field_validator("query")
+    @field_validator("query", mode="before")
     @classmethod
-    def _clean_query(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_query(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class ExportReportArgs(StrictBaseModel):
@@ -100,6 +114,11 @@ class ListEolArgs(StrictBaseModel):
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
 
+    @field_validator("os_family", mode="before")
+    @classmethod
+    def _clean_os_family(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
+
 
 class ListPatchPlansArgs(StrictBaseModel):
     """Arguments for list_patch_plans MCP tool."""
@@ -107,6 +126,11 @@ class ListPatchPlansArgs(StrictBaseModel):
     status: str | None = Field(default=None, max_length=32)
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _clean_status(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
 
 
 class ProposePatchPlanArgs(PatchPlanCreateRequest):

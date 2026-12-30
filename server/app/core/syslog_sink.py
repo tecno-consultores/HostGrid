@@ -10,7 +10,7 @@ import ssl
 import threading
 import time
 from datetime import UTC, datetime
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 _APP_NAME = "hostgrid-server"
 _DEFAULT_FACILITY = 10  # authpriv
@@ -19,6 +19,16 @@ _MAX_QUEUE_SIZE = 1024
 _SOCKET_TIMEOUT_SEC = 1.0
 _FALLBACK_LOGGER = logging.getLogger("hostgrid.syslog_sink")
 _DEFAULT_PORTS = {"udp": 514, "tcp": 514, "tls": 6514}
+
+
+def _resolve_syslog_port(parsed: ParseResult, scheme: str) -> int:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("HOSTGRID_SYSLOG_SIEM_URL contains an invalid port.") from exc
+    if port == 0:
+        raise ValueError("HOSTGRID_SYSLOG_SIEM_URL port must be between 1 and 65535.")
+    return port if port is not None else _DEFAULT_PORTS[scheme]
 
 
 class SyslogSiemSink:
@@ -34,7 +44,7 @@ class SyslogSiemSink:
         self._lock = threading.Lock()
         self._drain_cond = threading.Condition(self._lock)
         self._pending_count: int = 0
-        self._queue: queue.Queue[tuple[str, str, int, bytes]] = queue.Queue(
+        self._queue: queue.Queue[tuple[str, str, int, str, bytes]] = queue.Queue(
             maxsize=_MAX_QUEUE_SIZE
         )
         self._worker: threading.Thread | None = None
@@ -52,10 +62,11 @@ class SyslogSiemSink:
             raise ValueError(
                 "HOSTGRID_SYSLOG_SIEM_URL must use udp://, tcp://, or tls:// host:port."
             )
+        port = _resolve_syslog_port(parsed, scheme)
         with self._lock:
             self._scheme = scheme
             self._host = parsed.hostname
-            self._port = parsed.port or _DEFAULT_PORTS[scheme]
+            self._port = port
             self._ca_cert = ca_cert.strip()
 
     def _clear_target(self) -> None:
@@ -89,10 +100,17 @@ class SyslogSiemSink:
         clamped_sev = max(0, min(7, severity))
         pri = (max(0, min(23, facility)) * 8) + clamped_sev
         ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        safe_msgid = (msgid.strip().replace(" ", "_") or "-")[:32]
+        cleaned_msgid = "".join(
+            "_" if (ch.isspace() or ord(ch) < 32 or ord(ch) == 127) else ch
+            for ch in msgid.strip()
+        )
+        safe_msgid = (cleaned_msgid or "-")[:32]
         clean_msg = message.replace("\r", " ").replace("\n", " ").strip()
         line = f"<{pri}>1 {ts} {self._hostname} {_APP_NAME} - {safe_msgid} - {clean_msg}"
-        return line.encode("utf-8", errors="replace")[:_MAX_MSG_BYTES]
+        raw = line.encode("utf-8", errors="replace")
+        if len(raw) <= _MAX_MSG_BYTES:
+            return raw
+        return raw[:_MAX_MSG_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
 
     def _send_udp(self, host: str, port: int, payload: bytes) -> None:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
@@ -129,20 +147,21 @@ class SyslogSiemSink:
             if scheme == "udp":
                 self._send_udp(host, port, payload)
             elif scheme == "tls":
-                resolved_ca = ca_cert or self._ca_cert
-                self._send_tls(host, port, resolved_ca, payload)
+                self._send_tls(host, port, ca_cert, payload)
             else:
                 self._send_tcp(host, port, payload)
             return True
-        except OSError as exc:
+        except (OSError, ValueError, UnicodeError, IndexError) as exc:
             _FALLBACK_LOGGER.warning("syslog_siem_forward_failed: %s", exc)
             return False
 
     def _worker_loop(self) -> None:
         while True:
-            scheme, host, port, payload = self._queue.get()
+            scheme, host, port, ca_cert, payload = self._queue.get()
             try:
-                self._transmit(scheme, host, port, payload)
+                self._transmit(scheme, host, port, payload, ca_cert=ca_cert)
+            except Exception as exc:
+                _FALLBACK_LOGGER.warning("syslog_siem_worker_unexpected_error: %s", exc)
             finally:
                 self._queue.task_done()
                 with self._drain_cond:
@@ -164,7 +183,7 @@ class SyslogSiemSink:
         """Wait up to `timeout` seconds for queued RFC 5424/5425 messages to drain."""
         deadline = time.monotonic() + max(0.0, timeout)
         with self._drain_cond:
-            while self._pending_count > 0 or self._queue.unfinished_tasks > 0:
+            while self._pending_count > 0:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     return False
@@ -181,7 +200,7 @@ class SyslogSiemSink:
     ) -> bool:
         """Enqueue an RFC 5424/5425 event without blocking the caller's event loop."""
         with self._lock:
-            scheme, host, port = self._scheme, self._host, self._port
+            scheme, host, port, ca_cert = self._scheme, self._host, self._port, self._ca_cert
         if not (scheme and host and port > 0):
             return False
         payload = self.format_rfc5424(
@@ -193,7 +212,7 @@ class SyslogSiemSink:
         self._ensure_worker()
         try:
             with self._drain_cond:
-                self._queue.put_nowait((scheme, host, port, payload))
+                self._queue.put_nowait((scheme, host, port, ca_cert, payload))
                 self._pending_count += 1
             return True
         except queue.Full:

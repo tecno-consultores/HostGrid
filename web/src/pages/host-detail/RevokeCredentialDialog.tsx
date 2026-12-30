@@ -26,12 +26,13 @@ export function RevokeCredentialDialog({
   return (
     <dialog
       ref={dialogRef}
+      onClose={onClose}
       aria-labelledby="revoke-cred-title"
       className="w-full max-w-md rounded-lg border border-red-800 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
     >
-      <h1 id="revoke-cred-title" className="text-base font-semibold text-slate-50">
+      <h2 id="revoke-cred-title" className="text-base font-semibold text-slate-50">
         Revocar credencial del agente en {hostname}
-      </h1>
+      </h2>
       <p className="mt-1 text-xs text-slate-300">
         Esta acción invalida inmediatamente el token Bearer del agente. Para reconectar el nodo
         deberás emitir un nuevo token de enrolamiento.
@@ -65,6 +66,7 @@ export function RevokeCredentialDialog({
           <button
             type="button"
             autoFocus
+            data-autofocus=""
             onClick={onClose}
             className="min-h-7 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >

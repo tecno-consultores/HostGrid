@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Body, Query, Response, status
 
 from app.api.deps import DbSession, UserActor
-from app.schemas.common import PaginatedResponse
+from app.schemas.common import PaginatedResponse, sanitize_query_optional
 from app.schemas.enrollment import HostCredentialRevokeRequest, HostCredentialRevokeResponse
 from app.schemas.host import (
     HostDetailResponse,
@@ -44,10 +44,10 @@ async def get_hosts(
 ) -> HostListResponse:
     """List fleet servers with optional filtering and full-fleet SQL KPI summary."""
     filters = HostFilterParams(
-        search=search,
-        os_family=os_family,
-        eol_status=eol_status,
-        connectivity_mode=connectivity_mode,
+        search=sanitize_query_optional(search),
+        os_family=sanitize_query_optional(os_family),
+        eol_status=sanitize_query_optional(eol_status),
+        connectivity_mode=sanitize_query_optional(connectivity_mode),
         repo_access_ok=repo_access_ok,
         limit=limit,
         offset=offset,
@@ -125,7 +125,7 @@ async def host_latest_packages(
         session,
         actor=actor,
         snapshot_id=detail.latest_snapshot_id,
-        search=search,
+        search=sanitize_query_optional(search),
         limit=limit,
         offset=offset,
     )

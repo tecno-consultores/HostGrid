@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Bell, Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
 import { ApiError, hostGridApi } from "../../api/client";
 import { PaginationBar } from "../../components/PaginationBar";
@@ -24,6 +24,8 @@ interface AlertWebhooksSectionProps {
   readonly total: number;
   readonly limit: number;
   readonly offset: number;
+  readonly loading?: boolean;
+  readonly loadError?: string | null;
   readonly onPageChange: (offset: number) => void;
   readonly onReload: () => Promise<void>;
   readonly onTelemetryRefresh: () => void;
@@ -35,6 +37,8 @@ export function AlertWebhooksSection({
   total,
   limit,
   offset,
+  loading = false,
+  loadError = null,
   onPageChange,
   onReload,
   onTelemetryRefresh,
@@ -63,6 +67,18 @@ export function AlertWebhooksSection({
 
   const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AlertWebhookItem | null>(null);
+
+  useEffect(() => {
+    if (editTarget) {
+      openModalDialog(editDialogRef.current);
+    }
+  }, [editTarget]);
+
+  useEffect(() => {
+    if (deleteTarget) {
+      openModalDialog(deleteDialogRef.current);
+    }
+  }, [deleteTarget]);
 
   const toggleEvent = (
     list: readonly AlertEventType[],
@@ -120,7 +136,6 @@ export function AlertWebhooksSection({
       )
     );
     setEditError(null);
-    openModalDialog(editDialogRef.current);
   };
 
   const handleSaveEdit = async (evt: FormEvent<HTMLFormElement>) => {
@@ -185,10 +200,15 @@ export function AlertWebhooksSection({
       setHookNotice(`Webhook "${deleteTarget.name}" eliminado.`);
       closeModalDialog(deleteDialogRef.current);
       setDeleteTarget(null);
-      await onReload();
+      if (webhooks.length === 1 && offset > 0) {
+        onPageChange(Math.max(0, offset - limit));
+      } else {
+        await onReload();
+      }
     } catch (err) {
       setHookError(err instanceof ApiError ? err.detail : "Error eliminando webhook.");
       closeModalDialog(deleteDialogRef.current);
+      setDeleteTarget(null);
     } finally {
       setHookBusy(false);
     }
@@ -219,27 +239,38 @@ export function AlertWebhooksSection({
             Webhooks de Alertas Firmados (HMAC-SHA256){isAdmin ? " y Mantenimiento" : " (Solo Lectura)"}
           </h3>
         </div>
-        {isAdmin && (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={pruneBusy}
-              onClick={() => void handlePruneAuthMaintenance(true)}
-              className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-sky-800 bg-sky-950 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
-            >
-              <span>Simular retención</span>
-            </button>
-            <button
-              type="button"
-              disabled={pruneBusy}
-              onClick={() => void handlePruneAuthMaintenance(false)}
-              className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
-            >
-              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{pruneBusy ? "Purgando..." : "Purgar tokens y desafíos expirados"}</span>
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={loading || hookBusy}
+            onClick={() => void onReload()}
+            className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Actualizar webhooks</span>
+          </button>
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                disabled={pruneBusy}
+                onClick={() => void handlePruneAuthMaintenance(true)}
+                className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-sky-800 bg-sky-950 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              >
+                <span>Simular retención</span>
+              </button>
+              <button
+                type="button"
+                disabled={pruneBusy}
+                onClick={() => void handlePruneAuthMaintenance(false)}
+                className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{pruneBusy ? "Purgando..." : "Purgar tokens y desafíos expirados"}</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {pruneError && (
@@ -309,7 +340,7 @@ export function AlertWebhooksSection({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <fieldset className="flex flex-wrap items-center gap-3">
+            <fieldset className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
               <legend className="sr-only">Eventos suscritos</legend>
               {SUBSCRIBABLE_EVENTS.map((ev) => (
                 <label key={ev} className="inline-flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-slate-300">
@@ -333,6 +364,11 @@ export function AlertWebhooksSection({
         </form>
       )}
 
+      {loadError && (
+        <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-red-200">
+          {loadError}
+        </div>
+      )}
       {hookError && (
         <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-red-200">
           {hookError}
@@ -351,10 +387,10 @@ export function AlertWebhooksSection({
           <ul role="list" className="divide-y divide-slate-800 rounded border border-slate-800">
             {webhooks.map((wh) => (
               <li key={wh.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                <div>
+                <div className="min-w-0 max-w-full break-words">
                   <span className="font-semibold text-slate-100">{wh.name}</span>{" "}
-                  <span className="font-mono text-[11px] text-slate-400">{wh.target_url}</span>
-                  <span className="ml-2 rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                  <span className="break-all font-mono text-[11px] text-slate-400">{wh.target_url}</span>
+                  <span className="ml-2 inline-block break-all rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
                     {wh.events.join(", ")}
                   </span>
                   {!wh.is_active && (
@@ -389,10 +425,7 @@ export function AlertWebhooksSection({
                       type="button"
                       aria-label={`Eliminar webhook ${wh.name}`}
                       disabled={hookBusy}
-                      onClick={() => {
-                        setDeleteTarget(wh);
-                        openModalDialog(deleteDialogRef.current);
-                      }}
+                      onClick={() => setDeleteTarget(wh)}
                       className="inline-flex min-h-6 pointer-coarse:min-h-[44px] items-center gap-1 rounded border border-red-700 bg-red-950 px-2.5 py-1 text-[11px] font-medium text-red-200 hover:bg-red-900 disabled:opacity-50"
                     >
                       <Trash2 className="h-3 w-3" aria-hidden="true" />
@@ -425,9 +458,9 @@ export function AlertWebhooksSection({
       >
         {editTarget && (
           <>
-            <h1 id="edit-webhook-title" className="text-base font-semibold text-slate-50">
+            <h2 id="edit-webhook-title" className="text-base font-semibold text-slate-50">
               Editar webhook {editTarget.name}
-            </h1>
+            </h2>
             <form method="post" noValidate onSubmit={(e) => void handleSaveEdit(e)} className="mt-4 space-y-3">
               {editError && (
                 <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-xs text-red-200">
@@ -443,6 +476,7 @@ export function AlertWebhooksSection({
                   type="text"
                   required
                   minLength={3}
+                  data-autofocus=""
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
                   className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100"
@@ -515,9 +549,9 @@ export function AlertWebhooksSection({
       >
         {deleteTarget && (
           <>
-            <h1 id="delete-webhook-title" className="text-base font-semibold text-slate-50">
+            <h2 id="delete-webhook-title" className="text-base font-semibold text-slate-50">
               Eliminar webhook {deleteTarget.name}
-            </h1>
+            </h2>
             <p className="mt-2 text-xs text-slate-300">
               Se detendrán inmediatamente las entregas firmadas HMAC-SHA256 a este destino.
             </p>
@@ -525,6 +559,7 @@ export function AlertWebhooksSection({
               <button
                 type="button"
                 autoFocus
+                data-autofocus=""
                 onClick={() => {
                   closeModalDialog(deleteDialogRef.current);
                   setDeleteTarget(null);
@@ -537,7 +572,7 @@ export function AlertWebhooksSection({
                 type="button"
                 disabled={hookBusy}
                 onClick={() => void handleConfirmDelete()}
-                className="min-h-7 rounded bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                className="min-h-7 rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50"
               >
                 Confirmar eliminación
               </button>

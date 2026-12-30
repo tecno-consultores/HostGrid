@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_single_line
+from app.schemas.common import (
+    StrictBaseModel,
+    normalize_optional_blank_to_none,
+    normalize_single_line,
+)
 
 EnvironmentType = Literal["prod", "staging", "dev", "dmz"]
 ConnectivityMode = Literal["lan", "relay", "airgapped", "agentless"]
@@ -23,10 +27,10 @@ class EnrollmentTokenCreateRequest(StrictBaseModel):
     environment: EnvironmentType = "prod"
     ttl_minutes: int = Field(default=60, ge=5, le=10080)
 
-    @field_validator("label")
+    @field_validator("label", mode="before")
     @classmethod
-    def _clean_label(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_label(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class EnrollmentTokenResponse(StrictBaseModel):
@@ -68,10 +72,18 @@ class EnrollmentRegisterRequest(StrictBaseModel):
     connectivity_mode: ConnectivityMode = "lan"
     environment: EnvironmentType | None = None
 
-    @field_validator("enrollment_token", "hostname", "os_name", "os_version", "kernel_version")
+    @field_validator(
+        "enrollment_token",
+        "hostname",
+        "machine_id_hash",
+        "os_name",
+        "os_version",
+        "kernel_version",
+        mode="before",
+    )
     @classmethod
-    def _clean_text(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_text(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class EnrollmentRegisterResponse(StrictBaseModel):
@@ -93,10 +105,15 @@ class HeartbeatRequest(StrictBaseModel):
     last_scan_at: str | None = Field(default=None, max_length=64)
     repo_access_ok: bool | None = None
 
-    @field_validator("agent_version")
+    @field_validator("agent_version", mode="before")
     @classmethod
-    def _clean_agent_version(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_agent_version(cls, value: Any) -> Any:
+        return normalize_single_line(value)
+
+    @field_validator("lynis_version", "last_scan_at", mode="before")
+    @classmethod
+    def _clean_optional_fields(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
 
 
 class HeartbeatResponse(StrictBaseModel):
@@ -120,10 +137,10 @@ class HostCredentialRevokeRequest(StrictBaseModel):
 
     rationale: str = Field(default="Revoked by operator", min_length=3, max_length=500)
 
-    @field_validator("rationale")
+    @field_validator("rationale", mode="before")
     @classmethod
-    def _clean_rationale(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_rationale(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class HostCredentialRevokeResponse(StrictBaseModel):

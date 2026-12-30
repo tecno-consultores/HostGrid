@@ -52,6 +52,7 @@ async def run_standalone_worker() -> None:
             settings=settings,
             stop_event=stop_event,
             metrics=metrics,
+            mode="standalone",
         )
     finally:
         await asyncio.to_thread(flush_syslog_sink, 2.0)

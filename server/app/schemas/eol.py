@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_single_line
+from app.schemas.common import (
+    StrictBaseModel,
+    normalize_optional_blank_to_none,
+    normalize_single_line,
+)
 
 EolOsFamily = Literal["debian", "ubuntu", "rhel", "centos", "alpine", "suse", "other"]
 
@@ -24,18 +28,15 @@ class EolCatalogEntryIn(StrictBaseModel):
     extended_eol_date: date | None = None
     notes: str | None = Field(default=None, max_length=500)
 
-    @field_validator("os_version")
+    @field_validator("os_version", mode="before")
     @classmethod
-    def _clean_version(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_version(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
-    @field_validator("codename", "notes")
+    @field_validator("codename", "notes", mode="before")
     @classmethod
-    def _clean_optional_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = sanitize_single_line(value).strip()
-        return cleaned or None
+    def _clean_optional_text(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
 
 
 class EolCatalogItemResponse(StrictBaseModel):

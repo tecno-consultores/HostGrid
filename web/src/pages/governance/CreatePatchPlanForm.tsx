@@ -12,6 +12,7 @@ interface CreatePatchPlanFormProps {
   readonly initialHostsTotal: number;
   readonly onCreated: (plan: PatchPlanItem) => Promise<void>;
   readonly onError: (message: string) => void;
+  readonly onHostsLoaded?: (hosts: readonly HostListItem[]) => void;
 }
 
 export function CreatePatchPlanForm({
@@ -19,6 +20,7 @@ export function CreatePatchPlanForm({
   initialHostsTotal,
   onCreated,
   onError,
+  onHostsLoaded,
 }: CreatePatchPlanFormProps) {
   const [title, setTitle] = useState("");
   const [titleTouched, setTitleTouched] = useState(false);
@@ -42,6 +44,7 @@ export function CreatePatchPlanForm({
   const [selectorHosts, setSelectorHosts] = useState<readonly HostListItem[]>(initialHosts);
   const [selectorTotal, setSelectorTotal] = useState(initialHostsTotal);
   const [selectorLoading, setSelectorLoading] = useState(false);
+  const [selectorError, setSelectorError] = useState<string | null>(null);
 
   // Persistent Idempotency-Key per form draft (rotated only after successful creation)
   const draftIdempotencyKeyRef = useRef<string>(createIdempotencyKey());
@@ -56,25 +59,32 @@ export function CreatePatchPlanForm({
     if (!hostSearch.trim() && hostOffset === 0) {
       setSelectorHosts(initialHosts);
       setSelectorTotal(initialHostsTotal);
+      setSelectorError(null);
     }
   }, [initialHosts, initialHostsTotal, hostSearch, hostOffset]);
 
   useEffect(() => {
-    if (!hostSearch.trim() && hostOffset === 0) return;
+    if (!hostSearch.trim() && hostOffset === 0) return undefined;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setSelectorLoading(true);
+      setSelectorError(null);
       hostGridApi
         .listHosts(
           { search: hostSearch.trim() || undefined },
           { limit: HOST_SELECTOR_LIMIT, offset: hostOffset, signal: controller.signal }
         )
         .then((res) => {
-          setSelectorHosts(res.items ?? []);
-          setSelectorTotal(res.total ?? (res.items ?? []).length);
+          const items = res.items;
+          setSelectorHosts(items);
+          setSelectorTotal(res.total);
+          onHostsLoaded?.(items);
         })
-        .catch(() => {
-          // Keep current host list on transient selector failure
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          setSelectorError(
+            err instanceof ApiError ? err.detail : "Error buscando servidores objetivo."
+          );
         })
         .finally(() => {
           if (!controller.signal.aborted) setSelectorLoading(false);
@@ -84,7 +94,7 @@ export function CreatePatchPlanForm({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [hostSearch, hostOffset]);
+  }, [hostSearch, hostOffset, onHostsLoaded]);
 
   const titleInvalid = titleTouched && title.trim().length < 3;
   const parsedPackages = packagesInput
@@ -404,10 +414,10 @@ export function CreatePatchPlanForm({
         </fieldset>
 
         <fieldset className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <legend className="text-xs font-medium text-slate-300">
-              Servidores objetivo ({selectedHostIds.length} seleccionados)
-            </legend>
+          <legend className="text-xs font-medium text-slate-300">
+            Servidores objetivo ({selectedHostIds.length} seleccionados)
+          </legend>
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <input
               type="search"
               aria-label="Filtrar servidores objetivo"
@@ -420,6 +430,11 @@ export function CreatePatchPlanForm({
               className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             />
           </div>
+          {selectorError && (
+            <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-xs text-red-200">
+              {selectorError}
+            </div>
+          )}
           {selectorHosts.length === 0 ? (
             <p className="text-xs text-slate-400">
               {selectorLoading

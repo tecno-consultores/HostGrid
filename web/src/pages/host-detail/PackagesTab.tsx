@@ -11,27 +11,46 @@ interface PackagesTabProps {
   readonly hostId: string;
   readonly hostname: string;
   readonly latestSnapshotAt: string | null;
+  readonly refreshNonce?: number;
 }
 
-export function PackagesTab({ hostId, hostname, latestSnapshotAt }: PackagesTabProps) {
+export function PackagesTab({
+  hostId,
+  hostname,
+  latestSnapshotAt,
+  refreshNonce = 0,
+}: PackagesTabProps) {
   const [packages, setPackages] = useState<readonly PackageRecord[]>([]);
   const [total, setTotal] = useState(0);
-  const [offset, setOffset] = useState(0);
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [queryState, setQueryState] = useState<{
+    readonly hostId: string;
+    readonly searchInput: string;
+    readonly debouncedSearch: string;
+    readonly offset: number;
+  }>({ hostId, searchInput: "", debouncedSearch: "", offset: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setOffset(0);
-      setDebouncedSearch(searchInput.trim());
-    }, 200);
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  const searchInput = queryState.hostId === hostId ? queryState.searchInput : "";
+  const debouncedSearch = queryState.hostId === hostId ? queryState.debouncedSearch : "";
+  const offset = queryState.hostId === hostId ? queryState.offset : 0;
 
   useEffect(() => {
-    if (!hostId) return;
+    const trimmed = searchInput.trim();
+    if (trimmed === debouncedSearch) return undefined;
+    const timer = window.setTimeout(() => {
+      setQueryState({
+        hostId,
+        searchInput,
+        debouncedSearch: trimmed,
+        offset: 0,
+      });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [hostId, searchInput, debouncedSearch]);
+
+  useEffect(() => {
+    if (!hostId) return undefined;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
@@ -42,7 +61,9 @@ export function PackagesTab({ hostId, hostname, latestSnapshotAt }: PackagesTabP
         setTotal(typeof res.total === "number" ? res.total : (res.items ?? []).length);
       })
       .catch((err) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
         setPackages([]);
         setTotal(0);
         setError(err instanceof ApiError ? err.detail : "Error cargando paquetes SBOM.");
@@ -51,7 +72,7 @@ export function PackagesTab({ hostId, hostname, latestSnapshotAt }: PackagesTabP
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [hostId, debouncedSearch, offset]);
+  }, [hostId, debouncedSearch, offset, refreshNonce]);
 
   return (
     <div className="mt-4 space-y-3">
@@ -60,7 +81,14 @@ export function PackagesTab({ hostId, hostname, latestSnapshotAt }: PackagesTabP
           type="search"
           aria-label="Filtrar paquetes instalados"
           value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
+          onChange={(e) =>
+            setQueryState({
+              hostId,
+              searchInput: e.target.value,
+              debouncedSearch,
+              offset,
+            })
+          }
           placeholder="Filtrar paquete (ej. openssh-server, openssl)..."
           className="w-full max-w-sm rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         />
@@ -137,7 +165,14 @@ export function PackagesTab({ hostId, hostname, latestSnapshotAt }: PackagesTabP
         limit={PACKAGES_LIMIT}
         offset={offset}
         disabled={loading}
-        onPageChange={setOffset}
+        onPageChange={(nextOffset) =>
+          setQueryState({
+            hostId,
+            searchInput,
+            debouncedSearch,
+            offset: nextOffset,
+          })
+        }
       />
     </div>
   );

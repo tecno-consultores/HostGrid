@@ -36,6 +36,7 @@ export function FleetPage() {
   const [summary, setSummary] = useState<FleetKpiSummary | null>(null);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -61,17 +62,15 @@ export function FleetPage() {
   const [deleteTarget, setDeleteTarget] = useState<HostListItem | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
-  // Debounce search text cleanly before mutating active filter query
+  // Debounce search text cleanly without impure state updates inside functional updaters
   useEffect(() => {
+    if (searchInput === filters.search) return undefined;
     const timer = window.setTimeout(() => {
-      setFilters((prev) => {
-        if (prev.search === searchInput) return prev;
-        setOffset(0);
-        return { ...prev, search: searchInput };
-      });
+      setOffset(0);
+      setFilters((prev) => ({ ...prev, search: searchInput }));
     }, 200);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, filters.search]);
 
   const loadHosts = useCallback(
     async (activeFilters: HostFilters, pageOffset: number, signal?: AbortSignal) => {
@@ -83,6 +82,10 @@ export function FleetPage() {
           offset: pageOffset,
           signal,
         });
+        if (page.items.length === 0 && page.total > 0 && pageOffset > 0) {
+          setOffset(Math.max(0, pageOffset - FLEET_PAGE_LIMIT));
+          return;
+        }
         setHosts(page.items);
         setTotal(page.total);
         setSummary(page.summary ?? null);
@@ -104,7 +107,7 @@ export function FleetPage() {
     const controller = new AbortController();
     void loadHosts(filters, offset, controller.signal);
     return () => controller.abort();
-  }, [filters, offset, loadHosts]);
+  }, [filters, offset, refreshNonce, loadHosts]);
 
   const updateFilter = (patch: Partial<Required<HostFilters>>) => {
     setOffset(0);
@@ -137,7 +140,9 @@ export function FleetPage() {
       });
       setNotice(`Servidor "${updated.hostname}" actualizado.`);
       closeModalDialog(editDialogRef.current);
-      await loadHosts(filters, offset);
+      setEditTarget(null);
+      setEditError(null);
+      setRefreshNonce((n) => n + 1);
     } catch (err) {
       setEditError(err instanceof ApiError ? err.detail : "Error actualizando servidor.");
     } finally {
@@ -159,7 +164,11 @@ export function FleetPage() {
       setNotice(`Servidor "${deleteTarget.hostname}" descomisionado.`);
       closeModalDialog(deleteDialogRef.current);
       setDeleteTarget(null);
-      await loadHosts(filters, offset);
+      if (hosts.length === 1 && offset > 0) {
+        setOffset(Math.max(0, offset - FLEET_PAGE_LIMIT));
+      } else {
+        setRefreshNonce((n) => n + 1);
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Error eliminando servidor.");
       closeModalDialog(deleteDialogRef.current);
@@ -204,7 +213,7 @@ export function FleetPage() {
         </div>
         <button
           type="button"
-          onClick={() => void loadHosts(filters, offset)}
+          onClick={() => setRefreshNonce((n) => n + 1)}
           className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -470,12 +479,16 @@ export function FleetPage() {
 
       <dialog
         ref={editDialogRef}
+        onClose={() => {
+          setEditTarget(null);
+          setEditError(null);
+        }}
         aria-labelledby="edit-host-title"
         className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
-        <h1 id="edit-host-title" className="text-base font-semibold text-slate-50">
+        <h2 id="edit-host-title" className="text-base font-semibold text-slate-50">
           Editar servidor {editTarget?.hostname}
-        </h1>
+        </h2>
         <form method="post" onSubmit={(e) => void handleSaveHost(e)} className="mt-4 space-y-3">
           {editError && (
             <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-xs text-red-200">
@@ -490,6 +503,7 @@ export function FleetPage() {
               id="edit-host-name"
               type="text"
               required
+              data-autofocus=""
               value={editHostname}
               onChange={(e) => setEditHostname(e.target.value)}
               className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
@@ -550,12 +564,13 @@ export function FleetPage() {
 
       <dialog
         ref={deleteDialogRef}
+        onClose={() => setDeleteTarget(null)}
         aria-labelledby="delete-host-title"
         className="w-full max-w-md rounded-lg border border-red-800 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
-        <h1 id="delete-host-title" className="text-base font-semibold text-slate-50">
+        <h2 id="delete-host-title" className="text-base font-semibold text-slate-50">
           Descomisionar servidor {deleteTarget?.hostname}
-        </h1>
+        </h2>
         <p className="mt-2 text-xs text-slate-300">
           Esta acción eliminará el servidor y sus snapshots dependientes. El evento quedará registrado
           en la bitácora inmutable WORM.
@@ -564,6 +579,7 @@ export function FleetPage() {
           <button
             type="button"
             autoFocus
+            data-autofocus=""
             onClick={() => closeModalDialog(deleteDialogRef.current)}
             className="min-h-7 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
           >
@@ -573,7 +589,7 @@ export function FleetPage() {
             type="button"
             disabled={deleteBusy}
             onClick={() => void handleConfirmDelete()}
-            className="min-h-7 rounded bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+            className="min-h-7 rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50"
           >
             {deleteBusy ? "Eliminando..." : "Confirmar eliminación"}
           </button>

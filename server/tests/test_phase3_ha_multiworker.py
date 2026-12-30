@@ -6,7 +6,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import secrets
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -261,6 +263,81 @@ def test_observability_edge_branches_and_error_resilience(
     broken_reg = MetricsRegistry(multiproc_dir=str(blocking_file))
     broken_reg._write_worker_snapshot()
     broken_reg.cleanup_worker_file()
+
+    # H-07: Forced flush + atomic temp cleanup when os.replace raises OSError
+    err_dir = tmp_path / "replace_err"
+    err_reg = MetricsRegistry(multiproc_dir=str(err_dir))
+    err_reg._maybe_flush_multiproc(force=True)
+    assert (err_dir / f"worker-{os.getpid()}.json").exists()
+
+    def _fail_replace(_src: object, _dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("app.core.observability.os.replace", _fail_replace)
+    err_reg._write_worker_snapshot()
+    assert list(err_dir.glob(".worker-*.tmp")) == []
+
+    # L-03: OSError while unlinking a dead worker file is suppressed cleanly
+    dead_file = err_dir / "worker-99999998.json"
+    dead_file.write_text("{}", encoding="utf-8")
+
+    def _fail_unlink(_self: Path, *, missing_ok: bool = False) -> None:
+        del missing_ok
+        raise OSError("unlink denied")
+
+    monkeypatch.setattr("app.core.observability._is_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(Path, "unlink", _fail_unlink)
+    assert err_reg._read_active_worker_file(dead_file) is None
+
+
+def _stress_metrics_worker(
+    reg: MetricsRegistry,
+    barrier: threading.Barrier,
+    metric_re: re.Pattern[str],
+    errors: list[Exception],
+) -> None:
+    try:
+        barrier.wait(timeout=5.0)
+        last_seen = 0
+        for idx in range(50):
+            reg.record_request(
+                method="GET", path="/stress", status_code=200, duration_seconds=0.001
+            )
+            if idx % 10 == 0:
+                rendered = reg.render_prometheus({})
+                match = metric_re.search(rendered)
+                assert match is not None
+                val = int(match.group(1))
+                assert val >= last_seen
+                last_seen = val
+    except Exception as exc:
+        errors.append(exc)
+
+
+def test_h07_metrics_registry_multithreaded_multiproc_stress(tmp_path: Path) -> None:
+    """H-07: 8 threads concurrently recording and rendering Prometheus keep exact counts."""
+    mp_dir = tmp_path / "stress_mp"
+    reg = MetricsRegistry(multiproc_dir=str(mp_dir))
+    metric_re = re.compile(
+        r'hostgrid_http_requests_total\{method="GET",path="/stress",status="200"\}\s+(\d+)'
+    )
+    errors: list[Exception] = []
+    barrier = threading.Barrier(8)
+    threads = [
+        threading.Thread(target=_stress_metrics_worker, args=(reg, barrier, metric_re, errors))
+        for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert errors == []
+    final_out = reg.render_prometheus({})
+    final_match = metric_re.search(final_out)
+    assert final_match is not None
+    assert int(final_match.group(1)) == 400
+    assert list(mp_dir.glob(".worker-*.tmp")) == []
 
 
 @pytest.mark.asyncio

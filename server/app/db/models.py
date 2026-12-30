@@ -240,7 +240,6 @@ class CveAdvisory(Base):
 
     __tablename__ = "cve_advisories"
     __table_args__ = (
-        Index("ix_cve_ecosystem_pkg_id", "ecosystem", "package_name", "cve_id"),
         UniqueConstraint("ecosystem", "package_name", "cve_id", name="uq_cve_eco_pkg_id"),
     )
 
@@ -497,6 +496,7 @@ class BackgroundJob(Base):
     __tablename__ = "background_jobs"
     __table_args__ = (
         Index("ix_background_jobs_status_run_after", "status", "run_after"),
+        Index("ix_background_jobs_status_locked_at", "status", "locked_at"),
         Index("ix_background_jobs_job_type", "job_type"),
     )
 
@@ -545,6 +545,7 @@ class WebhookOutbox(Base):
     __tablename__ = "webhook_outbox"
     __table_args__ = (
         Index("ix_webhook_outbox_status_next_attempt", "status", "next_attempt_at"),
+        Index("ix_webhook_outbox_status_updated_at", "status", "updated_at"),
         Index("ix_webhook_outbox_webhook_id", "webhook_id"),
     )
 
@@ -581,7 +582,10 @@ class RateLimitHit(Base):
     """UNLOGGED sliding-window hit row for shared multi-worker PostgreSQL rate limiting."""
 
     __tablename__ = "rate_limit_hits"
-    __table_args__ = (Index("ix_rate_limit_hits_bucket_hit_at", "bucket_key", "hit_at"),)
+    __table_args__ = (
+        Index("ix_rate_limit_hits_bucket_hit_at", "bucket_key", "hit_at"),
+        Index("ix_rate_limit_hits_hit_at", "hit_at"),
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     bucket_key: Mapped[str] = mapped_column(String(128), nullable=False)

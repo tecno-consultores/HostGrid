@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import AgentActor, AppSettings, DbSession, UserActor
 from app.core.errors import DomainError
 from app.db.models import Host
-from app.schemas.common import PaginatedResponse
+from app.schemas.common import PaginatedResponse, sanitize_query_optional
 from app.schemas.host import DriftResponse, FindingResponse
 from app.schemas.snapshot import (
     AgentlessIngestRequest,
@@ -100,13 +100,14 @@ async def create_snapshot(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", max_length=64)] = None,
 ) -> SnapshotCreatedResponse:
     """Ingest a snapshot pushed by an enrolled agent."""
-    result = await ingest_agent_snapshot(
+    result, is_replayed = await ingest_agent_snapshot(
         session,
         actor=actor,
         payload=payload,
         idempotency_key=idempotency_key,
     )
-    await _emit_snapshot_alerts(request, session, result)
+    if not is_replayed:
+        await _emit_snapshot_alerts(request, session, result)
     return result
 
 
@@ -176,8 +177,8 @@ async def snapshot_findings(
         session,
         actor=actor,
         snapshot_id=snapshot_id,
-        severity=severity,
-        category=category,
+        severity=sanitize_query_optional(severity),
+        category=sanitize_query_optional(category),
         limit=limit,
         offset=offset,
     )

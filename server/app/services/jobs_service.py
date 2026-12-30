@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import socket
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import httpx
-from sqlalchemy import desc, func, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
@@ -30,7 +31,12 @@ from app.services.ops_service import run_retention_prune_internal
 JOB_TYPE_CVE_RESCAN_FLEET = "cve.rescan_fleet"
 JOB_TYPE_RETENTION_PRUNE = "ops.retention_prune"
 _JOB_RETRY_BASE_SEC = 30
+_JOB_LEASE_SECONDS = 900
 _WORKER_LOGGER = logging.getLogger("hostgrid.worker")
+
+
+def _build_worker_id(mode: str) -> str:
+    return f"{socket.gethostname()[:48]}-{os.getpid()}-{mode}"
 
 
 def serialize_background_job(job: BackgroundJob) -> BackgroundJobResponse:
@@ -171,33 +177,55 @@ async def ensure_scheduled_retention_job(
     return True
 
 
-async def _claim_next_job(
+async def _select_claimable_job(
     session: AsyncSession,
     *,
-    worker_id: str,
+    now: datetime,
 ) -> BackgroundJob | None:
-    now = utc_now()
+    stale_cutoff = now - timedelta(seconds=_JOB_LEASE_SECONDS)
+    due_pending = and_(BackgroundJob.status == "pending", BackgroundJob.run_after <= now)
+    stale_running = and_(
+        BackgroundJob.status == "running",
+        BackgroundJob.locked_at.is_not(None),
+        BackgroundJob.locked_at <= stale_cutoff,
+    )
     stmt = (
         select(BackgroundJob)
-        .where(
-            BackgroundJob.status == "pending",
-            BackgroundJob.run_after <= now,
-        )
+        .where(or_(due_pending, stale_running))
         .order_by(BackgroundJob.run_after.asc(), BackgroundJob.created_at.asc())
         .limit(1)
     )
     if session.get_bind().dialect.name == "postgresql":
         stmt = stmt.with_for_update(skip_locked=True)
-    job = (await session.execute(stmt)).scalar_one_or_none()
-    if job is None:
-        return None
-    job.status = "running"
-    job.attempts += 1
-    job.locked_by = worker_id
-    job.locked_at = now
-    job.updated_at = now
-    await session.commit()
-    return job
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def _claim_next_job(
+    session: AsyncSession,
+    *,
+    worker_id: str,
+) -> BackgroundJob | None:
+    while True:
+        now = utc_now()
+        job = await _select_claimable_job(session, now=now)
+        if job is None:
+            return None
+        if job.status == "running" and job.attempts >= job.max_attempts:
+            job.status = "failed"
+            job.error_detail = "Worker lease expired"
+            job.finished_at = now
+            job.updated_at = now
+            job.locked_by = None
+            job.locked_at = None
+            await session.commit()
+            continue
+        job.status = "running"
+        job.attempts += 1
+        job.locked_by = worker_id
+        job.locked_at = now
+        job.updated_at = now
+        await session.commit()
+        return job
 
 
 async def _execute_job_handler(
@@ -293,7 +321,7 @@ async def run_worker_tick(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[int, bool]:
     """Execute one cooperative worker iteration: drain webhook outbox + process one job."""
-    resolved_worker = worker_id or f"{socket.gethostname()[:48]}-worker"
+    resolved_worker = worker_id or _build_worker_id("worker")
     async with session_factory() as session:
         session.info[AUDIT_HMAC_SESSION_KEY] = settings.hostgrid_audit_hmac_key
         outbox_count = await process_due_webhook_outbox(
@@ -351,20 +379,32 @@ async def _wait_for_poll_or_stop(
         return
 
 
+async def _ensure_initial_retention_job(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    settings: Settings,
+) -> None:
+    try:
+        async with session_factory() as session:
+            await ensure_scheduled_retention_job(
+                session,
+                interval_minutes=settings.hostgrid_auto_prune_interval_minutes,
+            )
+    except Exception as exc:
+        _WORKER_LOGGER.warning("worker_startup_retention_schedule_error: %s", exc)
+
+
 async def run_worker_loop(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     settings: Settings,
     stop_event: asyncio.Event,
     metrics: MetricsRegistry | None = None,
+    mode: str = "embedded",
 ) -> None:
     """Run cooperative background worker loop until stop_event is set."""
-    worker_id = f"{socket.gethostname()[:48]}-embedded"
-    async with session_factory() as session:
-        await ensure_scheduled_retention_job(
-            session,
-            interval_minutes=settings.hostgrid_auto_prune_interval_minutes,
-        )
+    worker_id = _build_worker_id(mode)
+    await _ensure_initial_retention_job(session_factory, settings=settings)
     while not stop_event.is_set():
         did_work = await _safe_worker_iteration(
             session_factory,

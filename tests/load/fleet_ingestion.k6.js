@@ -209,17 +209,35 @@ export default function (data) {
   });
 
   const idemKey = makeIdempotencyUuid(__VU, __ITER);
+  const snapPayload = JSON.stringify(buildSnapshotPayload(agent, __VU, __ITER));
+  const snapHeaders = Object.assign({}, agentHeaders, { "Idempotency-Key": idemKey });
   const snapRes = http.post(
     `${BASE_URL}/api/v1/snapshots`,
-    JSON.stringify(buildSnapshotPayload(agent, __VU, __ITER)),
+    snapPayload,
     {
-      headers: Object.assign({}, agentHeaders, { "Idempotency-Key": idemKey }),
+      headers: snapHeaders,
       tags: { endpoint: "snapshot" },
     }
   );
+  const snapshotId = snapRes.status === 201 ? snapRes.json("snapshot_id") : null;
   check(snapRes, {
-    "fleet snapshot ingested with 201": (r) => r.status === 201 && Boolean(r.json("snapshot_id")),
+    "fleet snapshot ingested with 201": (r) => r.status === 201 && Boolean(snapshotId),
   });
+
+  if (__ITER === 0 && snapshotId) {
+    const replayRes = http.post(
+      `${BASE_URL}/api/v1/snapshots`,
+      snapPayload,
+      {
+        headers: snapHeaders,
+        tags: { endpoint: "snapshot" },
+      }
+    );
+    check(replayRes, {
+      "fleet snapshot idempotency replay returned identical snapshot_id": (r) =>
+        r.status === 201 && r.json("snapshot_id") === snapshotId,
+    });
+  }
 
   sleep(0.5);
 }

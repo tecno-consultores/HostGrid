@@ -98,7 +98,7 @@ export function createValidAirGapBundle(opts: {
     machine_id_hash: opts.machineIdHash,
     environment: "prod",
     collected_at: opts.collectedAt,
-    agent_version: "0.2.0",
+    agent_version: "0.3.2",
     connectivity_mode: "airgapped",
     probe: {
       os_family: "debian",
@@ -140,7 +140,7 @@ export function createValidAirGapBundle(opts: {
     created_at: opts.collectedAt,
     hostname: opts.hostname,
     machine_id_hash: opts.machineIdHash,
-    agent_version: "0.2.0",
+    agent_version: "0.3.2",
     signature_mode: "sha256_integrity_only",
     files: {
       "snapshot.json": {

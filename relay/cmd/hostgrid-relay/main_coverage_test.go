@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"flag"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,28 +34,24 @@ func TestEnvHelpersAndLoopbackChecks(t *testing.T) {
 		t.Fatal("expected fallback true")
 	}
 
-	t.Setenv("TEST_RELAY_INT_OK", "42")
-	if envInt("TEST_RELAY_INT_OK", 10) != 42 {
-		t.Fatal("expected 42")
-	}
-	t.Setenv("TEST_RELAY_INT_BAD", "-5")
-	if envInt("TEST_RELAY_INT_BAD", 10) != 10 {
-		t.Fatal("expected fallback 10 for negative int")
-	}
-	if envInt("TEST_RELAY_INT_UNSET_XYZ", 10) != 10 {
-		t.Fatal("expected fallback 10 for unset int")
-	}
-
 	t.Setenv("TEST_RELAY_DUR_OK", "15s")
-	if envDuration("TEST_RELAY_DUR_OK", time.Second) != 15*time.Second {
-		t.Fatal("expected 15s")
+	if d, set, err := parsePositiveEnvDuration("TEST_RELAY_DUR_OK"); err != nil || !set || d != 15*time.Second {
+		t.Fatalf("expected (15s, true, nil), got (%v, %v, %v)", d, set, err)
 	}
 	t.Setenv("TEST_RELAY_DUR_BAD", "not-a-dur")
-	if envDuration("TEST_RELAY_DUR_BAD", 5*time.Second) != 5*time.Second {
-		t.Fatal("expected fallback 5s")
+	if _, _, err := parsePositiveEnvDuration("TEST_RELAY_DUR_BAD"); err == nil {
+		t.Fatal("expected fail-closed error for invalid duration env")
 	}
-	if envDuration("TEST_RELAY_DUR_UNSET_XYZ", 5*time.Second) != 5*time.Second {
-		t.Fatal("expected fallback 5s")
+	t.Setenv("TEST_RELAY_DUR_ZERO", "0s")
+	if _, _, err := parsePositiveEnvDuration("TEST_RELAY_DUR_ZERO"); err == nil {
+		t.Fatal("expected fail-closed error for zero duration env")
+	}
+	if d, set, err := parsePositiveEnvDuration("TEST_RELAY_DUR_UNSET_XYZ"); err != nil || set || d != 0 {
+		t.Fatalf("expected (0, false, nil) for unset duration env, got (%v, %v, %v)", d, set, err)
+	}
+	t.Setenv("TEST_RELAY_DUR_EMPTY", "   ")
+	if d, set, err := parsePositiveEnvDuration("TEST_RELAY_DUR_EMPTY"); err != nil || set || d != 0 {
+		t.Fatalf("expected (0, false, nil) for blank duration env, got (%v, %v, %v)", d, set, err)
 	}
 
 	if !isLoopbackListenAddr("127.0.0.1:8443") || !isLoopbackListenAddr("[::1]:8443") || !isLoopbackListenAddr("localhost:8443") {
@@ -148,15 +147,51 @@ func TestHealthcheckTLSAndErrorBranches(t *testing.T) {
 		t.Fatalf("expected valid loopback insecure HTTP server, got useTLS=%v err=%v", useTLS, err)
 	}
 
-	// Verify version subcommand helper
+	// Verify version, healthcheck, and startup error routing through exitProcess
 	origArgs := os.Args
-	defer func() { os.Args = origArgs }()
+	origExit := exitProcess
+	defer func() {
+		os.Args = origArgs
+		exitProcess = origExit
+	}()
+	var exitCode int
+	exitProcess = func(code int) { exitCode = code }
+
 	os.Args = []string{"hostgrid-relay", "version"}
 	if !handleSubcommands() {
 		t.Fatal("expected version subcommand to be handled")
 	}
+	os.Args = []string{"hostgrid-relay", "healthcheck", "--help"}
+	exitCode = 0
+	if !handleSubcommands() || exitCode != 0 {
+		t.Fatalf("expected healthcheck --help handled with exit 0, got exitCode=%d", exitCode)
+	}
+	os.Args = []string{"hostgrid-relay", "healthcheck", "--url", "http://127.0.0.1:1/healthz"}
+	exitCode = 0
+	if !handleSubcommands() || exitCode != 1 {
+		t.Fatalf("expected failing healthcheck to route exitProcess(1), got exitCode=%d", exitCode)
+	}
 	os.Args = []string{"hostgrid-relay"}
 	if handleSubcommands() {
 		t.Fatal("expected bare args not to be handled as subcommand")
+	}
+
+	exitCode = 0
+	handleRelayStartupError(flag.ErrHelp)
+	if exitCode != 0 {
+		t.Fatalf("expected flag.ErrHelp not to exit non-zero, got %d", exitCode)
+	}
+
+	// Occupied address triggers serveRelayGracefully error path -> exitProcess(1)
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	occupiedAddr := ln.Addr().String()
+	exitCode = 0
+	serveRelayGracefully(&http.Server{Addr: occupiedAddr, ReadHeaderTimeout: time.Second}, relayConfig{listenAddr: occupiedAddr}, false)
+	if exitCode != 1 {
+		t.Fatalf("expected serveRelayGracefully listen error to route exitProcess(1), got %d", exitCode)
 	}
 }

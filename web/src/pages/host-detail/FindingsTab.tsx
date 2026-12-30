@@ -10,29 +10,36 @@ const FINDINGS_LIMIT = 25;
 
 interface FindingsTabProps {
   readonly snapshotId: string;
+  readonly refreshNonce?: number;
 }
 
-export function FindingsTab({ snapshotId }: FindingsTabProps) {
+export function FindingsTab({ snapshotId, refreshNonce = 0 }: FindingsTabProps) {
   const [findings, setFindings] = useState<readonly FindingItem[]>([]);
   const [total, setTotal] = useState(0);
-  const [offset, setOffset] = useState(0);
+  const [pageState, setPageState] = useState<{
+    readonly snapshotId: string;
+    readonly offset: number;
+  }>({ snapshotId, offset: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"executive" | "technical">("executive");
   const [severityFilter, setSeverityFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
 
-  useEffect(() => {
-    setOffset(0);
-  }, [snapshotId, severityFilter, categoryFilter]);
+  const offset = pageState.snapshotId === snapshotId ? pageState.offset : 0;
+  const setOffset = (nextOffset: number) => {
+    setPageState({ snapshotId, offset: nextOffset });
+  };
 
   useEffect(() => {
     if (!snapshotId) {
       setFindings([]);
       setTotal(0);
-      return;
+      setError(null);
+      setLoading(false);
+      return undefined;
     }
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     hostGridApi
@@ -41,26 +48,24 @@ export function FindingsTab({ snapshotId }: FindingsTabProps) {
         severityFilter || undefined,
         categoryFilter || undefined,
         FINDINGS_LIMIT,
-        offset
+        offset,
+        controller.signal
       )
       .then((res) => {
-        if (!active) return;
         setFindings(res.items ?? []);
         setTotal(typeof res.total === "number" ? res.total : (res.items ?? []).length);
       })
       .catch((err) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setFindings([]);
         setTotal(0);
         setError(err instanceof ApiError ? err.detail : "Error cargando hallazgos del snapshot.");
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
-    return () => {
-      active = false;
-    };
-  }, [snapshotId, severityFilter, categoryFilter, offset]);
+    return () => controller.abort();
+  }, [snapshotId, severityFilter, categoryFilter, offset, refreshNonce]);
 
   return (
     <div className="mt-4 space-y-3">
@@ -96,7 +101,10 @@ export function FindingsTab({ snapshotId }: FindingsTabProps) {
           <select
             aria-label="Filtrar por severidad"
             value={severityFilter}
-            onChange={(e) => setSeverityFilter(e.target.value)}
+            onChange={(e) => {
+              setOffset(0);
+              setSeverityFilter(e.target.value);
+            }}
             className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
             <option value="">Todas las severidades</option>
@@ -110,7 +118,10 @@ export function FindingsTab({ snapshotId }: FindingsTabProps) {
           <select
             aria-label="Filtrar por categoría"
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
+            onChange={(e) => {
+              setOffset(0);
+              setCategoryFilter(e.target.value);
+            }}
             className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           >
             <option value="">Todas las categorías</option>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, hostGridApi, setStoredToken } from "../../api/client";
@@ -714,8 +714,356 @@ describe("OperationsPage and subcomponents", () => {
     // AlertWebhooksSection create generic error
     await user.type(screen.getByLabelText(/Nombre del webhook/i), "SIEM2");
     await user.type(screen.getByLabelText(/URL destino/i), "https://siem.example.com/b");
-    await user.type(screen.getByLabelText(/Secreto HMAC/i), "super-secret-hmac-key-2026");
+    await user.type(screen.getByLabelText(/Secreto HMAC/i), "placeholder-hmac-key-2026");
     await user.click(screen.getByRole("button", { name: /Registrar Webhook/i }));
     expect(await screen.findByText(/Error registrando webhook de alerta/i)).toBeInTheDocument();
+  });
+
+  it("M-06/M-07/M-08/M-11/L-20: steps back on page-2 last-item delete, wipes reset password on Escape, focuses modals after commit, surfaces all load errors, and supports manual refresh", async () => {
+    const user = userEvent.setup({ delay: null });
+
+    // 1. EnrollmentTokensSection: page-2 last-item revoke steps back to page 1 + defensive step-back + error alerts + refresh button + h2 + onClose
+    const tokPage1 = {
+      id: "tok-p1",
+      label: "node-p1",
+      environment: "prod" as const,
+      created_by: "u1",
+      created_at: "2026-12-29T19:00:00.000Z",
+      expires_at: "2026-12-29T20:00:00.000Z",
+      used_at: null,
+      used_by_host_id: null,
+      status: "active" as const,
+    };
+    const tokPage2 = { ...tokPage1, id: "tok-p2", label: "node-p2-last" };
+    const listTokSpy = vi
+      .spyOn(hostGridApi, "listEnrollmentTokens")
+      .mockResolvedValueOnce({ items: [tokPage1], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [tokPage2], total: 26, limit: 25, offset: 25 })
+      .mockResolvedValueOnce({ items: [tokPage1], total: 25, limit: 25, offset: 0 })
+      .mockRejectedValueOnce(new ApiError(500, "Tokens 500 API"))
+      .mockRejectedValueOnce(new Error("raw tok load"))
+      .mockResolvedValueOnce({ items: [tokPage1], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [], total: 25, limit: 25, offset: 25 })
+      .mockResolvedValueOnce({ items: [tokPage1], total: 25, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "deleteEnrollmentToken").mockResolvedValueOnce(undefined);
+
+    const rTok = render(<EnrollmentTokensSection onAnnounce={() => undefined} />);
+    expect(await screen.findByText("node-p1")).toBeInTheDocument();
+    expect(document.querySelector("dialog h2#revoke-token-title")).not.toBeNull();
+    expect(document.querySelector("dialog h1")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    expect(await screen.findByText("node-p2-last")).toBeInTheDocument();
+
+    // Open revoke dialog -> Cancel button focused; close event clears target
+    await user.click(screen.getByRole("button", { name: /Revocar token node-p2-last/i }));
+    const tokDlg = document.querySelector('dialog[aria-labelledby="revoke-token-title"]') as HTMLDialogElement;
+    expect(document.activeElement).toBe(tokDlg.querySelector("button[data-autofocus]"));
+    fireEvent(tokDlg, new Event("close"));
+    expect(tokDlg.textContent).not.toContain("node-p2-last");
+
+    // Reopen and confirm revoke -> steps back cleanly to offset 0
+    await user.click(screen.getByRole("button", { name: /Revocar token node-p2-last/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar revocación de token/i }));
+    expect(await screen.findByText("node-p1")).toBeInTheDocument();
+    expect(listTokSpy).toHaveBeenNthCalledWith(3, 25, 0, expect.any(AbortSignal));
+
+    // Manual refresh surfaces ApiError then generic Error
+    const refreshTokBtn = screen.getByRole("button", { name: /Actualizar tokens/i });
+    await user.click(refreshTokBtn);
+    expect(await screen.findByText(/Tokens 500 API/i)).toBeInTheDocument();
+    await user.click(refreshTokBtn);
+    expect(await screen.findByText(/Error cargando tokens de enrolamiento/i)).toBeInTheDocument();
+
+    // Defensive empty page-2 step-back
+    await user.click(refreshTokBtn);
+    await waitFor(() => expect(listTokSpy).toHaveBeenCalledTimes(6));
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() => expect(listTokSpy).toHaveBeenNthCalledWith(8, 25, 0, expect.any(AbortSignal)));
+    rTok.unmount();
+
+    // 2. ToolBundlesSection: explicit ApiError + generic Error + manual refresh + unmount abort
+    let bundleAbortSig: AbortSignal | undefined;
+    const listBundlesSpy = vi
+      .spyOn(hostGridApi, "listToolBundles")
+      .mockRejectedValueOnce(new ApiError(503, "Bundles 503"))
+      .mockRejectedValueOnce(new Error("raw bundles err"))
+      .mockImplementationOnce((_l, _o, sig) => {
+        bundleAbortSig = sig;
+        return new Promise((_res, rej) => {
+          sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+        });
+      });
+    const rBun = render(<ToolBundlesSection isAdmin={true} onAnnounce={() => undefined} />);
+    expect(await screen.findByText(/Bundles 503/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar bundles/i }));
+    expect(await screen.findByText(/Error cargando catálogo de bundles portables/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar bundles/i }));
+    await waitFor(() => expect(listBundlesSpy).toHaveBeenCalledTimes(3));
+    rBun.unmount();
+    expect(bundleAbortSig?.aborted).toBe(true);
+
+    // 3. UsersRbacSection: Escape / onClose wipes password, visibility toggle, error, and target + h2 heading + focus
+    const rUsers = render(
+      <UsersRbacSection
+        currentUser={{
+          id: "u-adm",
+          username: "admin",
+          email: "a@hostgrid.local",
+          role: "admin",
+          is_active: true,
+        }}
+        isAdmin={true}
+        users={[
+          {
+            id: "u-target",
+            username: "op_wipe",
+            email: "op@hostgrid.local",
+            role: "operator",
+            is_active: true,
+          },
+        ]}
+        usersTotal={1}
+        usersLimit={25}
+        usersOffset={0}
+        loading={false}
+        error={null}
+        onReload={async () => undefined}
+        onPageChange={() => undefined}
+        onAnnounce={() => undefined}
+      />
+    );
+    expect(document.querySelector("dialog h2#admin-reset-pw-title")).not.toBeNull();
+    expect(document.querySelector("dialog h1")).toBeNull();
+    await user.click(screen.getByRole("button", { name: /Restablecer clave de op_wipe/i }));
+    const resetPwInput = screen.getByLabelText(/Nueva contraseña \(mín\. 15 caracteres\)/i);
+    expect(document.activeElement).toBe(resetPwInput);
+    await user.type(resetPwInput, "mock-temp-pw");
+    await user.click(screen.getByRole("button", { name: /Mostrar/i }));
+    expect(resetPwInput).toHaveAttribute("type", "text");
+    fireEvent.submit(resetPwInput.closest("form")!);
+    expect(await screen.findByText(/al menos 15 caracteres/i)).toBeInTheDocument();
+
+    // Native Escape / close event wipes password, resets visibility to password, clears error & target
+    const resetDlg = document.querySelector('dialog[aria-labelledby="admin-reset-pw-title"]') as HTMLDialogElement;
+    fireEvent(resetDlg, new Event("close"));
+    expect(resetPwInput).toHaveValue("");
+    expect(resetPwInput).toHaveAttribute("type", "password");
+    expect(screen.queryByText(/al menos 15 caracteres/i)).not.toBeInTheDocument();
+    expect(resetDlg.textContent).not.toContain("op_wipe");
+    rUsers.unmount();
+
+    // 4. AlertWebhooksSection: page-2 last-item delete calls onPageChange(0), modals open AFTER target commits with focus + h2 + loadError + refresh button
+    const onPageChangeSpy = vi.fn();
+    const onReloadSpy = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(hostGridApi, "deleteAlertWebhook").mockResolvedValueOnce(undefined);
+    const whItem = {
+      id: "wh-p2",
+      name: "Page2 Hook",
+      target_url: "https://siem.example.com/p2",
+      events: ["cve.critical_exposed"],
+      is_active: true,
+      vault_kid: "k1",
+      created_at: "2026-12-29T19:00:00.000Z",
+      updated_at: "2026-12-29T19:00:00.000Z",
+    };
+    const rWh = render(
+      <AlertWebhooksSection
+        isAdmin={true}
+        webhooks={[whItem]}
+        total={26}
+        limit={25}
+        offset={25}
+        loading={false}
+        loadError="Error precargando webhooks"
+        onPageChange={onPageChangeSpy}
+        onReload={onReloadSpy}
+        onTelemetryRefresh={() => undefined}
+      />
+    );
+    expect(screen.getByText(/Error precargando webhooks/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar webhooks/i }));
+    expect(onReloadSpy).toHaveBeenCalledTimes(1);
+
+    // Edit modal opens in useEffect AFTER editTarget commits -> h2 present & #edit-wh-name focused
+    await user.click(screen.getByRole("button", { name: /Editar webhook Page2 Hook/i }));
+    await waitFor(() =>
+      expect(document.querySelector("dialog h2#edit-webhook-title")).not.toBeNull()
+    );
+    expect(document.querySelector("dialog h1")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByLabelText(/Editar nombre del webhook/i));
+    await user.click(screen.getByRole("button", { name: /^Cancelar$/i }));
+
+    // Delete modal opens in useEffect AFTER deleteTarget commits -> Cancel focused; confirming steps back to offset=0
+    await user.click(screen.getByRole("button", { name: /Eliminar webhook Page2 Hook/i }));
+    await waitFor(() =>
+      expect(document.querySelector("dialog h2#delete-webhook-title")).not.toBeNull()
+    );
+    const delWhDlg = document.querySelector('dialog[aria-labelledby="delete-webhook-title"]') as HTMLDialogElement;
+    expect(document.activeElement).toBe(delWhDlg.querySelector("button[data-autofocus]"));
+    await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
+    await waitFor(() => expect(onPageChangeSpy).toHaveBeenCalledWith(0));
+    rWh.unmount();
+
+    // 5. OperationsPage: surfaces explicit role="alert" for vault/webhooks errors on both admin & operator, plus defensive page-2 step-back
+    setStoredToken("jwt-adm-alerts");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "admin",
+      email: "a@hostgrid.local",
+      role: "admin",
+      is_active: true,
+    });
+    vi.spyOn(hostGridApi, "listEnrollmentTokens").mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "listToolBundles").mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "getOpsMetrics").mockResolvedValue("");
+    vi.spyOn(hostGridApi, "listAlertDeliveries").mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "listOpsJobs").mockResolvedValue({ items: [], total: 0, limit: 10, offset: 0 });
+    vi.spyOn(hostGridApi, "listUsers")
+      .mockRejectedValueOnce(new Error("raw users err"))
+      .mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "getVaultStatus")
+      .mockRejectedValueOnce(new ApiError(503, "Vault bloqueado"))
+      .mockRejectedValueOnce(new Error("raw vault err"));
+    vi.spyOn(hostGridApi, "listAlertWebhooks")
+      .mockRejectedValueOnce(new ApiError(500, "Webhooks API 500"))
+      .mockRejectedValueOnce(new Error("raw wh err"));
+
+    const rOpsAdm = render(
+      <AuthProvider>
+        <OperationsPage />
+      </AuthProvider>
+    );
+    expect(await screen.findByText(/Error cargando usuarios RBAC/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Vault bloqueado/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Webhooks API 500/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar webhooks/i }));
+    expect(await screen.findByText(/Error consultando estado del Vault de secretos/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Error cargando webhooks de alerta/i)).toBeInTheDocument();
+    rOpsAdm.unmount();
+
+    // Operator role surfaces listAlertWebhooks ApiError & generic Error + defensive empty page-2 step-back
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-op",
+      username: "op",
+      email: "op@hostgrid.local",
+      role: "operator",
+      is_active: true,
+    });
+    const opWhSpy = vi
+      .spyOn(hostGridApi, "listAlertWebhooks")
+      .mockRejectedValueOnce(new ApiError(502, "Op webhooks 502"))
+      .mockRejectedValueOnce(new Error("op raw wh"))
+      .mockResolvedValueOnce({ items: [whItem], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [], total: 25, limit: 25, offset: 25 })
+      .mockResolvedValueOnce({ items: [whItem], total: 25, limit: 25, offset: 0 });
+
+    const rOpsOp = render(
+      <AuthProvider>
+        <OperationsPage />
+      </AuthProvider>
+    );
+    expect(await screen.findByText(/Op webhooks 502/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar webhooks/i }));
+    expect(await screen.findByText(/Error cargando webhooks de alerta/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar webhooks/i }));
+    expect(await screen.findByText("Page2 Hook")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() =>
+      expect(opWhSpy).toHaveBeenNthCalledWith(5, 25, 0, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    );
+    rOpsOp.unmount();
+
+    // Admin defensive empty page-2 step-back for users & webhooks + abort on unmount
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "admin",
+      email: "a@hostgrid.local",
+      role: "admin",
+      is_active: true,
+    });
+    const sampleU = {
+      id: "u-1",
+      username: "op_p1",
+      email: "op1@hostgrid.local",
+      role: "operator" as const,
+      is_active: true,
+    };
+    const admUsersSpy = vi
+      .spyOn(hostGridApi, "listUsers")
+      .mockResolvedValueOnce({ items: [sampleU], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [], total: 25, limit: 25, offset: 25 })
+      .mockResolvedValue({ items: [sampleU], total: 25, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "getVaultStatus").mockResolvedValue({
+      active_kid: "k1",
+      keyring_kids: ["k1"],
+      key_source: "keyring",
+      protected_secrets_count: 1,
+      needs_rotation_count: 0,
+    });
+    const admWhSpy = vi
+      .spyOn(hostGridApi, "listAlertWebhooks")
+      .mockResolvedValueOnce({ items: [whItem], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [whItem], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [whItem], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [], total: 25, limit: 25, offset: 25 })
+      .mockResolvedValue({ items: [whItem], total: 25, limit: 25, offset: 0 });
+
+    const rAdmStep = render(
+      <AuthProvider>
+        <OperationsPage />
+      </AuthProvider>
+    );
+    expect(await screen.findByText("op_p1")).toBeInTheDocument();
+    const nextBtns = screen.getAllByRole("button", { name: "Siguiente" });
+    await user.click(nextBtns[0]!);
+    await waitFor(() => expect(admUsersSpy).toHaveBeenCalledTimes(3));
+    expect(admUsersSpy).toHaveBeenLastCalledWith(25, 0, expect.any(AbortSignal));
+    await user.click(screen.getAllByRole("button", { name: "Siguiente" }).at(-1)!);
+    await waitFor(() => expect(admWhSpy).toHaveBeenCalledTimes(5));
+    expect(admWhSpy).toHaveBeenLastCalledWith(25, 0, expect.anything());
+    rAdmStep.unmount();
+
+    // Abort in-flight admin & operator requests cleanly on unmount
+    let admAbortSig: AbortSignal | undefined;
+    vi.spyOn(hostGridApi, "listUsers").mockImplementationOnce((_l, _o, sig) => {
+      admAbortSig = sig;
+      return new Promise((_res, rej) => {
+        sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    const rAdmAbort = render(
+      <AuthProvider>
+        <OperationsPage />
+      </AuthProvider>
+    );
+    await waitFor(() => expect(admAbortSig).toBeDefined());
+    rAdmAbort.unmount();
+    expect(admAbortSig?.aborted).toBe(true);
+
+    let opAbortSig: AbortSignal | undefined;
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-op",
+      username: "op",
+      email: "op@hostgrid.local",
+      role: "operator",
+      is_active: true,
+    });
+    vi.spyOn(hostGridApi, "listAlertWebhooks").mockImplementationOnce((_l, _o, opts) => {
+      opAbortSig = opts?.signal;
+      return new Promise((_res, rej) => {
+        opts?.signal?.addEventListener("abort", () =>
+          rej(new DOMException("Aborted", "AbortError"))
+        );
+      });
+    });
+    const rOpAbort = render(
+      <AuthProvider>
+        <OperationsPage />
+      </AuthProvider>
+    );
+    await waitFor(() => expect(opAbortSig).toBeDefined());
+    rOpAbort.unmount();
+    expect(opAbortSig?.aborted).toBe(true);
   });
 });

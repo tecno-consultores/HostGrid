@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -36,6 +37,19 @@ from app.services.rate_limit_store import prune_stale_rate_limit_hits
 from app.services.worm import append_audit_log
 
 _PRUNE_BATCH_SIZE = 200
+_TERMINAL_JOB_STATUSES = ("completed", "failed")
+_TERMINAL_OUTBOX_STATUSES = ("delivered", "dead_letter", "skipped_ssrf")
+
+
+@dataclass(frozen=True)
+class _RetentionCounts:
+    revoked_tokens: int
+    mfa_challenges: int
+    snapshots: int
+    alert_deliveries: int
+    idempotency_records: int
+    background_jobs: int
+    webhook_outbox: int
 
 
 async def _scalar_count(session: AsyncSession, stmt: Executable) -> int:
@@ -68,7 +82,7 @@ async def collect_db_metrics_gauges(session: AsyncSession) -> dict[str, int]:
     outbox_pending = await _scalar_count(
         session,
         select(func.count(WebhookOutbox.id)).where(
-            WebhookOutbox.status.in_(("pending", "retrying"))
+            WebhookOutbox.status.in_(("pending", "retrying", "in_progress"))
         ),
     )
     return {
@@ -178,7 +192,7 @@ async def _count_retention_candidates(
     snap_ids: list[UUID],
     alert_cutoff: datetime,
     idem_cutoff: datetime,
-) -> tuple[int, int, int, int, int]:
+) -> _RetentionCounts:
     stale_consumed = now - timedelta(hours=24)
     tokens = await _scalar_count(
         session, select(func.count(RevokedToken.jti)).where(RevokedToken.expires_at < now)
@@ -199,7 +213,29 @@ async def _count_retention_candidates(
             IdempotencyRecord.created_at < idem_cutoff
         ),
     )
-    return tokens, challenges, len(snap_ids), deliveries, idems
+    jobs = await _scalar_count(
+        session,
+        select(func.count(BackgroundJob.id)).where(
+            BackgroundJob.status.in_(_TERMINAL_JOB_STATUSES),
+            BackgroundJob.updated_at < alert_cutoff,
+        ),
+    )
+    outbox = await _scalar_count(
+        session,
+        select(func.count(WebhookOutbox.id)).where(
+            WebhookOutbox.status.in_(_TERMINAL_OUTBOX_STATUSES),
+            WebhookOutbox.updated_at < alert_cutoff,
+        ),
+    )
+    return _RetentionCounts(
+        revoked_tokens=tokens,
+        mfa_challenges=challenges,
+        snapshots=len(snap_ids),
+        alert_deliveries=deliveries,
+        idempotency_records=idems,
+        background_jobs=jobs,
+        webhook_outbox=outbox,
+    )
 
 
 async def _execute_retention_deletes(
@@ -209,7 +245,7 @@ async def _execute_retention_deletes(
     snap_ids: list[UUID],
     alert_cutoff: datetime,
     idem_cutoff: datetime,
-) -> tuple[int, int, int, int, int]:
+) -> _RetentionCounts:
     stale_consumed = now - timedelta(hours=24)
     tok_res = await session.execute(delete(RevokedToken).where(RevokedToken.expires_at < now))
     mfa_res = await session.execute(
@@ -224,13 +260,27 @@ async def _execute_retention_deletes(
     idem_res = await session.execute(
         delete(IdempotencyRecord).where(IdempotencyRecord.created_at < idem_cutoff)
     )
+    jobs_res = await session.execute(
+        delete(BackgroundJob).where(
+            BackgroundJob.status.in_(_TERMINAL_JOB_STATUSES),
+            BackgroundJob.updated_at < alert_cutoff,
+        )
+    )
+    outbox_res = await session.execute(
+        delete(WebhookOutbox).where(
+            WebhookOutbox.status.in_(_TERMINAL_OUTBOX_STATUSES),
+            WebhookOutbox.updated_at < alert_cutoff,
+        )
+    )
     await prune_stale_rate_limit_hits(session, now=now)
-    return (
-        _rowcount(tok_res),
-        _rowcount(mfa_res),
-        snaps,
-        _rowcount(deliv_res),
-        _rowcount(idem_res),
+    return _RetentionCounts(
+        revoked_tokens=_rowcount(tok_res),
+        mfa_challenges=_rowcount(mfa_res),
+        snapshots=snaps,
+        alert_deliveries=_rowcount(deliv_res),
+        idempotency_records=_rowcount(idem_res),
+        background_jobs=_rowcount(jobs_res),
+        webhook_outbox=_rowcount(outbox_res),
     )
 
 
@@ -276,21 +326,25 @@ async def run_retention_prune_internal(
             resource_type="maintenance",
             resource_id="retention_prune",
             details={
-                "pruned_revoked_tokens": counts[0],
-                "pruned_mfa_challenges": counts[1],
-                "pruned_snapshots": counts[2],
-                "pruned_alert_deliveries": counts[3],
-                "pruned_idempotency_records": counts[4],
+                "pruned_revoked_tokens": counts.revoked_tokens,
+                "pruned_mfa_challenges": counts.mfa_challenges,
+                "pruned_snapshots": counts.snapshots,
+                "pruned_alert_deliveries": counts.alert_deliveries,
+                "pruned_idempotency_records": counts.idempotency_records,
+                "pruned_background_jobs": counts.background_jobs,
+                "pruned_webhook_outbox": counts.webhook_outbox,
             },
         )
         await session.commit()
 
     return MaintenancePruneResponse(
-        pruned_revoked_tokens=counts[0],
-        pruned_mfa_challenges=counts[1],
-        pruned_snapshots=counts[2],
-        pruned_alert_deliveries=counts[3],
-        pruned_idempotency_records=counts[4],
+        pruned_revoked_tokens=counts.revoked_tokens,
+        pruned_mfa_challenges=counts.mfa_challenges,
+        pruned_snapshots=counts.snapshots,
+        pruned_alert_deliveries=counts.alert_deliveries,
+        pruned_idempotency_records=counts.idempotency_records,
+        pruned_background_jobs=counts.background_jobs,
+        pruned_webhook_outbox=counts.webhook_outbox,
         dry_run=dry_run,
         executed_at=format_rfc3339(now),
     )

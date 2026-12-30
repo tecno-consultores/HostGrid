@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -16,8 +17,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -503,5 +507,232 @@ func TestRelayMainHelpersAndCLIErrorExits(t *testing.T) {
 	main()
 	if gotCode != 2 {
 		t.Fatalf("expected exit code 2 on invalid server config, got %d", gotCode)
+	}
+
+	os.Args = []string{"hostgrid-relay", "--help"}
+	gotCode = 0
+	main()
+	if gotCode != 0 {
+		t.Fatalf("expected exit code 0 on --help, got %d", gotCode)
+	}
+}
+
+func TestRelayFailClosedSizeAndDurationLimitsL01(t *testing.T) {
+	clearLimitEnvs := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			"HOSTGRID_RELAY_MAX_CACHE_MB",
+			"HOSTGRID_RELAY_MAX_CACHE_BYTES",
+			"HOSTGRID_RELAY_MAX_FORWARD_MB",
+			"HOSTGRID_RELAY_MAX_BUNDLE_MB",
+			"HOSTGRID_RELAY_AUTH_CACHE_TTL",
+			"HOSTGRID_RELAY_UPSTREAM_TIMEOUT",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	overflowMB := fmt.Sprintf("%d", (math.MaxInt64/(1024*1024))+1)
+
+	// Valid env vars and CLI overrides
+	t.Run("valid_env_and_cli_overrides", func(t *testing.T) {
+		clearLimitEnvs(t)
+		t.Setenv("HOSTGRID_RELAY_MAX_FORWARD_MB", "64")
+		t.Setenv("HOSTGRID_RELAY_MAX_BUNDLE_MB", "100")
+		t.Setenv("HOSTGRID_RELAY_AUTH_CACHE_TTL", "45s")
+		t.Setenv("HOSTGRID_RELAY_UPSTREAM_TIMEOUT", "15s")
+		cfg, err := parseRelayArgs(nil)
+		if err != nil {
+			t.Fatalf("expected valid env limits, got %v", err)
+		}
+		if cfg.maxForwardMB != 64 || cfg.maxBundleMB != 100 || cfg.authCacheTTL != 45*time.Second || cfg.upstreamTimeout != 15*time.Second {
+			t.Fatalf("unexpected env parsed limits: %+v", cfg)
+		}
+
+		cfgCLI, err := parseRelayArgs([]string{
+			"--max-forward-mb=16",
+			"--max-bundle-mb=25",
+			"--auth-cache-ttl=20s",
+			"--upstream-timeout=10s",
+		})
+		if err != nil {
+			t.Fatalf("expected valid CLI overrides, got %v", err)
+		}
+		if cfgCLI.maxForwardMB != 16 || cfgCLI.maxBundleMB != 25 || cfgCLI.authCacheTTL != 20*time.Second || cfgCLI.upstreamTimeout != 10*time.Second {
+			t.Fatalf("unexpected CLI parsed limits: %+v", cfgCLI)
+		}
+		if _, _, err := buildServer(relayConfig{
+			listenAddr:        "127.0.0.1:8443",
+			upstreamURL:       "https://127.0.0.1:8443",
+			allowInsecureHTTP: true,
+			maxForwardMB:      cfgCLI.maxForwardMB,
+			maxBundleMB:       cfgCLI.maxBundleMB,
+			authCacheTTL:      cfgCLI.authCacheTTL,
+			upstreamTimeout:   cfgCLI.upstreamTimeout,
+		}); err != nil {
+			t.Fatalf("expected buildServer to accept valid limits, got %v", err)
+		}
+	})
+
+	// Invalid CLI flags and env vars MUST fail closed
+	badCases := []struct {
+		name   string
+		envKey string
+		envVal string
+		args   []string
+	}{
+		{"flag_forward_zero", "", "", []string{"--max-forward-mb=0"}},
+		{"flag_forward_neg", "", "", []string{"--max-forward-mb=-1"}},
+		{"flag_forward_overflow", "", "", []string{"--max-forward-mb=" + overflowMB}},
+		{"env_forward_bad", "HOSTGRID_RELAY_MAX_FORWARD_MB", "abc", nil},
+		{"env_forward_overflow", "HOSTGRID_RELAY_MAX_FORWARD_MB", overflowMB, nil},
+		{"flag_bundle_zero", "", "", []string{"--max-bundle-mb=0"}},
+		{"flag_bundle_neg", "", "", []string{"--max-bundle-mb=-2"}},
+		{"flag_bundle_overflow", "", "", []string{"--max-bundle-mb=" + overflowMB}},
+		{"env_bundle_zero", "HOSTGRID_RELAY_MAX_BUNDLE_MB", "0", nil},
+		{"flag_auth_ttl_zero", "", "", []string{"--auth-cache-ttl=0s"}},
+		{"flag_auth_ttl_neg", "", "", []string{"--auth-cache-ttl=-5s"}},
+		{"env_auth_ttl_bad", "HOSTGRID_RELAY_AUTH_CACHE_TTL", "invalid", nil},
+		{"flag_upstream_timeout_zero", "", "", []string{"--upstream-timeout=0s"}},
+		{"flag_upstream_timeout_neg", "", "", []string{"--upstream-timeout=-1s"}},
+		{"env_upstream_timeout_zero", "HOSTGRID_RELAY_UPSTREAM_TIMEOUT", "0s", nil},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearLimitEnvs(t)
+			if tc.envKey != "" {
+				t.Setenv(tc.envKey, tc.envVal)
+			}
+			if _, err := parseRelayArgs(tc.args); err == nil {
+				t.Fatalf("expected fail-closed error for %s", tc.name)
+			}
+		})
+	}
+
+	// Programmatic buildServer rejects negative durations and overflowing/negative MiB sizes
+	badConfigs := []relayConfig{
+		{listenAddr: "127.0.0.1:8443", upstreamURL: "https://127.0.0.1:8443", allowInsecureHTTP: true, authCacheTTL: -time.Second},
+		{listenAddr: "127.0.0.1:8443", upstreamURL: "https://127.0.0.1:8443", allowInsecureHTTP: true, upstreamTimeout: -time.Second},
+		{listenAddr: "127.0.0.1:8443", upstreamURL: "https://127.0.0.1:8443", allowInsecureHTTP: true, maxForwardMB: -1},
+		{listenAddr: "127.0.0.1:8443", upstreamURL: "https://127.0.0.1:8443", allowInsecureHTTP: true, maxForwardMB: maxSafeCacheMB + 1},
+		{listenAddr: "127.0.0.1:8443", upstreamURL: "https://127.0.0.1:8443", allowInsecureHTTP: true, maxBundleMB: -1},
+		{listenAddr: "127.0.0.1:8443", upstreamURL: "https://127.0.0.1:8443", allowInsecureHTTP: true, maxBundleMB: maxSafeCacheMB + 1},
+	}
+	for idx, badCfg := range badConfigs {
+		if _, _, err := buildServer(badCfg); err == nil {
+			t.Fatalf("badConfig[%d]: expected buildServer error, got nil", idx)
+		}
+	}
+}
+
+const relayHelperEnv = "HOSTGRID_RELAY_TEST_HELPER"
+
+func TestHelperProcessRelayMain(t *testing.T) {
+	if os.Getenv(relayHelperEnv) != "1" {
+		return
+	}
+	sep := slices.Index(os.Args, "--")
+	if sep < 0 {
+		os.Exit(99)
+	}
+	os.Args = append([]string{"hostgrid-relay"}, os.Args[sep+1:]...)
+	main()
+	os.Exit(0)
+}
+
+func runRelaySubprocess(t *testing.T, args ...string) (string, int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmdArgs := append([]string{"-test.run=^TestHelperProcessRelayMain$", "--"}, args...)
+	cmd := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
+	cmd.Env = append(os.Environ(), relayHelperEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return string(out), exitErr.ExitCode()
+	}
+	t.Fatalf("subprocess failed unexpectedly: %v (out=%s)", err, string(out))
+	return "", -1
+}
+
+func TestRelayCLISubprocessExitCodesAndGracefulSIGTERM(t *testing.T) {
+	// 1. Exit 0 on version and --help
+	outVer, codeVer := runRelaySubprocess(t, "version")
+	if codeVer != 0 || !strings.Contains(outVer, "hostgrid-relay ") {
+		t.Fatalf("expected version exit 0, got code=%d out=%q", codeVer, outVer)
+	}
+	if _, codeHelp := runRelaySubprocess(t, "--help"); codeHelp != 0 {
+		t.Fatalf("expected --help exit 0, got %d", codeHelp)
+	}
+
+	// 2. Exit 2 on invalid config flag
+	if _, codeBad := runRelaySubprocess(t, "--max-forward-mb=0"); codeBad != 2 {
+		t.Fatalf("expected invalid flag exit 2, got %d", codeBad)
+	}
+
+	// 3. Exit 1 on failing healthcheck
+	if _, codeHC := runRelaySubprocess(t, "healthcheck", "--url", "http://127.0.0.1:1/healthz"); codeHC != 1 {
+		t.Fatalf("expected unreachable healthcheck exit 1, got %d", codeHC)
+	}
+
+	// 4. Live relay process shuts down cleanly (exit 0) on SIGTERM
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listenAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(
+		ctx,
+		os.Args[0],
+		"-test.run=^TestHelperProcessRelayMain$",
+		"--",
+		"--listen", listenAddr,
+		"--upstream", upstream.URL,
+		"--allow-insecure-http",
+		"--cache-dir", t.TempDir(),
+	)
+	cmd.Env = append(os.Environ(), relayHelperEnv+"=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start relay subprocess: %v", err)
+	}
+
+	ready := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listenAddr+"/healthz", nil)
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("relay subprocess never became ready on /healthz")
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM to relay subprocess: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("expected graceful SIGTERM exit 0 for relay subprocess, got %v", err)
 	}
 }

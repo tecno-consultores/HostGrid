@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, hostGridApi, setStoredToken } from "../../api/client";
@@ -95,9 +95,9 @@ describe("GovernancePage and subcomponents", () => {
           onPageChange={() => undefined}
           onInspectPlan={() => undefined}
           onSubmitDryRun={() => undefined}
-          onDecision={() => undefined}
-          onCancelPlan={() => undefined}
-          onStartCanary={() => undefined}
+          onDecision={async () => true}
+          onCancelPlan={async () => true}
+          onStartCanary={async () => true}
           onReportWave={reportWaveSpy}
         />
         <PatchPlanDetailDialog
@@ -200,11 +200,11 @@ describe("GovernancePage and subcomponents", () => {
     unmount();
 
     const onError = vi.fn();
-    const onDecision = vi.fn();
-    const onCancel = vi.fn();
+    const onDecision = vi.fn().mockResolvedValue(true);
+    const onCancel = vi.fn().mockResolvedValue(true);
     const onInspect = vi.fn();
     const onDryRun = vi.fn();
-    const onStartCanary = vi.fn();
+    const onStartCanary = vi.fn().mockResolvedValue(true);
     const onReportWave = vi.fn();
     const onFilter = vi.fn();
     const onCloseDetail = vi.fn();
@@ -574,5 +574,337 @@ describe("GovernancePage and subcomponents", () => {
 
     await user.click(screen.getAllByRole("button", { name: /Cancelar Plan/i })[0]!);
     expect(await screen.findByText(/Cancel API fail/i)).toBeInTheDocument();
+  });
+
+  it("M-09/M-11/M-13/M-14: validates fieldset group name, host-search error alert, decoupled loaders, page-2 plan creation reset, all 13 statuses, Step-Up preservation on failure, and short cancel validation", async () => {
+    const user = userEvent.setup({ delay: null });
+
+    // 1. M-09 & M-11: CreatePatchPlanForm <fieldset> accessible name & host-search error alert
+    const searchHostsSpy = vi
+      .spyOn(hostGridApi, "listHosts")
+      .mockRejectedValueOnce(new ApiError(503, "Búsqueda hosts 503"))
+      .mockRejectedValueOnce(new Error("raw search err"));
+    const rForm = render(
+      <CreatePatchPlanForm
+        initialHosts={[]}
+        initialHostsTotal={0}
+        onCreated={async () => undefined}
+        onError={() => undefined}
+      />
+    );
+    const groupEl = screen.getByRole("group", { name: /Servidores objetivo/i });
+    expect(groupEl.tagName).toBe("FIELDSET");
+
+    const hostSearchInput = screen.getByLabelText(/Filtrar servidores objetivo/i);
+    await user.type(hostSearchInput, "srv-err");
+    expect(await screen.findByText(/Búsqueda hosts 503/i)).toBeInTheDocument();
+    await user.clear(hostSearchInput);
+    await user.type(hostSearchInput, "srv-raw");
+    expect(await screen.findByText(/Error buscando servidores objetivo/i)).toBeInTheDocument();
+    expect(searchHostsSpy).toHaveBeenCalledTimes(2);
+
+    let searchAbortSig: AbortSignal | undefined;
+    searchHostsSpy.mockImplementationOnce((_f, opts) => {
+      searchAbortSig = opts?.signal;
+      return new Promise((_res, rej) => {
+        opts?.signal?.addEventListener("abort", () =>
+          rej(new DOMException("Aborted", "AbortError"))
+        );
+      });
+    });
+    await user.clear(hostSearchInput);
+    await user.type(hostSearchInput, "srv-abort");
+    await waitFor(() => expect(searchAbortSig).toBeDefined());
+    rForm.unmount();
+    expect(searchAbortSig?.aborted).toBe(true);
+
+    // 2. M-14: PatchPlanQueue exposes all 13 PatchPlanStatus options, preserves Step-Up/rationale on failure, clears only on success, and rejects 1-2 char cancel rationale
+    const pendingPlan: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-m14-pend",
+      status: "PENDING_APPROVAL",
+      created_by: "u-other",
+    };
+    const approvedPlan: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-m14-appr",
+      status: "APPROVED",
+    };
+    const decisionMock = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const canaryMock = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const cancelMock = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    const rQueue = render(
+      <PatchPlanQueue
+        user={{
+          id: "u-adm",
+          username: "adm",
+          email: "a@b.c",
+          role: "admin",
+          is_active: true,
+          mfa_enabled: true,
+        }}
+        plans={[pendingPlan, approvedPlan]}
+        total={2}
+        limit={25}
+        offset={0}
+        statusFilter=""
+        loading={false}
+        busyPlanId={null}
+        canOperate={true}
+        canApprove={true}
+        hostNameById={new Map()}
+        onChangeStatusFilter={() => undefined}
+        onPageChange={() => undefined}
+        onInspectPlan={() => undefined}
+        onSubmitDryRun={() => undefined}
+        onDecision={decisionMock}
+        onCancelPlan={cancelMock}
+        onStartCanary={canaryMock}
+        onReportWave={() => undefined}
+      />
+    );
+
+    const statusSelect = screen.getByLabelText(/Filtrar planes por estado/i);
+    const optionValues = Array.from(statusSelect.querySelectorAll("option")).map((o) => o.value);
+    expect(optionValues).toEqual([
+      "",
+      "DRAFT",
+      "REPO_PRECHECK",
+      "FAILED_PRECHECK",
+      "DRY_RUN_READY",
+      "FAILED_DRY_RUN",
+      "PENDING_APPROVAL",
+      "APPROVED",
+      "REJECTED",
+      "CANCELLED",
+      "CANARY_WAVE",
+      "ROLLOUT_IN_PROGRESS",
+      "COMPLETED",
+      "ROLLED_BACK",
+    ]);
+
+    // Decision failure preserves Step-Up code & rationale; decision success clears both
+    const ratIn = screen.getByPlaceholderText(/Justificación auditable para WORM/i);
+    const decStepUpIn = screen.getByLabelText(/Código Step-Up MFA/i, {
+      selector: "#stepup-decision-p-m14-pend",
+    });
+    await user.type(ratIn, "ab");
+    await user.type(decStepUpIn, "123456");
+    await user.click(screen.getByRole("button", { name: /Aprobar Plan/i }));
+    await waitFor(() => expect(decisionMock).toHaveBeenCalledTimes(1));
+    expect(decStepUpIn).toHaveValue("123456");
+    expect(ratIn).toHaveValue("ab");
+
+    await user.type(ratIn, "cdef");
+    await user.click(screen.getByRole("button", { name: /Aprobar Plan/i }));
+    await waitFor(() => expect(decStepUpIn).toHaveValue(""));
+    expect(ratIn).toHaveValue("");
+
+    // Canary failure preserves Step-Up code; success clears it
+    const execStepUpIn = screen.getByLabelText(/Código Step-Up MFA/i, {
+      selector: "#stepup-exec-p-m14-appr",
+    });
+    await user.type(execStepUpIn, "654321");
+    await user.click(screen.getByRole("button", { name: /Iniciar Oleada Canario/i }));
+    await waitFor(() => expect(canaryMock).toHaveBeenCalledTimes(1));
+    expect(execStepUpIn).toHaveValue("654321");
+    await user.click(screen.getByRole("button", { name: /Iniciar Oleada Canario/i }));
+    await waitFor(() => expect(execStepUpIn).toHaveValue(""));
+
+    // Non-empty short cancel rationale (<3 chars) rejected client-side without calling onCancelPlan
+    const cancelIn = screen.getAllByPlaceholderText(/Motivo de cancelación/i)[0]!;
+    await user.type(cancelIn, "no");
+    await user.click(screen.getAllByRole("button", { name: /Cancelar Plan/i })[0]!);
+    expect(await screen.findByText(/al menos 3 caracteres/i)).toBeInTheDocument();
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(cancelIn).toHaveValue("no");
+
+    // Valid cancel rationale preserved on failure (false), cleared on success (true)
+    await user.type(cancelIn, " cambio");
+    await user.click(screen.getAllByRole("button", { name: /Cancelar Plan/i })[0]!);
+    await waitFor(() => expect(cancelMock).toHaveBeenCalledTimes(1));
+    expect(cancelIn).toHaveValue("no cambio");
+    await user.click(screen.getAllByRole("button", { name: /Cancelar Plan/i })[0]!);
+    await waitFor(() => expect(cancelIn).toHaveValue(""));
+    rQueue.unmount();
+
+    // 3. M-13: GovernancePage decoupled loaders (audit pagination doesn't refetch plans/hosts), limit=100 hosts, independent error alerts, discovered hosts merge, and onCreated resets plansOffset from page 2 to 0
+    setStoredToken("jwt-adm-m13");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "adm",
+      email: "adm@hostgrid.local",
+      role: "admin",
+      is_active: true,
+      mfa_enabled: false,
+    });
+    const planPage1: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-page1",
+      title: "Plan P1",
+      status: "FAILED_PRECHECK",
+      precheck: { passed: false, eligible_host_ids: [], blocked_host_ids: ["h-discovered-150"] },
+    };
+    const planPage2: PatchPlanItem = {
+      ...SAMPLE_PLAN,
+      id: "p-page2",
+      title: "Plan P2",
+      status: "APPROVED",
+    };
+    const plansSpy = vi
+      .spyOn(hostGridApi, "listPatchPlans")
+      .mockResolvedValueOnce({ items: [planPage1], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [planPage2], total: 26, limit: 25, offset: 25 })
+      .mockResolvedValue({ items: [planPage1], total: 27, limit: 25, offset: 0 });
+    const hostsSpy = vi
+      .spyOn(hostGridApi, "listHosts")
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 100, offset: 0 })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: "h-discovered-150",
+            hostname: "srv-discovered-150.internal",
+            os_family: "debian",
+            os_name: "Debian",
+            os_version: "12",
+            kernel_version: "6.1.0",
+            arch: "amd64",
+            init_system: "systemd",
+            connectivity_mode: "lan",
+            environment: "prod",
+            eol_status: "supported",
+            eol_date: null,
+            repo_access_ok: true,
+            gpg_verified: true,
+            last_hardening_index: 80,
+            last_hardening_delta: 0,
+            last_lynis_version: "3.1.4",
+            critical_cves_count: 0,
+            high_cves_count: 0,
+            last_seen_at: null,
+          },
+        ],
+        total: 1,
+        limit: 20,
+        offset: 0,
+      });
+    const auditSpy = vi
+      .spyOn(hostGridApi, "listAuditLogs")
+      .mockResolvedValueOnce({
+        items: [
+          {
+            seq_num: 1,
+            id: "aud-p1",
+            occurred_at: "2026-12-29T20:00:00.000Z",
+            actor_id: "u1",
+            actor_username: "adm",
+            action: "auth.login",
+            resource_type: "user",
+            resource_id: "u1",
+            details: {},
+            prev_record_hash: "0".repeat(64),
+            record_hash: "a".repeat(64),
+          },
+        ],
+        total: 30,
+        limit: 25,
+        offset: 0,
+      })
+      .mockResolvedValue({ items: [], total: 30, limit: 25, offset: 25 });
+    vi.spyOn(hostGridApi, "createPatchPlan").mockResolvedValueOnce({
+      ...SAMPLE_PLAN,
+      id: "p-created-27",
+      title: "Nuevo Plan P1",
+      status: "DRY_RUN_READY",
+    });
+
+    const rGov = render(
+      <AuthProvider>
+        <GovernancePage />
+      </AuthProvider>
+    );
+
+    expect(await screen.findByText("Plan P1")).toBeInTheDocument();
+    expect(hostsSpy).toHaveBeenCalledWith({}, expect.objectContaining({ limit: 100, offset: 0 }));
+
+    // Search for host #150 in CreatePatchPlanForm -> merges into hostNameById so FAILED_PRECHECK resolves its hostname!
+    await user.type(screen.getByLabelText(/Filtrar servidores objetivo/i), "srv-discovered-150");
+    expect(await screen.findAllByText(/srv-discovered-150\.internal/i)).toHaveLength(2);
+
+    // Paginating WORM audit logs MUST NOT re-fetch plans or hosts
+    const plansCountBeforeAudit = plansSpy.mock.calls.length;
+    const hostsCountBeforeAudit = hostsSpy.mock.calls.length;
+    const auditDetails = screen.getByText(/Bitácora Inmutable WORM/i).closest("details") as HTMLDetailsElement;
+    auditDetails.open = true;
+    const nextButtons = screen.getAllByRole("button", { name: "Siguiente" });
+    await user.click(nextButtons.at(-1)!);
+    await waitFor(() => expect(auditSpy).toHaveBeenCalledWith(25, 25, expect.any(AbortSignal)));
+    expect(plansSpy).toHaveBeenCalledTimes(plansCountBeforeAudit);
+    expect(hostsSpy).toHaveBeenCalledTimes(hostsCountBeforeAudit);
+
+    // Navigate plans to page 2 (offset=25), then create a new plan -> resets plansOffset back to 0!
+    await user.click(nextButtons[0]!);
+    expect(await screen.findByText("Plan P2")).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Título del plan/i), "Nuevo Plan P1");
+    await user.type(screen.getByLabelText(/Paquetes/i), "openssl");
+    await user.click(screen.getByRole("checkbox", { name: /srv-discovered-150\.internal/i }));
+    await user.click(screen.getByRole("button", { name: /Crear Plan y Ejecutar Precheck/i }));
+    await waitFor(() =>
+      expect(plansSpy).toHaveBeenLastCalledWith(undefined, 25, 0, expect.any(AbortSignal))
+    );
+    rGov.unmount();
+
+    // Independent hostsError & auditError alerts (both ApiError and generic Error) + unmount abort
+    vi.spyOn(hostGridApi, "listPatchPlans").mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "listHosts")
+      .mockRejectedValueOnce(new ApiError(500, "Hosts gov 500"))
+      .mockRejectedValueOnce(new Error("raw hosts gov"));
+    vi.spyOn(hostGridApi, "listAuditLogs")
+      .mockRejectedValueOnce(new ApiError(500, "Audit gov 500"))
+      .mockRejectedValueOnce(new Error("raw audit gov"));
+
+    const rErrs = render(
+      <AuthProvider>
+        <GovernancePage />
+      </AuthProvider>
+    );
+    expect(await screen.findByText(/Hosts gov 500/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Audit gov 500/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+    expect(await screen.findByText(/Error cargando servidores para gobernanza/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Error cargando bitácora WORM/i)).toBeInTheDocument();
+    rErrs.unmount();
+
+    // Unmount abort across all 3 decoupled loaders
+    const abortSigs: AbortSignal[] = [];
+    vi.spyOn(hostGridApi, "listPatchPlans").mockImplementationOnce((_s, _l, _o, sig) => {
+      if (sig) abortSigs.push(sig);
+      return new Promise((_res, rej) => {
+        sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    vi.spyOn(hostGridApi, "listHosts").mockImplementationOnce((_f, opts) => {
+      if (opts?.signal) abortSigs.push(opts.signal);
+      return new Promise((_res, rej) => {
+        opts?.signal?.addEventListener("abort", () =>
+          rej(new DOMException("Aborted", "AbortError"))
+        );
+      });
+    });
+    vi.spyOn(hostGridApi, "listAuditLogs").mockImplementationOnce((_l, _o, sig) => {
+      if (sig) abortSigs.push(sig);
+      return new Promise((_res, rej) => {
+        sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    const rAborts = render(
+      <AuthProvider>
+        <GovernancePage />
+      </AuthProvider>
+    );
+    await waitFor(() => expect(abortSigs).toHaveLength(3));
+    rAborts.unmount();
+    expect(abortSigs.every((s) => s.aborted)).toBe(true);
   });
 });

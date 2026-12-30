@@ -79,7 +79,7 @@ test.describe("Multi-Role Governance Patching, 19-Char Recovery Step-Up MFA, Det
       data: {
         host_id,
         collected_at: "2026-12-04T12:00:00.000Z",
-        agent_version: "0.2.0",
+        agent_version: "0.3.2",
         connectivity_mode: "lan",
         probe: {
           os_family: "debian",

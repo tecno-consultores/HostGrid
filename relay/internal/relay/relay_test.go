@@ -974,3 +974,52 @@ func TestRelayConcurrentTightQuotaEvictionAndOpenIsRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRelayEnforcesStrictCanonicalUUIDForHostID(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+
+	handler, err := relay.NewHandler(relay.Options{
+		UpstreamURL: upstream.URL,
+		CacheDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySrv := httptest.NewServer(handler)
+	defer relaySrv.Close()
+
+	for _, validUUID := range []string{
+		"550e8400-e29b-41d4-a716-446655440001",
+		"550E8400-E29B-41D4-A716-44665544000F",
+	} {
+		resp, reqErr := http.DefaultClient.Do(mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/agents/"+validUUID+"/patch-jobs", nil))
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected canonical UUID %q allowed (200), got %d", validUUID, resp.StatusCode)
+		}
+	}
+
+	for _, badHostID := range []string{
+		"------------------------------------",
+		"000000000000000000000000000000000000",
+		"550e8400e29b-41d4-a716-4466554400001",
+		"550e8400-e29b-41d4-a716-44665544000g",
+		"not-a-uuid",
+	} {
+		resp, reqErr := http.DefaultClient.Do(mustReq(t, http.MethodGet, relaySrv.URL+"/api/v1/agents/"+badHostID+"/patch-jobs", nil))
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected non-canonical hostID %q rejected with 403, got %d", badHostID, resp.StatusCode)
+		}
+	}
+}

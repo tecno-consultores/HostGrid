@@ -76,6 +76,9 @@ describe("PatchPlanDetailDialog", () => {
     );
 
     expect(screen.getByText("Estado: APPROVED")).toBeInTheDocument();
+    expect(document.querySelector("dialog h1")).toBeNull();
+    expect(document.querySelector("dialog h2#plan-detail-title")).not.toBeNull();
+    expect(document.querySelectorAll("dialog h3")).toHaveLength(4);
     expect(screen.getByText("Maker: op1")).toBeInTheDocument();
     expect(screen.getByText("Paquetes: openssl, libssl3")).toBeInTheDocument();
     expect(screen.getByText("Canario: 25%")).toBeInTheDocument();
@@ -100,5 +103,8 @@ describe("PatchPlanDetailDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cerrar", hidden: true }));
     expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent(document.querySelector("dialog")!, new Event("close"));
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });

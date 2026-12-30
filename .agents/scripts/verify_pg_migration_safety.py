@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess  # nosec B404
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -417,11 +417,42 @@ def _extract_execute_sql(call: ast.Call) -> str | None:
     return None
 
 
+def _iter_calls_in_order(node: ast.AST) -> Iterator[ast.Call]:
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.Call):
+            yield child
+        yield from _iter_calls_in_order(child)
+
+
+def _walk_upgrade_func(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    visited: set[str],
+    calls: list[ast.Call],
+) -> None:
+    for call in _iter_calls_in_order(func_node):
+        calls.append(call)
+        if (
+            isinstance(call.func, ast.Name)
+            and call.func.id in helpers
+            and call.func.id not in visited
+        ):
+            visited.add(call.func.id)
+            _walk_upgrade_func(helpers[call.func.id], helpers, visited, calls)
+
+
 def _iter_upgrade_calls(tree: ast.Module) -> list[ast.Call]:
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        stmt.name: stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef)
+        and stmt.name != "downgrade"
+    }
+    upgrade_node = helpers.get("upgrade")
+    if upgrade_node is None:
+        return []
     calls: list[ast.Call] = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "upgrade":
-            calls.extend(n for n in ast.walk(node) if isinstance(n, ast.Call))
+    _walk_upgrade_func(upgrade_node, helpers, {"upgrade"}, calls)
     return calls
 
 
@@ -504,7 +535,7 @@ def _inspect_alembic_ast(
     rel_posix: str,
     workspace: Path,
     *,
-    squawk_bin: str,
+    squawk_bin: str | None,
     config_path: Path | None,
 ) -> list[SanitizedFinding]:
     source = py_path.read_text(encoding="utf-8")
@@ -535,7 +566,7 @@ def _inspect_alembic_ast(
             )
             continue
         raw_sql = _extract_execute_sql(call)
-        if raw_sql:
+        if raw_sql and squawk_bin is not None:
             findings.extend(
                 run_squawk_on_sql(
                     raw_sql,
@@ -613,12 +644,18 @@ def run_migration_guard(
             baselined_count=0,
             diagnostics=(),
         )
-    resolved_bin = _resolve_squawk_binary(squawk_bin)
+    has_sql_files = any(rel.lower().endswith(".sql") for rel in files)
+    resolved_bin: str | None = (
+        _resolve_squawk_binary(squawk_bin)
+        if has_sql_files
+        else shutil.which(squawk_bin or os.environ.get("QA11X_SQUAWK_BIN") or "squawk")
+    )
     config_path = _resolve_squawk_config(workspace)
     findings: list[SanitizedFinding] = []
     for rel in files:
         full = _validate_migration_path(workspace, rel)
         if rel.lower().endswith(".sql"):
+            assert resolved_bin is not None
             findings.extend(
                 run_squawk_on_sql(
                     full.read_text(encoding="utf-8"),

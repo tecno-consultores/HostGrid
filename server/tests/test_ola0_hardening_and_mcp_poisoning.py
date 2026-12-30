@@ -359,6 +359,15 @@ def test_req003_fail_closed_lan_xff_ipv4_mapped_and_rightmost_proto(tmp_path: Pa
         "10.0.0.2"
     )
 
+    # L-05: Direct IPv4-mapped IPv6 peer normalizes to IPv4, and missing client falls back cleanly
+    v4mapped_direct = _fake_request(client_host="::ffff:203.0.113.10", headers={})
+    assert extract_client_ip(v4mapped_direct, trust_proxy_headers=False) == "203.0.113.10"
+    no_client_req = SimpleNamespace(client=None, headers={})
+    assert (
+        extract_client_ip(no_client_req, trust_proxy_headers=False)  # type: ignore[arg-type]
+        == "unknown"
+    )
+
     # IPv4-mapped IPv6 peer matches IPv4 CIDR when explicitly trusted
     cidrs = (ipaddress.ip_network("10.0.0.0/8"),)
     assert is_trusted_proxy_peer("::ffff:10.0.0.2", cidrs) is True

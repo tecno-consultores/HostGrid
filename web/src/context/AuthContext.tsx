@@ -59,7 +59,7 @@ export function computeRefreshRetryDelayMs(retryCount: number): number {
   return Math.min(REFRESH_RETRY_MAX_MS, REFRESH_RETRY_BASE_MS * 2 ** Math.max(0, retryCount - 1));
 }
 
-function purgeClientStorage(): void {
+async function purgeClientStorage(): Promise<void> {
   try {
     window.sessionStorage.clear();
   } catch {
@@ -70,11 +70,13 @@ function purgeClientStorage(): void {
   } catch {
     // ignore storage errors in restricted contexts
   }
-  if (typeof window !== "undefined" && "caches" in window && window.caches?.keys) {
-    void window.caches
-      .keys()
-      .then((keys) => Promise.all(keys.map((key) => window.caches.delete(key))))
-      .catch(() => undefined);
+  if ("caches" in window && window.caches?.keys) {
+    try {
+      const keys = await window.caches.keys();
+      await Promise.allSettled(keys.map((key) => window.caches.delete(key)));
+    } catch {
+      // ignore CacheStorage errors in restricted contexts
+    }
   }
 }
 
@@ -111,6 +113,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   const lastActivityRef = useRef<number>(Date.now());
   const activeSessionKeyRef = useRef<string | null>(null);
   const logoutInFlightRef = useRef<Promise<void> | null>(null);
+  const sessionGenRef = useRef<number>(0);
 
   const userId = user?.id;
   const userRole = user?.role;
@@ -119,13 +122,14 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     setIdleNotice(null);
   }, []);
 
-  const clearSession = useCallback(() => {
+  const clearSession = useCallback((): Promise<void> => {
+    sessionGenRef.current += 1;
     setStoredToken(null);
-    purgeClientStorage();
     activeSessionKeyRef.current = null;
     setRefreshRetryTick(0);
     setUser(null);
     setExpiresAt(null);
+    return purgeClientStorage();
   }, []);
 
   const logout = useCallback(async (): Promise<void> => {
@@ -142,7 +146,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       } catch {
         // Always purge client storage even if server revocation fails.
       } finally {
-        clearSession();
+        await clearSession();
         logoutInFlightRef.current = null;
       }
     })();
@@ -151,6 +155,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   }, [clearSession]);
 
   const applySession = useCallback((resp: TokenResponse) => {
+    sessionGenRef.current += 1;
     lastActivityRef.current = Date.now();
     activeSessionKeyRef.current = `${resp.user.id}:${resp.user.role}`;
     setIdleNotice(null);
@@ -210,7 +215,9 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   );
 
   useEffect(() => {
-    registerUnauthorizedHandler(clearSession);
+    registerUnauthorizedHandler(() => {
+      void clearSession();
+    });
     return () => registerUnauthorizedHandler(null);
   }, [clearSession]);
 
@@ -227,8 +234,27 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
       lastActivityRef.current = Date.now();
     }
 
+    const timeoutMs = resolveIdleTimeoutMs(userRole);
+    const timeoutMin = Math.round(timeoutMs / 60000);
+    const enforceIdleLimit = (): boolean => {
+      if (Date.now() - lastActivityRef.current >= timeoutMs) {
+        setIdleNotice(
+          `Sesión cerrada automáticamente tras ${timeoutMin} minutos de inactividad (DISA STIG).`
+        );
+        void logout();
+        return true;
+      }
+      return false;
+    };
+
     const markActive = () => {
+      if (enforceIdleLimit()) return;
       lastActivityRef.current = Date.now();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        enforceIdleLimit();
+      }
     };
     const events: readonly (keyof WindowEventMap)[] = [
       "pointerdown",
@@ -240,22 +266,17 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
     for (const ev of events) {
       window.addEventListener(ev, markActive, { passive: true });
     }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
-    const timeoutMs = resolveIdleTimeoutMs(userRole);
-    const timeoutMin = Math.round(timeoutMs / 60000);
     const idleInterval = window.setInterval(() => {
-      if (Date.now() - lastActivityRef.current >= timeoutMs) {
-        setIdleNotice(
-          `Sesión cerrada automáticamente tras ${timeoutMin} minutos de inactividad (DISA STIG).`
-        );
-        void logout();
-      }
+      enforceIdleLimit();
     }, IDLE_CHECK_INTERVAL_MS);
 
     return () => {
       for (const ev of events) {
         window.removeEventListener(ev, markActive);
       }
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.clearInterval(idleInterval);
     };
   }, [userId, userRole, logout]);
@@ -264,6 +285,7 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
   useEffect(() => {
     if (!userId) return undefined;
     let cancelled = false;
+    const gen = sessionGenRef.current;
     const delayMs =
       refreshRetryTick > 0
         ? computeRefreshRetryDelayMs(refreshRetryTick)
@@ -271,22 +293,21 @@ export function AuthProvider({ children }: { readonly children: ReactNode }) {
 
     const timeoutMs = resolveIdleTimeoutMs(userRole);
     const timerId = window.setTimeout(() => {
-      if (cancelled) return;
+      if (cancelled || logoutInFlightRef.current || gen !== sessionGenRef.current) return;
       if (Date.now() - lastActivityRef.current >= timeoutMs) {
         return;
       }
       void hostGridApi
         .refreshSession()
         .then((refreshed) => {
-          if (!cancelled) {
-            setRefreshRetryTick(0);
-            setStoredToken(refreshed.access_token);
-            setExpiresAt(refreshed.expires_at ?? null);
-            setUser(refreshed.user);
-          }
+          if (cancelled || logoutInFlightRef.current || gen !== sessionGenRef.current) return;
+          setRefreshRetryTick(0);
+          setStoredToken(refreshed.access_token);
+          setExpiresAt(refreshed.expires_at ?? null);
+          setUser(refreshed.user);
         })
         .catch((err: unknown) => {
-          if (cancelled) return;
+          if (cancelled || logoutInFlightRef.current || gen !== sessionGenRef.current) return;
           if (err instanceof ApiError && err.status === 401) {
             return;
           }

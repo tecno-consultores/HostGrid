@@ -2,7 +2,7 @@
 
 import crypto from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { ADMIN_PASS, ADMIN_USER, apiAdminToken, loginViaUi } from "./helpers";
 
 async function assertZeroWcagViolations(page: Page, contextLabel: string): Promise<void> {
@@ -13,6 +13,23 @@ async function assertZeroWcagViolations(page: Page, contextLabel: string): Promi
     results.violations,
     `WCAG 2.2 AA violations on ${contextLabel}: ${JSON.stringify(results.violations, null, 2)}`
   ).toEqual([]);
+}
+
+async function assertSingleH1(page: Page, contextLabel: string): Promise<void> {
+  const h1Count = await page.evaluate(() => document.querySelectorAll("h1").length);
+  expect(h1Count, `Expected exactly 1 <h1> on ${contextLabel}, found ${h1Count}`).toBe(1);
+}
+
+async function assertModalFocusAndA11y(
+  page: Page,
+  dialog: Locator,
+  contextLabel: string
+): Promise<void> {
+  await expect(dialog).toHaveAttribute("open", "");
+  await assertSingleH1(page, contextLabel);
+  const focusInside = await dialog.evaluate((el) => el.contains(document.activeElement));
+  expect(focusInside, `Expected keyboard focus inside open modal ${contextLabel}`).toBe(true);
+  await assertZeroWcagViolations(page, contextLabel);
 }
 
 function countHeadersByName(
@@ -154,9 +171,53 @@ test.describe("WCAG 2.2 AA Full-Route & Modal Audit, Single-Occurrence OSHP/CSP 
     });
     expect(snapRes.status()).toBe(201);
 
-    // 1. Login page (unauthenticated)
+    // Seed an active enrollment token, alert webhook, and patch plan so every modal on /operations and /governance can be audited live
+    const extraTokRes = await request.post("/api/v1/enrollments/tokens", {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+      data: { label: `a11y-modal-${suffix}`, environment: "prod", ttl_minutes: 30 },
+    });
+    expect(extraTokRes.status()).toBe(201);
+
+    const a11yHookName = `A11y Hook ${suffix}`;
+    const hookRes = await request.post("/api/v1/alerts/webhooks", {
+      headers: { Authorization: `Bearer ${adminJwt}` },
+      data: {
+        name: a11yHookName,
+        target_url: "https://siem.example.com/hostgrid/a11y",
+        secret: "placeholder-a11y-hmac-secret-2026",
+        events: ["cve.critical_exposed"],
+        is_active: true,
+      },
+    });
+    expect(hookRes.status()).toBe(201);
+
+    const a11yPlanTitle = `A11y Plan ${suffix}`;
+    const planRes = await request.post("/api/v1/patching/plans", {
+      headers: {
+        Authorization: `Bearer ${adminJwt}`,
+        "Idempotency-Key": crypto.randomUUID(),
+      },
+      data: {
+        title: a11yPlanTitle,
+        target_host_ids: [host_id],
+        packages: ["openssl"],
+        canary_percent: 50,
+        max_wave_percent: 50,
+        safe_mode_enabled: true,
+        max_failed_hosts: 0,
+        rollback_on_unreachable: true,
+      },
+    });
+    expect(planRes.status()).toBe(201);
+
+    // 1. Login page (unauthenticated) + color-scheme meta + single <h1>
     await page.goto("/");
     await expect(page.getByRole("heading", { name: /HostGrid Control Plane/i })).toBeVisible();
+    const colorSchemeMeta = await page.evaluate(
+      () => document.querySelector('meta[name="color-scheme"]')?.getAttribute("content") ?? ""
+    );
+    expect(colorSchemeMeta).toBe("dark");
+    await assertSingleH1(page, "LoginPage");
     await assertZeroWcagViolations(page, "LoginPage");
 
     // 2. Authenticate and audit all 6 primary routes
@@ -166,8 +227,27 @@ test.describe("WCAG 2.2 AA Full-Route & Modal Audit, Single-Occurrence OSHP/CSP 
     for (const route of ["/", "/cves", "/import", "/governance", "/telemetry", "/operations"]) {
       await page.goto(route);
       await page.waitForLoadState("networkidle");
+      await assertSingleH1(page, `route:${route}`);
       await assertZeroWcagViolations(page, `route:${route}`);
     }
+
+    // Verify global :focus-visible outline (>=2px solid) on a control without explicit Tailwind focus-visible utilities
+    await page.locator("#enroll-label").fill("focus-probe");
+    await page.keyboard.press("Tab");
+    const focusStyle = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return null;
+      const cs = window.getComputedStyle(el);
+      return {
+        id: el.id,
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: Number.parseFloat(cs.outlineWidth),
+      };
+    });
+    expect(focusStyle).not.toBeNull();
+    expect(focusStyle!.id).toBe("enroll-env");
+    expect(focusStyle!.outlineStyle).not.toBe("none");
+    expect(focusStyle!.outlineWidth).toBeGreaterThanOrEqual(2);
 
     // Verify closed webhook dialogs on /operations have zero dangling aria-labelledby references
     const danglingDialogs = await page.evaluate(() => {
@@ -177,10 +257,45 @@ test.describe("WCAG 2.2 AA Full-Route & Modal Audit, Single-Occurrence OSHP/CSP 
     });
     expect(danglingDialogs).toEqual([]);
 
+    // 2b. Audit open modals on /operations: EnrollmentTokens, UsersRbac, AlertWebhooks (Edit & Delete)
+    await page.getByRole("button", { name: `Revocar token a11y-modal-${suffix}` }).click();
+    const revokeTokDialog = page.locator('dialog[aria-labelledby="revoke-token-title"]');
+    await assertModalFocusAndA11y(page, revokeTokDialog, "dialog:RevokeEnrollmentToken");
+    await page.keyboard.press("Escape");
+    await expect(revokeTokDialog).not.toHaveAttribute("open", "");
+
+    await page.getByRole("button", { name: /^Restablecer clave de /i }).first().click();
+    const resetPwDialog = page.locator('dialog[aria-labelledby="admin-reset-pw-title"]');
+    await assertModalFocusAndA11y(page, resetPwDialog, "dialog:AdminResetPassword");
+    await page.keyboard.press("Escape");
+    await expect(resetPwDialog).not.toHaveAttribute("open", "");
+
+    await page.getByRole("button", { name: `Editar webhook ${a11yHookName}` }).click();
+    const editWhDialog = page.locator('dialog[aria-labelledby="edit-webhook-title"]');
+    await assertModalFocusAndA11y(page, editWhDialog, "dialog:EditAlertWebhook");
+    await page.keyboard.press("Escape");
+    await expect(editWhDialog).toBeHidden();
+
+    await page.getByRole("button", { name: `Eliminar webhook ${a11yHookName}` }).click();
+    const deleteWhDialog = page.locator('dialog[aria-labelledby="delete-webhook-title"]');
+    await assertModalFocusAndA11y(page, deleteWhDialog, "dialog:DeleteAlertWebhook");
+    await page.keyboard.press("Escape");
+    await expect(deleteWhDialog).toBeHidden();
+
+    // 2c. Audit PatchPlanDetailDialog on /governance
+    await page.goto("/governance");
+    await page.waitForLoadState("networkidle");
+    await page.getByRole("button", { name: `Ver detalle de ${a11yPlanTitle}` }).click();
+    const planDetailDialog = page.locator('dialog[aria-labelledby="plan-detail-title"]');
+    await assertModalFocusAndA11y(page, planDetailDialog, "dialog:PatchPlanDetail");
+    await page.keyboard.press("Escape");
+    await expect(planDetailDialog).not.toHaveAttribute("open", "");
+
     // 3. Audit 7th route (/hosts/:hostId) across all 4 tabs
     await page.goto(`/hosts/${host_id}`);
     await expect(page.getByRole("heading", { name: a11yHostname })).toBeVisible();
     await page.waitForLoadState("networkidle");
+    await assertSingleH1(page, "/hosts/:hostId [overview]");
     await assertZeroWcagViolations(page, "/hosts/:hostId [overview]");
 
     for (const tabLabel of [
@@ -190,43 +305,46 @@ test.describe("WCAG 2.2 AA Full-Route & Modal Audit, Single-Occurrence OSHP/CSP 
     ]) {
       await page.getByRole("tab", { name: tabLabel }).click();
       await page.waitForLoadState("networkidle");
+      await assertSingleH1(page, `/hosts/:hostId [${tabLabel}]`);
       await assertZeroWcagViolations(page, `/hosts/:hostId [${tabLabel}]`);
     }
 
-    // 4. Audit open native <dialog> modals
+    // 4. Audit open native <dialog> modals on HostDetail, Layout, and FleetPage
     await page.getByRole("button", { name: /Revocar credencial/i }).click();
     const revokeDialog = page.locator('dialog[aria-labelledby="revoke-cred-title"]');
-    await expect(revokeDialog).toHaveAttribute("open", "");
-    await assertZeroWcagViolations(page, "dialog:RevokeCredential");
+    await assertModalFocusAndA11y(page, revokeDialog, "dialog:RevokeCredential");
     await page.keyboard.press("Escape");
     await expect(revokeDialog).not.toHaveAttribute("open", "");
 
     await page.getByRole("button", { name: /Cambiar contraseña/i }).click();
     const pwDialog = page.locator('dialog[aria-labelledby="change-pw-title"]');
-    await expect(pwDialog).toHaveAttribute("open", "");
-    await assertZeroWcagViolations(page, "dialog:ChangePassword");
+    await assertModalFocusAndA11y(page, pwDialog, "dialog:ChangePassword");
     await page.keyboard.press("Escape");
     await expect(pwDialog).not.toHaveAttribute("open", "");
 
     const mfaBtn = page.getByRole("button", { name: /Activar MFA|MFA ON/i });
     await mfaBtn.click();
     const mfaDialog = page.locator('dialog[aria-labelledby="mfa-dialog-title"]');
-    await expect(mfaDialog).toHaveAttribute("open", "");
-    await assertZeroWcagViolations(page, "dialog:MfaConfig");
+    await assertModalFocusAndA11y(page, mfaDialog, "dialog:MfaConfig");
     await page.keyboard.press("Escape");
     await expect(mfaDialog).not.toHaveAttribute("open", "");
 
-    // Open Edit Host modal on FleetPage
+    // Open Edit & Delete Host modals on FleetPage
     await page.goto("/");
     await page.locator("#flt-search").fill(a11yHostname);
     const editHostBtn = page.getByRole("button", { name: `Editar ${a11yHostname}` });
     await expect(editHostBtn).toBeVisible();
     await editHostBtn.click();
     const editHostDialog = page.locator('dialog[aria-labelledby="edit-host-title"]');
-    await expect(editHostDialog).toHaveAttribute("open", "");
-    await assertZeroWcagViolations(page, "dialog:EditHost");
+    await assertModalFocusAndA11y(page, editHostDialog, "dialog:EditHost");
     await page.keyboard.press("Escape");
     await expect(editHostDialog).not.toHaveAttribute("open", "");
+
+    await page.getByRole("button", { name: `Eliminar ${a11yHostname}` }).click();
+    const deleteHostDialog = page.locator('dialog[aria-labelledby="delete-host-title"]');
+    await assertModalFocusAndA11y(page, deleteHostDialog, "dialog:DeleteHost");
+    await page.keyboard.press("Escape");
+    await expect(deleteHostDialog).not.toHaveAttribute("open", "");
   });
 
   test("preserves responsive geometry across 375px, 768px, 1440px and enforces >=44px coarse-pointer touch targets", async ({
@@ -245,15 +363,30 @@ test.describe("WCAG 2.2 AA Full-Route & Modal Audit, Single-Occurrence OSHP/CSP 
       for (const route of ["/", "/operations"]) {
         await page.goto(route);
         await page.waitForLoadState("networkidle");
-        const geom = await page.evaluate(() => ({
-          overflow: document.documentElement.scrollWidth > window.innerWidth,
-          scrollWidth: document.documentElement.scrollWidth,
-          innerWidth: window.innerWidth,
-        }));
+        const geom = await page.evaluate(() => {
+          const overflow = document.documentElement.scrollWidth > window.innerWidth;
+          const strayColonCells: string[] = [];
+          document.querySelectorAll("table.hg-data-table td").forEach((td) => {
+            const beforeContent = window.getComputedStyle(td, "::before").content;
+            if (beforeContent === '": "' || beforeContent === '":"') {
+              strayColonCells.push(td.textContent?.trim() ?? "");
+            }
+          });
+          return {
+            overflow,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            strayColonCells,
+          };
+        });
         expect(
           geom.overflow,
           `Horizontal overflow on ${route} at ${vp.width}x${vp.height}: ${geom.scrollWidth} > ${geom.innerWidth}`
         ).toBe(false);
+        expect(
+          geom.strayColonCells,
+          `Stray ': ' td::before on ${route} at ${vp.width}x${vp.height}`
+        ).toEqual([]);
       }
     }
 

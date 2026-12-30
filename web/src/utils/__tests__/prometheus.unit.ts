@@ -92,19 +92,23 @@ describe("parsePrometheusMetrics", () => {
       'hostgrid_http_requests_total{status="205"} 4',
       'hostgrid_http_requests_total{status="405"} 6',
       'hostgrid_http_requests_total{status="502"} 3',
+      'hostgrid_http_requests_total{status_code="200",status="200"} 1',
+      "hostgrid_hosts_total 77 notatimestamp",
+      'hostgrid_webhook_deliveries_total{1bad="ignored"} 9',
       'hostgrid_webhook_deliveries_total{status="delivered"} 2',
       'hostgrid_webhook_deliveries_total{status="delivered"} 5',
-      'hostgrid_webhook_deliveries_total{status="a\\nb\\\\c"} 1',
+      'hostgrid_webhook_deliveries_total{status="a\\nb\\\\c\\"q"} 1',
     ].join("\r\n");
 
     const parsed = parsePrometheusMetrics(raw);
     expect(parsed.hostsTotal).toBe(12);
-    expect(parsed.httpRequestsTotal).toBe(14);
+    expect(parsed.httpRequestsTotal).toBe(15);
     expect(parsed.httpServerErrorsTotal).toBe(3);
     expect(parsed.webhookDeliveriesByStatus).toEqual({
+      unknown: 9,
       delivered: 7,
-      "a\nb\\c": 1,
+      'a\nb\\c"q': 1,
     });
-    expect(parsed.seriesCount).toBe(9);
+    expect(parsed.seriesCount).toBe(11);
   });
 });

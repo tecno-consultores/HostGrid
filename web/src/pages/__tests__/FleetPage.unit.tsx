@@ -185,4 +185,100 @@ describe("FleetPage", () => {
     await user.click(screen.getByRole("button", { name: /Actualizar/i }));
     expect(await screen.findByText(/Error cargando flota de servidores/i)).toBeInTheDocument();
   });
+
+  it("M-06/M-07/M-08: steps back to page 1 on last-item delete (and defensive empty page), uses h2 modal headings, focuses Cancel on delete, and cleans state on Escape close", async () => {
+    setStoredToken("jwt-adm-p2");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-adm",
+      username: "adm",
+      email: "adm@hostgrid.local",
+      role: "admin",
+      is_active: true,
+    });
+    const mkHost = (id: string, hostname: string) => ({
+      id,
+      hostname,
+      os_family: "debian",
+      os_name: "Debian",
+      os_version: "12",
+      kernel_version: "6.1.0",
+      arch: "amd64",
+      init_system: "systemd",
+      connectivity_mode: "lan" as const,
+      environment: "prod" as const,
+      eol_status: "supported" as const,
+      eol_date: null,
+      repo_access_ok: true,
+      gpg_verified: true,
+      last_hardening_index: 80,
+      last_hardening_delta: 0,
+      last_lynis_version: "3.1.4",
+      critical_cves_count: 0,
+      high_cves_count: 0,
+      last_seen_at: "2026-12-29T20:00:00.000Z",
+    });
+
+    const page1Host = mkHost("h-p1", "srv-page1");
+    const page2Host = mkHost("h-p2", "srv-page2-last");
+
+    const listSpy = vi
+      .spyOn(hostGridApi, "listHosts")
+      // Initial page 1 (26 total)
+      .mockResolvedValueOnce({ items: [page1Host], total: 26, limit: 25, offset: 0 })
+      // Navigate to page 2 (offset=25, single last item)
+      .mockResolvedValueOnce({ items: [page2Host], total: 26, limit: 25, offset: 25 })
+      // After deleting last item on page 2 -> steps back automatically to offset=0
+      .mockResolvedValueOnce({ items: [page1Host], total: 25, limit: 25, offset: 0 })
+      // Defensive step-back: page 2 unexpectedly returns empty with total>0
+      .mockResolvedValueOnce({ items: [page1Host], total: 26, limit: 25, offset: 0 })
+      .mockResolvedValueOnce({ items: [], total: 25, limit: 25, offset: 25 })
+      .mockResolvedValueOnce({ items: [page1Host], total: 25, limit: 25, offset: 0 });
+    vi.spyOn(hostGridApi, "deleteHost").mockResolvedValueOnce(undefined);
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <FleetPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("srv-page1")).toBeInTheDocument();
+    expect(document.querySelectorAll("h1")).toHaveLength(1);
+    expect(document.querySelectorAll("dialog h2")).toHaveLength(2);
+
+    // Edit dialog native close event cleans editTarget & editError
+    await user.click(screen.getByRole("button", { name: /Editar srv-page1/i }));
+    const editDialog = document.querySelector('dialog[aria-labelledby="edit-host-title"]') as HTMLDialogElement;
+    expect(document.activeElement).toBe(screen.getByLabelText(/Hostname del servidor/i));
+    fireEvent(editDialog, new Event("close"));
+    expect(editDialog.textContent).not.toContain("srv-page1");
+
+    // Go to page 2 (offset 25)
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    expect(await screen.findByText("srv-page2-last")).toBeInTheDocument();
+
+    // Open Delete dialog -> focus lands on Cancel button; native close clears target
+    await user.click(screen.getByRole("button", { name: /Eliminar srv-page2-last/i }));
+    const deleteDialog = document.querySelector('dialog[aria-labelledby="delete-host-title"]') as HTMLDialogElement;
+    const cancelBtn = deleteDialog.querySelector('button[data-autofocus]') as HTMLButtonElement;
+    expect(document.activeElement).toBe(cancelBtn);
+    fireEvent(deleteDialog, new Event("close"));
+    expect(deleteDialog.textContent).not.toContain("srv-page2-last");
+
+    // Re-open Delete and confirm -> steps back cleanly to offset 0 (page 1)
+    await user.click(screen.getByRole("button", { name: /Eliminar srv-page2-last/i }));
+    await user.click(screen.getByRole("button", { name: /Confirmar eliminación/i }));
+    expect(await screen.findByText("srv-page1")).toBeInTheDocument();
+    expect(listSpy).toHaveBeenNthCalledWith(3, expect.anything(), expect.objectContaining({ offset: 0 }));
+
+    // Defensive empty-page step-back: refresh gets total=26 -> click Siguiente -> empty page 2 with total=25 -> steps back to offset=0
+    await user.click(screen.getByRole("button", { name: /Actualizar/i }));
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(4));
+    await user.click(screen.getByRole("button", { name: "Siguiente" }));
+    await waitFor(() =>
+      expect(listSpy).toHaveBeenNthCalledWith(6, expect.anything(), expect.objectContaining({ offset: 0 }))
+    );
+  });
 });

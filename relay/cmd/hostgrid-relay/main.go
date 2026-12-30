@@ -26,6 +26,9 @@ const (
 	maxRelayHeaderBytes       = 1 << 20 // 1 MiB
 	bytesPerMiB         int64 = 1024 * 1024
 	defaultMaxCacheMB   int64 = 512
+	defaultMaxForwardMB int64 = 32
+	defaultMaxBundleMB  int64 = 50
+	defaultUpstreamTO         = 30 * time.Second
 	maxSafeCacheMB      int64 = math.MaxInt64 / bytesPerMiB
 	relayWriteTimeout         = 5 * time.Minute
 )
@@ -45,8 +48,8 @@ type relayConfig struct {
 	maxCacheBytes      int64
 	authCacheTTL       time.Duration
 	upstreamTimeout    time.Duration
-	maxForwardMB       int
-	maxBundleMB        int
+	maxForwardMB       int64
+	maxBundleMB        int64
 }
 
 func envOrDefault(key, fallback string) string {
@@ -62,30 +65,6 @@ func envBool(key string, fallback bool) bool {
 		return fallback
 	}
 	return v == "1" || v == "true" || v == "yes"
-}
-
-func envInt(key string, fallback int) int {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return fallback
-	}
-	parsed, err := strconv.Atoi(v)
-	if err != nil || parsed <= 0 {
-		return fallback
-	}
-	return parsed
-}
-
-func envDuration(key string, fallback time.Duration) time.Duration {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return fallback
-	}
-	parsed, err := time.ParseDuration(v)
-	if err != nil || parsed <= 0 {
-		return fallback
-	}
-	return parsed
 }
 
 func isLoopbackListenAddr(listenAddr string) bool {
@@ -137,14 +116,25 @@ func buildInboundTLSConfig(clientCAPath string) (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-func mibToCacheBytes(mb int64) (int64, error) {
+func mibToBytes(name string, mb int64) (int64, error) {
 	if mb <= 0 {
-		return 0, errors.New("max cache MiB must be > 0")
+		return 0, fmt.Errorf("%s must be > 0", name)
 	}
 	if mb > maxSafeCacheMB {
-		return 0, fmt.Errorf("max cache MiB %d overflows int64 bytes", mb)
+		return 0, fmt.Errorf("%s %d overflows int64 bytes", name, mb)
 	}
 	return mb * bytesPerMiB, nil
+}
+
+func optionalMiBToBytes(name string, mb int64) (int64, error) {
+	if mb == 0 {
+		return 0, nil
+	}
+	return mibToBytes(name, mb)
+}
+
+func mibToCacheBytes(mb int64) (int64, error) {
+	return mibToBytes("max cache MiB", mb)
 }
 
 func resolveServerMaxCacheBytes(cfg relayConfig) (int64, error) {
@@ -161,8 +151,32 @@ func resolveServerMaxCacheBytes(cfg relayConfig) (int64, error) {
 	return checkCacheQuotaConflict(mbBytes, cfg.maxCacheBytes, cfg.maxCacheBytes > 0)
 }
 
+func validateServerDurations(cfg relayConfig) error {
+	if cfg.authCacheTTL < 0 {
+		return errors.New("auth cache TTL must be >= 0")
+	}
+	if cfg.upstreamTimeout < 0 {
+		return errors.New("upstream timeout must be >= 0")
+	}
+	return nil
+}
+
+func resolveServerSizeLimits(cfg relayConfig) (maxCache, maxForward, maxBundle int64, err error) {
+	if maxCache, err = resolveServerMaxCacheBytes(cfg); err != nil {
+		return 0, 0, 0, err
+	}
+	if maxForward, err = optionalMiBToBytes("max forward MiB", cfg.maxForwardMB); err != nil {
+		return 0, 0, 0, err
+	}
+	maxBundle, err = optionalMiBToBytes("max bundle MiB", cfg.maxBundleMB)
+	return maxCache, maxForward, maxBundle, err
+}
+
 func buildHandlerOptions(cfg relayConfig) (relay.Options, error) {
-	maxCacheBytes, err := resolveServerMaxCacheBytes(cfg)
+	if err := validateServerDurations(cfg); err != nil {
+		return relay.Options{}, err
+	}
+	maxCacheBytes, maxForwardBytes, maxBundleBytes, err := resolveServerSizeLimits(cfg)
 	if err != nil {
 		return relay.Options{}, err
 	}
@@ -173,8 +187,8 @@ func buildHandlerOptions(cfg relayConfig) (relay.Options, error) {
 		ClientCertPath: cfg.upstreamClientCert,
 		ClientKeyPath:  cfg.upstreamClientKey,
 		Timeout:        cfg.upstreamTimeout,
-		MaxForwardSize: int64(cfg.maxForwardMB) * bytesPerMiB,
-		MaxBundleSize:  int64(cfg.maxBundleMB) * bytesPerMiB,
+		MaxForwardSize: maxForwardBytes,
+		MaxBundleSize:  maxBundleBytes,
 		MaxCacheBytes:  maxCacheBytes,
 		AuthCacheTTL:   cfg.authCacheTTL,
 	}, nil
@@ -412,11 +426,125 @@ func resolveCacheQuotaBytes(in cacheQuotaInputs) (int64, error) {
 	return combineCacheQuotaSpecs(mbVal, mbSet, bytesVal, bytesSet)
 }
 
+func parsePositiveEnvDuration(key string) (time.Duration, bool, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return 0, false, nil
+	}
+	return parseStrictPositiveDuration(key, strings.TrimSpace(raw))
+}
+
+func parseStrictPositiveDuration(name, raw string) (time.Duration, bool, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, true, fmt.Errorf("%s must be a positive duration", name)
+	}
+	return d, true, nil
+}
+
+func defaultDurationOr(val time.Duration, set bool, fallback time.Duration) time.Duration {
+	if set {
+		return val
+	}
+	return fallback
+}
+
+func resolvePositiveDurationFlagOrEnv(
+	flagName, envKey string,
+	flagVal time.Duration,
+	flagSet bool,
+	fallback time.Duration,
+) (time.Duration, error) {
+	envVal, envSet, err := parsePositiveEnvDuration(envKey)
+	if err != nil {
+		return 0, err
+	}
+	if !flagSet {
+		return defaultDurationOr(envVal, envSet, fallback), nil
+	}
+	if flagVal <= 0 {
+		return 0, fmt.Errorf("--%s must be > 0", flagName)
+	}
+	return flagVal, nil
+}
+
+func resolvePositiveMiBFlagOrEnv(
+	flagName, envKey string,
+	flagVal int64,
+	flagSet bool,
+	fallback int64,
+) (int64, error) {
+	val, set, err := resolvePositiveFlagOrEnv(flagName, envKey, flagVal, flagSet)
+	if err != nil {
+		return 0, err
+	}
+	if !set {
+		return fallback, nil
+	}
+	if _, err := mibToBytes("--"+flagName, val); err != nil {
+		return 0, err
+	}
+	return val, nil
+}
+
+type relayLimitInputs struct {
+	cacheMB         int64
+	cacheBytes      int64
+	forwardMB       int64
+	bundleMB        int64
+	authCacheTTL    time.Duration
+	upstreamTimeout time.Duration
+}
+
+func applyRelayLimits(cfg *relayConfig, visited map[string]bool, raw relayLimitInputs) error {
+	var err error
+	cfg.maxCacheBytes, err = resolveCacheQuotaBytes(cacheQuotaInputs{
+		flagMB:       raw.cacheMB,
+		flagMBSet:    visited["max-cache-mb"],
+		flagBytes:    raw.cacheBytes,
+		flagBytesSet: visited["max-cache-bytes"],
+	})
+	if err != nil {
+		return err
+	}
+	if err := applyRelaySizeLimits(cfg, visited, raw); err != nil {
+		return err
+	}
+	return applyRelayDurationLimits(cfg, visited, raw)
+}
+
+func applyRelaySizeLimits(cfg *relayConfig, visited map[string]bool, raw relayLimitInputs) error {
+	var err error
+	cfg.maxForwardMB, err = resolvePositiveMiBFlagOrEnv(
+		"max-forward-mb", "HOSTGRID_RELAY_MAX_FORWARD_MB", raw.forwardMB, visited["max-forward-mb"], defaultMaxForwardMB,
+	)
+	if err != nil {
+		return err
+	}
+	cfg.maxBundleMB, err = resolvePositiveMiBFlagOrEnv(
+		"max-bundle-mb", "HOSTGRID_RELAY_MAX_BUNDLE_MB", raw.bundleMB, visited["max-bundle-mb"], defaultMaxBundleMB,
+	)
+	return err
+}
+
+func applyRelayDurationLimits(cfg *relayConfig, visited map[string]bool, raw relayLimitInputs) error {
+	var err error
+	cfg.authCacheTTL, err = resolvePositiveDurationFlagOrEnv(
+		"auth-cache-ttl", "HOSTGRID_RELAY_AUTH_CACHE_TTL", raw.authCacheTTL, visited["auth-cache-ttl"], relay.DefaultAuthCacheTTL,
+	)
+	if err != nil {
+		return err
+	}
+	cfg.upstreamTimeout, err = resolvePositiveDurationFlagOrEnv(
+		"upstream-timeout", "HOSTGRID_RELAY_UPSTREAM_TIMEOUT", raw.upstreamTimeout, visited["upstream-timeout"], defaultUpstreamTO,
+	)
+	return err
+}
+
 func parseRelayArgs(args []string) (relayConfig, error) {
 	fs := flag.NewFlagSet("hostgrid-relay", flag.ContinueOnError)
 	cfg := relayConfig{}
-	var rawCacheMB int64
-	var rawCacheBytes int64
+	raw := relayLimitInputs{}
 	fs.StringVar(&cfg.listenAddr, "listen", envOrDefault("HOSTGRID_RELAY_LISTEN", ":8443"), "Listen address")
 	fs.StringVar(&cfg.upstreamURL, "upstream", envOrDefault("HOSTGRID_RELAY_UPSTREAM", ""), "Control Plane HTTPS URL")
 	fs.StringVar(&cfg.cacheDir, "cache-dir", envOrDefault("HOSTGRID_RELAY_CACHE_DIR", "/var/cache/hostgrid-relay"), "Signed bundle cache directory")
@@ -427,26 +555,18 @@ func parseRelayArgs(args []string) (relayConfig, error) {
 	fs.StringVar(&cfg.upstreamClientCert, "upstream-client-cert", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CLIENT_CERT", ""), "Optional mTLS client cert for upstream")
 	fs.StringVar(&cfg.upstreamClientKey, "upstream-client-key", envOrDefault("HOSTGRID_RELAY_UPSTREAM_CLIENT_KEY", ""), "Optional mTLS client key for upstream")
 	fs.BoolVar(&cfg.allowInsecureHTTP, "allow-insecure-http", envBool("HOSTGRID_RELAY_ALLOW_INSECURE_HTTP", false), "Allow plaintext HTTP on loopback only (dev)")
-	fs.Int64Var(&rawCacheMB, "max-cache-mb", defaultMaxCacheMB, "Max disk cache quota in MiB")
-	fs.Int64Var(&rawCacheBytes, "max-cache-bytes", 0, "Max disk cache quota in bytes (must not conflict with --max-cache-mb)")
-	fs.DurationVar(&cfg.authCacheTTL, "auth-cache-ttl", envDuration("HOSTGRID_RELAY_AUTH_CACHE_TTL", relay.DefaultAuthCacheTTL), "Agent Bearer auth cache TTL")
-	fs.DurationVar(&cfg.upstreamTimeout, "upstream-timeout", envDuration("HOSTGRID_RELAY_UPSTREAM_TIMEOUT", 30*time.Second), "Upstream JSON request timeout")
-	fs.IntVar(&cfg.maxForwardMB, "max-forward-mb", envInt("HOSTGRID_RELAY_MAX_FORWARD_MB", 32), "Max forwarded request body in MiB")
-	fs.IntVar(&cfg.maxBundleMB, "max-bundle-mb", envInt("HOSTGRID_RELAY_MAX_BUNDLE_MB", 50), "Max single cached tool bundle in MiB")
+	fs.Int64Var(&raw.cacheMB, "max-cache-mb", defaultMaxCacheMB, "Max disk cache quota in MiB")
+	fs.Int64Var(&raw.cacheBytes, "max-cache-bytes", 0, "Max disk cache quota in bytes (must not conflict with --max-cache-mb)")
+	fs.DurationVar(&raw.authCacheTTL, "auth-cache-ttl", relay.DefaultAuthCacheTTL, "Agent Bearer auth cache TTL")
+	fs.DurationVar(&raw.upstreamTimeout, "upstream-timeout", defaultUpstreamTO, "Upstream JSON request timeout")
+	fs.Int64Var(&raw.forwardMB, "max-forward-mb", defaultMaxForwardMB, "Max forwarded request body in MiB")
+	fs.Int64Var(&raw.bundleMB, "max-bundle-mb", defaultMaxBundleMB, "Max single cached tool bundle in MiB")
 	if err := fs.Parse(args); err != nil {
 		return relayConfig{}, err
 	}
-	visited := collectVisitedFlags(fs)
-	maxCacheBytes, err := resolveCacheQuotaBytes(cacheQuotaInputs{
-		flagMB:       rawCacheMB,
-		flagMBSet:    visited["max-cache-mb"],
-		flagBytes:    rawCacheBytes,
-		flagBytesSet: visited["max-cache-bytes"],
-	})
-	if err != nil {
+	if err := applyRelayLimits(&cfg, collectVisitedFlags(fs), raw); err != nil {
 		return relayConfig{}, err
 	}
-	cfg.maxCacheBytes = maxCacheBytes
 	cfg.listenAddr = strings.TrimSpace(cfg.listenAddr)
 	return cfg, nil
 }
@@ -460,13 +580,17 @@ func handleSubcommands() bool {
 		return true
 	}
 	if os.Args[1] == "healthcheck" {
-		if err := runHealthcheck(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "hostgrid-relay healthcheck error: %v\n", err)
-			os.Exit(1)
-		}
+		handleHealthcheckSubcommand(os.Args[2:])
 		return true
 	}
 	return false
+}
+
+func handleHealthcheckSubcommand(args []string) {
+	if err := runHealthcheck(args); err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintf(os.Stderr, "hostgrid-relay healthcheck error: %v\n", err)
+		exitProcess(1)
+	}
 }
 
 func serveRelayGracefully(srv *http.Server, cfg relayConfig, useTLS bool) {
@@ -483,7 +607,7 @@ func serveRelayGracefully(srv *http.Server, cfg relayConfig, useTLS bool) {
 	case srvErr := <-errCh:
 		if srvErr != nil && !errors.Is(srvErr, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "hostgrid-relay serve error: %v\n", srvErr)
-			os.Exit(1)
+			exitProcess(1)
 		}
 	}
 }
@@ -499,20 +623,26 @@ func startRelayListener(srv *http.Server, cfg relayConfig, useTLS bool, errCh ch
 
 var exitProcess = os.Exit
 
+func handleRelayStartupError(err error) {
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "hostgrid-relay config error: %v\n", err)
+	exitProcess(2)
+}
+
 func main() {
 	if handleSubcommands() {
 		return
 	}
 	cfg, err := parseRelayArgs(os.Args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "hostgrid-relay config error: %v\n", err)
-		exitProcess(2)
+		handleRelayStartupError(err)
 		return
 	}
 	srv, useTLS, err := buildServer(cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "hostgrid-relay config error: %v\n", err)
-		exitProcess(2)
+		handleRelayStartupError(err)
 		return
 	}
 	serveRelayGracefully(srv, cfg, useTLS)

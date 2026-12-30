@@ -3,6 +3,7 @@ package updater_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -446,6 +447,7 @@ func TestNativePackageManagerCommandsEnforceCLocaleAndDpkgNonInteractiveOptions(
 	pre := updater.PrePatchSnapshot{
 		PlanID:          "plan-locale-rb",
 		PackageVersions: map[string]string{"openssh-server": "1:9.2p1-2+deb12u1"},
+		TargetPackages:  []string{"openssh-server"},
 	}
 	if err := guard.Rollback(context.Background(), pre); err != nil {
 		t.Fatalf("APT Rollback failed: %v", err)
@@ -485,5 +487,113 @@ func TestNativePackageManagerCommandsEnforceCLocaleAndDpkgNonInteractiveOptions(
 		if !reflect.DeepEqual(dryEnv, []string{"LC_ALL=C"}) {
 			t.Fatalf("%s DryRun expected LC_ALL=C, got %v", pmBin, dryEnv)
 		}
+	}
+}
+
+func TestDNF5OperationAbortedByUserDryRunSucceeds(t *testing.T) {
+	dnfEnv := probe.Env{
+		RootDir: t.TempDir(),
+		LookPath: func(bin string) (string, error) {
+			if bin == "dnf" {
+				return "/usr/bin/dnf", nil
+			}
+			return "", errors.New("not found")
+		},
+	}
+	dnf5Dry := &updater.NativeDryRunner{
+		Env: dnfEnv,
+		Run: func(_ context.Context, _ []string, _ string, _ ...string) ([]byte, error) {
+			return []byte(
+				"Package               Arch   Version        Repository Size\n" +
+					"Upgrading:\n" +
+					" openssh-server       x86_64 9.9p1-5.fc41   updates    1.2 MiB\n" +
+					"Operation aborted by the user.\n",
+			), errors.New("exit status 1")
+		},
+	}
+	req := updater.PatchRequest{
+		PlanID:     "plan-dnf5-1",
+		Packages:   []string{"openssh-server"},
+		SafeMode:   updater.DefaultSafeModePolicy(),
+		DryRunOnly: true,
+	}
+	rep, err := dnf5Dry.DryRun(context.Background(), req)
+	if err != nil || !rep.Succeeded || len(rep.PlannedChanges) != 1 || rep.PlannedChanges[0].Name != "openssh-server" {
+		t.Fatalf("expected DNF5 dry-run with 'Operation aborted by the user.' to succeed, got rep=%+v err=%v", rep, err)
+	}
+}
+
+func TestRollbackFallbackStrictlyBoundedToTargetPackagesAndFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	dpkgStatus := filepath.Join(root, "var/lib/dpkg/status")
+	if err := os.MkdirAll(filepath.Dir(dpkgStatus), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var sbomBuf strings.Builder
+	for i := 1; i <= 50; i++ {
+		fmt.Fprintf(&sbomBuf, "Package: pkg-%02d\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-%d\n\n", i, i)
+	}
+	if err := os.WriteFile(dpkgStatus, []byte(sbomBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	aptEnv := probe.Env{
+		RootDir: root,
+		LookPath: func(bin string) (string, error) {
+			if bin == "apt-get" {
+				return "/usr/bin/apt-get", nil
+			}
+			return "", errors.New("not found")
+		},
+	}
+
+	var rbArgs []string
+	var runCount int
+	guard := &updater.NativeSafeModeGuard{
+		Env:              aptEnv,
+		RollbackCacheDir: t.TempDir(),
+		Run: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+			runCount++
+			rbArgs = append([]string(nil), args...)
+			return []byte("ok"), nil
+		},
+	}
+
+	pre, err := guard.CapturePrePatchForTargets(context.Background(), "plan-50pkg", []string{"pkg-07"})
+	if err != nil {
+		t.Fatalf("CapturePrePatchForTargets failed: %v", err)
+	}
+	if len(pre.PackageVersions) != 50 || !reflect.DeepEqual(pre.TargetPackages, []string{"pkg-07"}) {
+		t.Fatalf("expected 50-pkg SBOM with TargetPackages=[pkg-07], got len=%d targets=%v", len(pre.PackageVersions), pre.TargetPackages)
+	}
+
+	// Simulate unreadable/deleted post-patch dpkg status file.
+	if err := os.Remove(dpkgStatus); err != nil {
+		t.Fatal(err)
+	}
+	runCount = 0
+	if err := guard.Rollback(context.Background(), pre); err != nil {
+		t.Fatalf("expected bounded fallback rollback to succeed for pkg-07, got %v", err)
+	}
+	joined := strings.Join(rbArgs, " ")
+	if runCount != 1 || !strings.Contains(joined, "pkg-07=1.0-7") {
+		t.Fatalf("expected single rollback command targeting pkg-07=1.0-7, got count=%d args=%v", runCount, rbArgs)
+	}
+	if strings.Contains(joined, "pkg-01") || strings.Contains(joined, "pkg-50") {
+		t.Fatalf("rollback MUST NOT downgrade unrelated host SBOM packages, got args=%v", rbArgs)
+	}
+
+	// Fail closed when post-patch SBOM is unavailable AND both TargetPackages and rollback cache are empty.
+	runCount = 0
+	unboundedPre := updater.PrePatchSnapshot{
+		PlanID:          "plan-unbounded",
+		PackageVersions: pre.PackageVersions,
+	}
+	if err := guard.Rollback(context.Background(), unboundedPre); err == nil {
+		t.Fatal("expected fail-closed error when post-patch SBOM unavailable and neither TargetPackages nor cached archives exist")
+	}
+	if runCount != 0 {
+		t.Fatalf("fail-closed rollback MUST NOT invoke package manager, got %d calls", runCount)
 	}
 }

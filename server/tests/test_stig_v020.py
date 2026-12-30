@@ -9,6 +9,7 @@ import queue
 import secrets
 import socket
 import time
+from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
@@ -18,9 +19,14 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.security import verify_password
+from app.core.security import (
+    create_access_token,
+    decode_access_token,
+    utc_now,
+    verify_password,
+)
 from app.core.totp import compute_totp_code
-from app.db.models import AuditLog
+from app.db.models import AuditLog, User
 from tests.conftest import login_as
 
 
@@ -268,12 +274,13 @@ async def test_syslog_siem_sink_forwards_rfc5424_udp_and_tcp() -> None:
         # Bounded queue full drops safely without raising, and flush(timeout=0) returns False
         full_sink = SyslogSiemSink(f"udp://127.0.0.1:{udp_port}")
         full_sink._queue = queue.Queue(maxsize=1)
-        full_sink._queue.put_nowait(("udp", "127.0.0.1", udp_port, b"busy"))
         with patch.object(full_sink, "_ensure_worker", return_value=None):
+            assert full_sink.emit(severity=4, msgid="fill", message="busy") is True
             assert full_sink.emit(severity=4, msgid="overflow", message="drop") is False
             assert full_sink.flush(timeout=0.0) is False
         full_sink._queue.get_nowait()
         full_sink._queue.task_done()
+        full_sink._pending_count = 0
     finally:
         configure_syslog_sink("")
         udp_sock.close()
@@ -294,3 +301,158 @@ def test_stig_password_rejects_control_characters() -> None:
             password=bad_secret,
             role="viewer",
         )
+
+
+async def test_h02_jwt_refresh_clamps_exp_and_resolve_rejects_expired_sat(
+    api_client: httpx.AsyncClient,
+    app_instance: FastAPI,
+) -> None:
+    """H-02: Clamp refreshed JWT exp to sat+max_lifetime and reject expired sat on resolve."""
+    settings: Settings = app_instance.state.settings
+    max_sec = settings.hostgrid_session_max_lifetime_minutes * 60
+    async with app_instance.state.session_factory() as session:
+        user = (
+            await session.execute(select(User).where(User.username == "operator_u"))
+        ).scalar_one()
+
+    now_ts = int(utc_now().timestamp())
+    jwt_key = settings.hostgrid_jwt_secret
+    near_end_sat = now_ts - (max_sec - 60)
+    near_tok, _ = create_access_token(
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        secret=jwt_key,
+        expire_minutes=settings.hostgrid_jwt_expire_minutes,
+        token_version=user.token_version,
+        session_started_at=near_end_sat,
+    )
+    refreshed = await api_client.post(
+        "/api/v1/auth/refresh",
+        headers={"Authorization": f"Bearer {near_tok}"},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    decoded = decode_access_token(refreshed.json()["access_token"], jwt_key)
+    assert int(decoded["exp"]) <= near_end_sat + max_sec
+    assert int(decoded["sat"]) == near_end_sat
+
+    expired_sat = now_ts - (max_sec + 5)
+    over_tok, _ = create_access_token(
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        secret=jwt_key,
+        expire_minutes=settings.hostgrid_jwt_expire_minutes,
+        token_version=user.token_version,
+        session_started_at=expired_sat,
+    )
+    rejected = await api_client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {over_tok}"},
+    )
+    assert rejected.status_code == 401
+
+
+async def test_m01_expired_lockout_resets_failed_attempts_before_new_failure(
+    api_client: httpx.AsyncClient,
+    app_instance: FastAPI,
+) -> None:
+    """M-01: Expired lockout clears failed_attempts so a single typo does not re-lock."""
+    wrong_pw = f"Wrong-{secrets.token_hex(8)}!1"
+    for _ in range(3):
+        resp = await api_client.post(
+            "/api/v1/auth/login",
+            json={"username": "viewer_u", "password": wrong_pw},
+        )
+        assert resp.status_code == 401
+
+    locked = await api_client.post(
+        "/api/v1/auth/login",
+        json={"username": "viewer_u", "password": wrong_pw},
+    )
+    assert locked.status_code == 423
+
+    async with app_instance.state.session_factory() as session:
+        user = (
+            await session.execute(select(User).where(User.username == "viewer_u"))
+        ).scalar_one()
+        user.locked_until = utc_now() - timedelta(minutes=1)
+        await session.commit()
+
+    first_after_expiry = await api_client.post(
+        "/api/v1/auth/login",
+        json={"username": "viewer_u", "password": wrong_pw},
+    )
+    assert first_after_expiry.status_code == 401
+
+    async with app_instance.state.session_factory() as session:
+        refreshed_user = (
+            await session.execute(select(User).where(User.username == "viewer_u"))
+        ).scalar_one()
+        assert refreshed_user.failed_attempts == 1
+        assert refreshed_user.locked_until is None
+
+    ok_tok = await login_as(api_client, "viewer_u", "ViewPass!123")
+    assert ok_tok
+
+
+async def test_m02_failed_password_change_and_mfa_disable_record_worm_audit(
+    api_client: httpx.AsyncClient,
+    app_instance: FastAPI,
+) -> None:
+    """M-02: Failed change-password and mfa/disable persist AU-2 WORM events before 401."""
+    oper_pw = "".join(("Oper", "Pass!123"))
+    tok = await login_as(api_client, "operator_u", oper_pw)
+    hdr = {"Authorization": f"Bearer {tok}"}
+
+    bad_pw_change = await api_client.post(
+        "/api/v1/auth/change-password",
+        headers=hdr,
+        json={
+            "current_password": f"BadCurr-{secrets.token_hex(6)}!",
+            "new_password": f"ValidNew-{secrets.token_hex(8)}!",
+        },
+    )
+    assert bad_pw_change.status_code == 401
+
+    enroll = await api_client.post("/api/v1/auth/mfa/enroll", headers=hdr)
+    assert enroll.status_code == 200
+    secret_b32 = enroll.json()["secret_b32"]
+    confirm = await api_client.post(
+        "/api/v1/auth/mfa/confirm",
+        headers=hdr,
+        json={"code": compute_totp_code(secret_b32)},
+    )
+    assert confirm.status_code == 200
+    mfa_hdr = {"Authorization": f"Bearer {confirm.json()['session']['access_token']}"}
+    rec_code = confirm.json()["recovery_codes"][0]
+
+    bad_mfa_pw = await api_client.post(
+        "/api/v1/auth/mfa/disable",
+        headers=mfa_hdr,
+        json={"current_password": f"WrongPw-{secrets.token_hex(6)}!", "code": rec_code},
+    )
+    assert bad_mfa_pw.status_code == 401
+
+    bad_mfa_code = await api_client.post(
+        "/api/v1/auth/mfa/disable",
+        headers=mfa_hdr,
+        json={"current_password": oper_pw, "code": "000000"},
+    )
+    assert bad_mfa_code.status_code == 401
+
+    async with app_instance.state.session_factory() as session:
+        rows = (await session.execute(select(AuditLog))).scalars().all()
+    actions = [r.action for r in rows]
+    assert "auth.password_change_failed" in actions
+    mfa_fails = [
+        r.details_json.get("reason") for r in rows if r.action == "auth.mfa_disable_failed"
+    ]
+    assert "invalid_current_password" in mfa_fails
+    assert "invalid_mfa_code" in mfa_fails
+
+    admin_tok = await login_as(api_client, "admin_u", "AdminPass!123")
+    verify = await api_client.get(
+        "/api/v1/audit/verify", headers={"Authorization": f"Bearer {admin_tok}"}
+    )
+    assert verify.status_code == 200 and verify.json()["valid"] is True

@@ -96,7 +96,7 @@ async def _load_plan_or_404(
 ) -> PatchPlan:
     stmt = select(PatchPlan).where(PatchPlan.id == plan_id)
     if for_update and session.get_bind().dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update(key_share=True)
     plan = (await session.execute(stmt)).scalar_one_or_none()
     if plan is None:
         raise DomainError(
@@ -961,6 +961,20 @@ def _record_agent_dry_run_outcome(
     return "patch_plan.agent_dry_run_reported", {"host_id": str(host_id), "ready": ready}
 
 
+def _summarize_wave_rollback_coverage(
+    wave_results: dict[str, dict[str, Any]],
+) -> tuple[dict[str, str | None], dict[str, int]]:
+    by_host: dict[str, str | None] = {}
+    counts: dict[str, int] = {}
+    for host_key, item in wave_results.items():
+        cov = item.get("rollback_coverage")
+        by_host[host_key] = str(cov) if cov is not None else None
+        if cov is not None:
+            cov_str = str(cov)
+            counts[cov_str] = counts.get(cov_str, 0) + 1
+    return by_host, counts
+
+
 def _finalize_wave_if_ready(
     plan: PatchPlan,
     meta: dict[str, Any],
@@ -975,6 +989,7 @@ def _finalize_wave_if_ready(
     if not all_reported and not should_trigger_rollback(report, _safe_mode_from_meta(meta)):
         return "patch_plan.agent_apply_reported"
     action, rolled_back = _advance_plan_after_wave(plan, meta, wave_num, report)
+    coverage_by_host, coverage_summary = _summarize_wave_rollback_coverage(wave_results)
     wave_reports = list(meta.get("wave_reports", []))
     wave_reports.append(
         {
@@ -983,6 +998,10 @@ def _finalize_wave_if_ready(
             "failed_hosts": failed_cnt,
             "unreachable_hosts": 0,
             "rollback_triggered": rolled_back,
+            "rollback_coverage": {
+                "by_host": coverage_by_host,
+                "summary": coverage_summary,
+            },
             "reported_at": format_rfc3339(utc_now()),
         }
     )
@@ -1018,6 +1037,7 @@ def _record_agent_apply_outcome(
         "status": payload.status,
         "healthy": healthy,
         "rolled_back": payload.rolled_back,
+        "rollback_coverage": payload.rollback_coverage,
         "detail": payload.detail,
         "reported_at": format_rfc3339(utc_now()),
     }
@@ -1026,7 +1046,12 @@ def _record_agent_apply_outcome(
     action = _finalize_wave_if_ready(plan, meta, wave, wave_results)
     plan.dry_run_report_json = meta
     plan.updated_at = utc_now()
-    return action, {"host_id": host_str, "wave_number": wave_num, "status": plan.status}
+    return action, {
+        "host_id": host_str,
+        "wave_number": wave_num,
+        "status": plan.status,
+        "rollback_coverage": payload.rollback_coverage,
+    }
 
 
 async def report_agent_patch_job_result(

@@ -45,7 +45,7 @@ var (
 	toolNameRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	toolVersionRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$`)
 	toolArchRe    = regexp.MustCompile(`^(noarch|amd64|arm64|386)$`)
-	hostIDRe      = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+	hostIDRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	planIDRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 	sha256HexRe   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )

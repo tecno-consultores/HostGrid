@@ -225,3 +225,161 @@ func TestHasUnsignedRepoDirectiveIgnoresDisabledStanzasInIniAndDeb822(t *testing
 		t.Fatal("expected first unsigned INI stanza followed by another section header to be detected")
 	}
 }
+
+func TestCollectServicesSysVinitSkipsControlAndBackupScriptsWithoutExecuting(t *testing.T) {
+	root := t.TempDir()
+	initDir := filepath.Join(root, "etc/init.d")
+	markerDir := filepath.Join(root, "markers")
+	if err := os.MkdirAll(initDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(markerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(initDir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sentinelScripts := []string{
+		"halt",
+		"reboot",
+		"rc",
+		"rcS",
+		"single",
+		"sendsigs",
+		"killprocs",
+		"umountfs",
+		"umountnfs.sh",
+		"umountroot",
+		"functions",
+		"skeleton",
+		"bootlogs",
+		"bootmisc.sh",
+		"checkfs.sh",
+		"checkroot.sh",
+		"mountall.sh",
+		"mountkernfs.sh",
+		"rc.local",
+		"README",
+		".hidden-svc",
+		"bad!svc",
+		"sshd.dpkg-old",
+		"sshd.dpkg-dist",
+		"sshd.rpmsave",
+		"sshd.rpmnew",
+	}
+	for _, name := range sentinelScripts {
+		markerPath := filepath.Join(markerDir, name+".executed")
+		script := "#!/bin/sh\necho executed > '" + markerPath + "'\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(initDir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(initDir, "sshd"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	svcs := collectors.CollectServices(context.Background(), probe.Env{RootDir: root}, "sysvinit")
+	if len(svcs) != 1 || svcs[0].Name != "sshd" || svcs[0].State != "running" {
+		t.Fatalf("expected ONLY sshd running, got %+v", svcs)
+	}
+	markers, err := os.ReadDir(markerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(markers) != 0 {
+		t.Fatalf("ignored SysVinit control/backup scripts MUST NEVER be executed, found markers: %+v", markers)
+	}
+}
+
+func TestCollectReposStanzaAwareIniDeb822SignedByAndGpgCheckOff(t *testing.T) {
+	writeFile := func(base, rel, content string) {
+		t.Helper()
+		full := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Stanza-aware INI .repo URL extraction ignores disabled stanzas, comments, and unreadable files.
+	iniRoot := t.TempDir()
+	writeFile(iniRoot, "etc/pki/rpm-gpg/RPM-GPG-KEY-test", "key")
+	writeFile(iniRoot, "etc/yum.repos.d/mixed.repo",
+		"# comment\n; semicolon comment\nmalformed_line_without_equals\n\n"+
+			"[disabled-before]\nenabled=0\nbaseurl=https://disabled-before.invalid/el9\n\n"+
+			"[disabled-after]\nbaseurl=https://disabled-after.invalid/el9\nmirrorlist=https://disabled-mirror.invalid/el9\nenabled=false\n\n"+
+			"[active-main]\nbaseurl=https://active-base.internal/el9\nmirrorlist=https://active-mirror.internal/el9\nmetalink=https://active-metalink.internal/el9\ngpgcheck=1\nbaseurl=\n")
+	unreadableRepo := filepath.Join(iniRoot, "etc/yum.repos.d/unreadable.repo")
+	writeFile(iniRoot, "etc/yum.repos.d/unreadable.repo", "[r]\nbaseurl=https://unreadable.invalid/\n")
+	if err := os.Chmod(unreadableRepo, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableRepo, 0o600) })
+
+	repos := collectors.CollectRepos(probe.Env{RootDir: iniRoot})
+	if len(repos.ConfiguredSources) != 3 {
+		t.Fatalf("expected exactly 3 active INI URLs (disabled stanzas excluded), got %+v", repos.ConfiguredSources)
+	}
+	if repos.GPGVerified == nil || !*repos.GPGVerified {
+		t.Fatalf("expected GPGVerified=true, got %+v", repos.GPGVerified)
+	}
+
+	// 2. Global dnf.conf with gpgcheck=off and repo_gpgcheck=off MUST be detected as unsigned.
+	for _, directive := range []string{"gpgcheck=off", "repo_gpgcheck = OFF"} {
+		offRoot := t.TempDir()
+		writeFile(offRoot, "etc/pki/rpm-gpg/RPM-GPG-KEY-test", "key")
+		writeFile(offRoot, "etc/yum.repos.d/base.repo", "[base]\nbaseurl=https://mirror.internal/el9\ngpgcheck=1\n")
+		writeFile(offRoot, "etc/dnf/dnf.conf", "[main]\n"+directive+"\n")
+		if !collectors.HasUnsignedRepoDirective(offRoot) {
+			t.Fatalf("expected %q in dnf.conf to be detected as unsigned", directive)
+		}
+		got := collectors.CollectRepos(probe.Env{RootDir: offRoot})
+		if got.GPGVerified == nil || *got.GPGVerified {
+			t.Fatalf("expected GPGVerified=false for %q, got %+v", directive, got.GPGVerified)
+		}
+	}
+
+	// 3. DEB822 Signed-By: only counts as a trusted keyring when in an ENABLED stanza.
+	// Missing sources.list.d directory returns false.
+	if collectors.HasTrustedKeyring(t.TempDir()) {
+		t.Fatal("expected HasTrustedKeyring=false for empty root without sources.list.d")
+	}
+
+	disabledSignedRoot := t.TempDir()
+	writeFile(disabledSignedRoot, "etc/apt/sources.list.d/only-disabled-signed.sources",
+		"# comment\nmalformed-line\nTypes: deb\nURIs: https://disabled.internal/ubuntu\nSuites: noble\nComponents: main\nSigned-By: /usr/share/keyrings/disabled.gpg\nEnabled:\n no\n\n"+
+			"Types: deb\nURIs: https://unsigned-active.internal/ubuntu\nSuites: noble\nComponents: main\n")
+	unreadableSources := filepath.Join(disabledSignedRoot, "etc/apt/sources.list.d/unreadable.sources")
+	writeFile(disabledSignedRoot, "etc/apt/sources.list.d/unreadable.sources", "Signed-By: /key.gpg\n")
+	if err := os.Chmod(unreadableSources, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableSources, 0o600) })
+
+	if collectors.HasTrustedKeyring(disabledSignedRoot) {
+		t.Fatal("expected Signed-By inside Enabled: no stanza NOT to count as a trusted keyring")
+	}
+	debDisabledRepos := collectors.CollectRepos(probe.Env{RootDir: disabledSignedRoot})
+	if debDisabledRepos.GPGVerified == nil || *debDisabledRepos.GPGVerified {
+		t.Fatalf("expected GPGVerified=false when Signed-By is only in disabled stanza, got %+v", debDisabledRepos.GPGVerified)
+	}
+
+	// Active stanza with folded inline Signed-By block (no trailing newline) MUST count as trusted keyring.
+	foldedSignedRoot := t.TempDir()
+	writeFile(foldedSignedRoot, "etc/apt/sources.list.d/folded.sources",
+		"Types: deb\nURIs: https://signed.internal/ubuntu\nSuites: noble\nComponents: main\nEnabled: yes\nSigned-By:\n .\n -----BEGIN PGP PUBLIC KEY BLOCK-----")
+	if !collectors.HasTrustedKeyring(foldedSignedRoot) {
+		t.Fatal("expected active stanza with folded Signed-By block to satisfy HasTrustedKeyring")
+	}
+
+	// Active stanza with single-line Signed-By and trailing newline MUST count as trusted keyring.
+	inlineSignedRoot := t.TempDir()
+	writeFile(inlineSignedRoot, "etc/apt/sources.list.d/inline.sources",
+		"Types: deb\nURIs: https://signed.internal/ubuntu\nSuites: noble\nComponents: main\nSigned-By: /usr/share/keyrings/ubuntu.gpg\n")
+	if !collectors.HasTrustedKeyring(inlineSignedRoot) {
+		t.Fatal("expected active stanza with single-line Signed-By to satisfy HasTrustedKeyring")
+	}
+}

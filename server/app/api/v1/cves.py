@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Response, status
 
 from app.api.deps import AppSettings, DbSession, UserActor
+from app.schemas.common import sanitize_query_required
 from app.schemas.host import (
     CveFeedImportRequest,
     CveFeedImportResponse,
@@ -35,7 +36,9 @@ async def search_cves(
     q: Annotated[str, Query(max_length=128)] = "",
 ) -> CveSearchResponse:
     """Global reverse search by CVE ID or package name across fleet."""
-    return await search_cves_across_fleet(session, actor=actor, query=q)
+    return await search_cves_across_fleet(
+        session, actor=actor, query=sanitize_query_required(q)
+    )
 
 
 @router.post("/sync-feed", response_model=CveSyncResponse)

@@ -12,7 +12,7 @@ SYSLOG_COMPOSE_FILE="$ROOT_DIR/deploy/docker-compose.syslog.yml"
 PROJECT_NAME="hostgrid-e2e-$$"
 SYSLOG_CONTAINER="${PROJECT_NAME}-syslog"
 SYSLOG_HOST_PORT=$((25140 + ($$ % 10000)))
-ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab}"
+ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e}"
 PY_IMAGE="${PY_IMAGE:-python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}"
 
 # Keep ephemeral E2E workspace strictly under /tmp for Zero-Footprint on the source repo.
@@ -49,7 +49,7 @@ if [ ! -x "$AGENT_BIN" ]; then
 fi
 
 PKI_DIR="$TMP_DIR/pki"
-docker run --rm --restart=no --init --network none --security-opt=no-new-privileges:true \
+docker run --rm --restart=no --init --network none --cap-drop=ALL --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -v "$ROOT_DIR:$ROOT_DIR" \
@@ -63,7 +63,7 @@ HOSTGRID_E2E_APP_DB_PASSWORD=$(rand_hex 32)
 HOSTGRID_E2E_JWT_SECRET=$(rand_hex 32)
 HOSTGRID_E2E_AUDIT_HMAC_KEY=$(rand_hex 32)
 HOSTGRID_E2E_ADMIN_PASSWORD=$(rand_hex 24)
-HOSTGRID_E2E_VAULT_KEYRING_JSON=$(docker run --rm --restart=no --network none --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" "$PY_IMAGE" python3 -c 'import base64, json, secrets; print(json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")}))')
+HOSTGRID_E2E_VAULT_KEYRING_JSON=$(docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" "$PY_IMAGE" python3 -c 'import base64, json, secrets; print(json.dumps({"k1": base64.b64encode(secrets.token_bytes(32)).decode("ascii")}))')
 HOSTGRID_E2E_ED25519_PUB_B64=$(cat "$PKI_DIR/ed25519/bundle-signing.pub.b64")
 HOSTGRID_E2E_ED25519_PRIV_B64=$(cat "$PKI_DIR/ed25519/bundle-signing.priv.b64")
 export HOSTGRID_E2E_PG_PASSWORD HOSTGRID_E2E_APP_DB_PASSWORD HOSTGRID_E2E_JWT_SECRET HOSTGRID_E2E_AUDIT_HMAC_KEY HOSTGRID_E2E_ADMIN_PASSWORD
@@ -97,7 +97,7 @@ fi
 EOF
 chmod 0755 "$LYNIS_SRC/lynis"
 
-docker run --rm --restart=no --init --network none --security-opt=no-new-privileges:true \
+docker run --rm --restart=no --init --network none --cap-drop=ALL --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -v "$ROOT_DIR:$ROOT_DIR" \
@@ -193,6 +193,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \
@@ -270,6 +271,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \
@@ -303,6 +305,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \
@@ -382,6 +385,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \
@@ -477,6 +481,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \
@@ -496,6 +501,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \
@@ -560,6 +566,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \
@@ -588,6 +595,7 @@ docker run --rm \
     --cpus=1 \
     --memory=512m \
     --pids-limit=128 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$E2E_NET" \

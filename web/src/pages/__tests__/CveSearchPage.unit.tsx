@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ import { CveSearchPage } from "../CveSearchPage";
 
 describe("CveSearchPage", () => {
   afterEach(() => {
+    vi.useRealTimers();
     setStoredToken(null);
     vi.restoreAllMocks();
   });
@@ -206,12 +207,6 @@ describe("CveSearchPage", () => {
 
     await user.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
     expect(await screen.findByText(/Trabajo asíncrono/i)).toBeInTheDocument();
-    // Exercise setInterval polling branch & error_detail display
-    const origSetInterval = window.setInterval;
-    const intervalSpy = vi.spyOn(window, "setInterval").mockImplementation((cb) => {
-      if (typeof cb === "function") cb();
-      return 1 as unknown as ReturnType<typeof window.setInterval>;
-    });
     vi.spyOn(hostGridApi, "rescanFleetCvesAsync").mockResolvedValueOnce({
       id: "job-poll-1111",
       job_type: "cve.rescan_fleet",
@@ -239,8 +234,6 @@ describe("CveSearchPage", () => {
     );
     await user.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
     expect(await screen.findByText(/Cola de jobs llena/i)).toBeInTheDocument();
-    intervalSpy.mockRestore();
-    window.setInterval = origSetInterval;
 
     // Cover remaining ApiError/non-ApiError branches, empty form guards, null EOL fields, and exposed without port list
     const searchForm = screen.getByRole("button", { name: /Buscar en flota/i }).closest("form")!;
@@ -317,5 +310,188 @@ describe("CveSearchPage", () => {
     await user.type(searchInput, "CVE-2026-9");
     await user.click(screen.getByRole("button", { name: /Buscar en flota/i }));
     expect(await screen.findByText(/▲ Expuesto/i)).toBeInTheDocument();
+  });
+
+  it("M-12/L-20: polls multi-step async job via single-flight setTimeout with fake timers, aborts on unmount, aborts superseded EOL/search requests, and refreshes EOL manually", async () => {
+    vi.useFakeTimers();
+    setStoredToken("jwt-admin-poll");
+    vi.spyOn(hostGridApi, "me").mockResolvedValue({
+      id: "u-admin",
+      username: "admin",
+      email: "admin@hostgrid.local",
+      role: "admin",
+      is_active: true,
+    });
+
+    const mkJob = (status: string, current: number) => ({
+      id: "job-multi-0001",
+      job_type: "cve.rescan_fleet",
+      status,
+      progress_current: current,
+      progress_total: 4,
+      attempts: 1,
+      max_attempts: 3,
+      result: status === "completed" ? { hosts_rescanned: 4 } : null,
+      error_detail: null,
+      created_at: "2026-12-29T18:00:00Z",
+      updated_at: "2026-12-29T18:00:01Z",
+      finished_at: status === "completed" ? "2026-12-29T18:00:09Z" : null,
+    });
+
+    vi.spyOn(hostGridApi, "rescanFleetCvesAsync").mockResolvedValueOnce(mkJob("pending", 0));
+    const getJobSpy = vi
+      .spyOn(hostGridApi, "getOpsJob")
+      .mockResolvedValueOnce(mkJob("running", 1))
+      .mockResolvedValueOnce(mkJob("running", 2))
+      .mockResolvedValueOnce(mkJob("completed", 4));
+
+    const rPoll = render(
+      <MemoryRouter>
+        <AuthProvider>
+          <CveSearchPage />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Open admin feed disclosure and trigger async rescan
+    fireEvent.click(screen.getByText(/Sincronización Offline de Feeds CVE/i));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/0\/4 servidores/i)).toBeInTheDocument();
+
+    // Step 1: pending -> running 1/4 after 3s
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(screen.getByText(/1\/4 servidores/i)).toBeInTheDocument();
+
+    // Step 2: running 1/4 -> running 2/4 after 3s (recursive setTimeout)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(screen.getByText(/2\/4 servidores/i)).toBeInTheDocument();
+
+    // Step 3: running 2/4 -> completed 4/4 after 3s, then stops polling
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(screen.getByText(/4\/4 servidores/i)).toBeInTheDocument();
+    expect(getJobSpy).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_000);
+    });
+    expect(getJobSpy).toHaveBeenCalledTimes(3);
+
+    // Poll error (ApiError & generic Error) surfaces alert
+    vi.spyOn(hostGridApi, "rescanFleetCvesAsync")
+      .mockResolvedValueOnce({ ...mkJob("pending", 0), id: "job-err-1" })
+      .mockResolvedValueOnce({ ...mkJob("pending", 0), id: "job-err-2" })
+      .mockResolvedValueOnce({ ...mkJob("running", 1), id: "job-abort-3" });
+    getJobSpy
+      .mockRejectedValueOnce(new ApiError(503, "Poll API 503"))
+      .mockRejectedValueOnce(new Error("poll net err"));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(screen.getByText(/Poll API 503/i)).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(
+      screen.getByText(/Error consultando estado del trabajo en 2º plano/i)
+    ).toBeInTheDocument();
+
+    // Superseded listEolCatalog & manual refresh button + superseded searchCves abort cleanly
+    const eolSignals: AbortSignal[] = [];
+    const eolSpy = vi.spyOn(hostGridApi, "listEolCatalog").mockImplementation((_f, _l, _o, sig) => {
+      if (sig) eolSignals.push(sig);
+      if (eolSignals.length === 1) {
+        return new Promise((_res, rej) => {
+          sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+        });
+      }
+      return Promise.resolve({ items: [], total: 0, limit: 25, offset: 0 });
+    });
+
+    const eolDetails = screen
+      .getByText(/Catálogo EOL Offline de Distribuciones Linux/i)
+      .closest("details") as HTMLDetailsElement;
+    eolDetails.open = true;
+    fireEvent(eolDetails, new Event("toggle"));
+    expect(eolSignals).toHaveLength(1);
+
+    // Filter change supersedes and aborts the first in-flight EOL request
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText(/Filtrar por familia/i), {
+        target: { value: "debian" },
+      });
+      await Promise.resolve();
+    });
+    expect(eolSignals[0]?.aborted).toBe(true);
+
+    // Manual refresh button triggers fresh EOL fetch
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Actualizar catálogo EOL/i }));
+      await Promise.resolve();
+    });
+    expect(eolSpy).toHaveBeenCalledTimes(3);
+
+    // Superseded searchCves aborts first request
+    const searchSignals: AbortSignal[] = [];
+    vi.spyOn(hostGridApi, "searchCves").mockImplementation((_q, sig) => {
+      if (sig) searchSignals.push(sig);
+      if (searchSignals.length === 1) {
+        return new Promise((_res, rej) => {
+          sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+        });
+      }
+      return Promise.resolve({ query: "curl", total: 0, items: [] });
+    });
+    const searchIn = screen.getByPlaceholderText(/CVE-2024-6387/i);
+    fireEvent.change(searchIn, { target: { value: "openssl" } });
+    fireEvent.submit(searchIn.closest("form")!);
+    fireEvent.change(searchIn, { target: { value: "curl" } });
+    await act(async () => {
+      fireEvent.submit(searchIn.closest("form")!);
+      await Promise.resolve();
+    });
+    expect(searchSignals[0]?.aborted).toBe(true);
+
+    // In-flight poll + manual refresh job abort on unmount
+    let pollAbortSig: AbortSignal | undefined;
+    getJobSpy.mockImplementation((_id, sig) => {
+      pollAbortSig = sig;
+      return new Promise((_res, rej) => {
+        sig?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Re-escanear en 2º plano/i }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(pollAbortSig).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: /Refrescar estado/i }));
+    rPoll.unmount();
+    expect(pollAbortSig?.aborted).toBe(true);
   });
 });

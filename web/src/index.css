@@ -10,7 +10,6 @@
   --hg-text-primary: #f8fafc;
   --hg-text-secondary: #cbd5e1;
   --hg-text-muted: #94a3b8;
-  --hg-accent-light: #0284c7;
   --hg-accent-dark: #38bdf8;
   --hg-accent: var(--hg-accent-dark);
   --hg-scrollbar-track: #0f172a;
@@ -22,10 +21,13 @@
   scroll-padding-top: 6.5rem;
 }
 
-@supports (color: light-dark(white, black)) {
-  :root {
-    --hg-accent: light-dark(var(--hg-accent-light), var(--hg-accent-dark));
-  }
+:focus-visible {
+  outline: 2px solid var(--hg-accent);
+  outline-offset: 2px;
+}
+
+fieldset {
+  min-inline-size: 0;
 }
 
 @supports not (scrollbar-color: auto) {

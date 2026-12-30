@@ -57,7 +57,7 @@ extract_graph_in_dir() {
   local log_file=""
   log_file="$(mktemp /tmp/graphify_ast.XXXXXX)"
   trap 'rm -f "${log_file}"' RETURN
-  if ! docker run --rm --restart=no --network none \
+  if ! docker run --rm --restart=no --network none --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \
@@ -70,7 +70,7 @@ extract_graph_in_dir() {
     cat "${log_file}" >&2
     return 1
   fi
-  docker run --rm --restart=no --network none \
+  docker run --rm --restart=no --network none --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     -e HOME=/tmp \

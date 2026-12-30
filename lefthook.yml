@@ -34,7 +34,7 @@ pre-commit:
 
     docs-invariants:
       glob: "{*.md,docs/**/*.md,.agents/**}"
-      run: bash -c '[ ! -f .agents/scripts/verify_docs_invariants.py ] && exit 0; docker run --rm --restart=no --network none --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -v "$(pwd):/app:ro" -w /app sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d python3 .agents/scripts/verify_docs_invariants.py'
+      run: bash -c '[ ! -f .agents/scripts/verify_docs_invariants.py ] && exit 0; docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -v "$(pwd):/app:ro" -w /app sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d python3 .agents/scripts/verify_docs_invariants.py'
 
 commit-msg:
   commands:
@@ -47,7 +47,7 @@ pre-push:
   commands:
     workflows-lint:
       glob: "{.github/workflows/*.yml,.github/workflows/*.yaml,.agents/scripts/lint_workflows.py}"
-      run: docker run --rm --restart=no --network none --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -v "$(pwd):/app:ro" -w /app sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d python3 .agents/scripts/lint_workflows.py --workspace /app
+      run: docker run --rm --restart=no --network none --cap-drop=ALL --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -v "$(pwd):/app:ro" -w /app sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d python3 .agents/scripts/lint_workflows.py --workspace /app
 
     shell-bats:
       run: make test-bats

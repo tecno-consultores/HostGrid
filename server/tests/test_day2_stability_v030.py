@@ -6,12 +6,19 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import ipaddress
+import os
 import secrets
+import signal
 import socket
 import ssl
+import subprocess
+import sys
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -32,9 +39,11 @@ from app.core.syslog_sink import (
     flush_syslog_sink,
     get_syslog_dropped_count,
 )
+from app.db.base import create_engine_and_sessionmaker
 from app.db.models import (
     AlertDelivery,
     AlertWebhook,
+    AuditLog,
     BackgroundJob,
     Finding,
     Host,
@@ -47,6 +56,7 @@ from app.db.models import (
     User,
     WebhookOutbox,
 )
+from app.db.schema import init_schema
 from app.services.alerts_service import (
     _post_signed_payload,
     dispatch_alert_event,
@@ -55,11 +65,15 @@ from app.services.alerts_service import (
 )
 from app.services.jobs_service import (
     JOB_TYPE_RETENTION_PRUNE,
+    _build_worker_id,
+    _claim_next_job,
+    _select_claimable_job,
     enqueue_background_job,
     ensure_scheduled_retention_job,
     run_worker_loop,
     run_worker_tick,
 )
+from app.services.ops_service import collect_db_metrics_gauges
 from app.services.worm import append_audit_log
 from tests.conftest import login_as
 
@@ -141,7 +155,7 @@ def test_syslog_tls13_rfc5425_and_queue_drop_counter(tmp_path: Path) -> None:
         full_sink.configure("udp://127.0.0.1:9")
         full_sink._queue = full_sink._queue.__class__(maxsize=1)  # noqa: SLF001
         full_sink._worker = threading.Thread(target=lambda: None)  # noqa: SLF001
-        full_sink._queue.put_nowait(("udp", "127.0.0.1", 9, b"busy"))  # noqa: SLF001
+        full_sink._queue.put_nowait(("udp", "127.0.0.1", 9, "", b"busy"))  # noqa: SLF001
         full_sink._ensure_worker = lambda: None  # type: ignore[method-assign]  # noqa: SLF001
         assert full_sink.emit(severity=4, msgid="drop.test", message="overflow") is False
         assert full_sink.dropped_total == 1
@@ -695,11 +709,13 @@ async def test_standalone_worker_entrypoint_wires_lifecycle(
         settings: Settings,
         stop_event: asyncio.Event,
         metrics: object = None,
+        mode: str = "embedded",
     ) -> None:
         from app.core.observability import MetricsRegistry
 
         assert settings.hostgrid_env == "testing"
         assert isinstance(metrics, MetricsRegistry)
+        assert mode == "standalone"
         called.append("ran")
         stop_event.set()
 
@@ -834,3 +850,401 @@ async def test_lifespan_embedded_worker_batched_rescan_and_error_branches(
         )
         is False
     )
+
+
+def _start_single_tls_syslog_server(
+    cert_path: Path,
+    key_path: Path,
+    received: list[bytes],
+    gate: threading.Event,
+) -> tuple[int, threading.Thread]:
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(1)
+    srv_sock.settimeout(5.0)
+    port = int(srv_sock.getsockname()[1])
+
+    def _accept() -> None:
+        try:
+            gate.wait(timeout=3.0)
+            conn, _ = srv_sock.accept()
+            with conn, server_ctx.wrap_socket(conn, server_side=True) as tls_conn:
+                received.append(tls_conn.recv(4096))
+        finally:
+            srv_sock.close()
+
+    thread = threading.Thread(target=_accept, daemon=True)
+    thread.start()
+    return port, thread
+
+
+def test_h08_l04_syslog_utf8_boundary_ca_snapshot_port_guard_and_worker_resilience(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-08/L-04: Safe UTF-8 truncation, port validation, ca_cert snapshot & worker resilience."""
+    sink = SyslogSiemSink()
+    for bad_url in ("udp://127.0.0.1:0", "tcp://127.0.0.1:99999", "tls://127.0.0.1:notaport"):
+        with pytest.raises(ValueError, match="HOSTGRID_SYSLOG_SIEM_URL"):
+            sink.configure(bad_url)
+    sink.configure("udp://127.0.0.1")
+    assert sink.enabled is True
+
+    # 4095-byte ASCII prefix + 4-byte UTF-8 emoji must truncate on codepoint boundary <= 4096B
+    prefix_probe = sink.format_rfc5424(severity=5, msgid="utf8.cut", message="x")
+    pad_len = 4095 - (len(prefix_probe) - 1)
+    raw_bytes = sink.format_rfc5424(
+        severity=5,
+        msgid="utf8.cut",
+        message=("a" * pad_len) + "\U0001f525tail",
+    )
+    assert len(raw_bytes) <= 4096
+    decoded = raw_bytes.decode("utf-8")
+    assert decoded.endswith("a")
+
+    # Queued ca_cert snapshot survives immediate configure("") before TLS delivery completes
+    cert_path, key_path = _generate_localhost_tls_pair(tmp_path)
+    received: list[bytes] = []
+    gate = threading.Event()
+    port, server_thread = _start_single_tls_syslog_server(cert_path, key_path, received, gate)
+    tls_sink = SyslogSiemSink(f"tls://127.0.0.1:{port}", ca_cert=str(cert_path))
+    assert tls_sink.emit(severity=5, msgid="ca.snap", message="survives-clear") is True
+    tls_sink.configure("")
+    gate.set()
+    assert tls_sink.flush(timeout=3.0) is True
+    server_thread.join(timeout=3.0)
+    assert received and b"survives-clear" in received[0]
+
+    # Non-OSError in _transmit returns False, and unexpected RuntimeError never kills worker loop
+    def _empty_addrinfo(*_args: object, **_kwargs: object) -> list[object]:
+        return []
+
+    monkeypatch.setattr("app.core.syslog_sink.socket.getaddrinfo", _empty_addrinfo)
+    assert sink._transmit("udp", "127.0.0.1", 514, b"payload") is False
+
+    seen: list[bytes] = []
+    resilient = SyslogSiemSink("udp://127.0.0.1:514")
+
+    def _flaky_transmit(
+        _scheme: str, _host: str, _port: int, payload: bytes, ca_cert: str = ""
+    ) -> bool:
+        del ca_cert
+        if b"boom-first" in payload:
+            raise RuntimeError("unexpected worker fault")
+        seen.append(payload)
+        return True
+
+    monkeypatch.setattr(resilient, "_transmit", _flaky_transmit)
+    assert resilient.emit(severity=4, msgid="m1", message="boom-first") is True
+    assert resilient.emit(severity=4, msgid="m2", message="second-still-delivered") is True
+    assert resilient.flush(timeout=3.0) is True
+    assert len(seen) == 1 and b"second-still-delivered" in seen[0]
+
+
+async def test_h03_m05_stale_job_reclaim_exhausted_fail_worker_id_and_startup_resilience(
+    app_instance: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-03/M-05: Stale running job reclaim, exhausted fail, PID/mode ID & startup DB resilience."""
+    pid_str = str(os.getpid())
+    assert f"-{pid_str}-standalone" in _build_worker_id("standalone")
+    assert f"-{pid_str}-embedded" in _build_worker_id("embedded")
+
+    now = utc_now()
+    stale_at = now - timedelta(seconds=1000)
+    async with app_instance.state.session_factory() as session:
+        exhausted = BackgroundJob(
+            job_type=JOB_TYPE_RETENTION_PRUNE,
+            status="running",
+            payload_json={"actor_username": "stale-test"},
+            attempts=3,
+            max_attempts=3,
+            run_after=stale_at,
+            locked_by="dead-worker-1",
+            locked_at=stale_at,
+        )
+        reclaimable = BackgroundJob(
+            job_type=JOB_TYPE_RETENTION_PRUNE,
+            status="running",
+            payload_json={"actor_username": "stale-test"},
+            attempts=1,
+            max_attempts=3,
+            run_after=stale_at + timedelta(seconds=1),
+            locked_by="dead-worker-2",
+            locked_at=stale_at,
+        )
+        fresh = BackgroundJob(
+            job_type=JOB_TYPE_RETENTION_PRUNE,
+            status="running",
+            payload_json={"actor_username": "live-test"},
+            attempts=1,
+            max_attempts=3,
+            run_after=now,
+            locked_by="live-worker",
+            locked_at=now,
+        )
+        session.add_all([exhausted, reclaimable, fresh])
+        await session.commit()
+        ex_id, rec_id, fresh_id = exhausted.id, reclaimable.id, fresh.id
+
+    async with app_instance.state.session_factory() as session:
+        claimed = await _claim_next_job(session, worker_id=_build_worker_id("standalone"))
+        assert claimed is not None and claimed.id == rec_id
+        assert claimed.attempts == 2
+        assert claimed.locked_by is not None and pid_str in claimed.locked_by
+
+        ex_row = (
+            await session.execute(select(BackgroundJob).where(BackgroundJob.id == ex_id))
+        ).scalar_one()
+        assert ex_row.status == "failed"
+        assert ex_row.error_detail == "Worker lease expired"
+        assert ex_row.finished_at is not None
+        assert ex_row.locked_by is None and ex_row.locked_at is None
+
+        fresh_row = (
+            await session.execute(select(BackgroundJob).where(BackgroundJob.id == fresh_id))
+        ).scalar_one()
+        assert fresh_row.status == "running" and fresh_row.locked_by == "live-worker"
+
+    # Cover PostgreSQL dialect branch in _select_claimable_job for 100% unit diff coverage
+    pg_session = AsyncMock()
+    pg_session.get_bind = MagicMock(
+        return_value=SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    )
+    pg_result = MagicMock()
+    pg_result.scalar_one_or_none = MagicMock(return_value=None)
+    pg_session.execute = AsyncMock(return_value=pg_result)
+    assert await _select_claimable_job(pg_session, now=utc_now()) is None
+
+    # M-05: Transient DB failure during initial ensure_scheduled_retention_job logs and continues
+    tick_calls: list[str] = []
+    stop_event = asyncio.Event()
+
+    async def _fail_initial(*_args: object, **_kwargs: object) -> bool:
+        raise RuntimeError("transient startup db unavailable")
+
+    async def _fake_tick(*_args: object, **kwargs: object) -> tuple[int, bool]:
+        tick_calls.append(str(kwargs.get("worker_id", "")))
+        stop_event.set()
+        return 0, False
+
+    monkeypatch.setattr("app.services.jobs_service.ensure_scheduled_retention_job", _fail_initial)
+    monkeypatch.setattr("app.services.jobs_service.run_worker_tick", _fake_tick)
+    await run_worker_loop(
+        app_instance.state.session_factory,
+        settings=app_instance.state.settings,
+        stop_event=stop_event,
+        mode="standalone",
+    )
+    assert len(tick_calls) == 1 and f"-{pid_str}-standalone" in tick_calls[0]
+
+
+async def test_m03_l06_retention_prunes_jobs_and_outbox_and_gauge_counts_in_progress(
+    api_client: httpx.AsyncClient,
+    app_instance: FastAPI,
+) -> None:
+    """M-03/L-06: Prune terminal old BackgroundJob/WebhookOutbox and count in_progress gauge."""
+    admin_tok = await login_as(api_client, "admin_u", "AdminPass!123")
+    admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+    now = utc_now()
+    old_ts = now - timedelta(days=120)
+
+    async with app_instance.state.session_factory() as session:
+        admin_user = (
+            await session.execute(select(User).where(User.username == "admin_u"))
+        ).scalar_one()
+        wh = AlertWebhook(
+            name="Prune Outbox Hook",
+            target_url="https://hooks.example.com/prune-outbox",
+            secret_encrypted=f"placeholder-enc-{secrets.token_hex(8)}",
+            events_json=["ops.test"],
+            is_active=True,
+            created_by=admin_user.id,
+        )
+        session.add(wh)
+        await session.flush()
+        session.add_all(
+            [
+                BackgroundJob(
+                    job_type=JOB_TYPE_RETENTION_PRUNE,
+                    status="completed",
+                    updated_at=old_ts,
+                    finished_at=old_ts,
+                ),
+                BackgroundJob(
+                    job_type=JOB_TYPE_RETENTION_PRUNE,
+                    status="failed",
+                    updated_at=old_ts,
+                    finished_at=old_ts,
+                ),
+                BackgroundJob(
+                    job_type=JOB_TYPE_RETENTION_PRUNE,
+                    status="pending",
+                    updated_at=old_ts,
+                ),
+                BackgroundJob(
+                    job_type=JOB_TYPE_RETENTION_PRUNE,
+                    status="completed",
+                    updated_at=now,
+                    finished_at=now,
+                ),
+                WebhookOutbox(
+                    webhook_id=wh.id,
+                    event_type="ops.test",
+                    payload_json={},
+                    status="delivered",
+                    updated_at=old_ts,
+                ),
+                WebhookOutbox(
+                    webhook_id=wh.id,
+                    event_type="ops.test",
+                    payload_json={},
+                    status="dead_letter",
+                    updated_at=old_ts,
+                ),
+                WebhookOutbox(
+                    webhook_id=wh.id,
+                    event_type="ops.test",
+                    payload_json={},
+                    status="skipped_ssrf",
+                    updated_at=old_ts,
+                ),
+                WebhookOutbox(
+                    webhook_id=wh.id,
+                    event_type="ops.test",
+                    payload_json={},
+                    status="in_progress",
+                    updated_at=old_ts,
+                ),
+                WebhookOutbox(
+                    webhook_id=wh.id,
+                    event_type="ops.test",
+                    payload_json={},
+                    status="delivered",
+                    updated_at=now,
+                ),
+            ]
+        )
+        await session.commit()
+
+        gauges = await collect_db_metrics_gauges(session)
+        assert gauges["hostgrid_webhook_outbox_pending_total"] == 1
+
+    dry = await api_client.post("/api/v1/ops/maintenance/prune?dry_run=true", headers=admin_hdr)
+    assert dry.status_code == 200
+    assert dry.json()["pruned_background_jobs"] == 2
+    assert dry.json()["pruned_webhook_outbox"] == 3
+
+    real = await api_client.post("/api/v1/ops/maintenance/prune", headers=admin_hdr)
+    assert real.status_code == 200
+    assert real.json()["pruned_background_jobs"] == 2
+    assert real.json()["pruned_webhook_outbox"] == 3
+
+    async with app_instance.state.session_factory() as session:
+        rem_jobs = list((await session.execute(select(BackgroundJob.status))).scalars().all())
+        rem_outbox = list((await session.execute(select(WebhookOutbox.status))).scalars().all())
+        latest_audit = (
+            await session.execute(
+                select(AuditLog)
+                .where(AuditLog.action == "ops.auth_artifacts_pruned")
+                .order_by(AuditLog.seq_num.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+    assert sorted(rem_jobs) == ["completed", "pending"]
+    assert sorted(rem_outbox) == ["delivered", "in_progress"]
+    assert latest_audit.details_json["pruned_background_jobs"] == 2
+    assert latest_audit.details_json["pruned_webhook_outbox"] == 3
+
+
+async def _seed_worker_sigterm_db(db_path: Path) -> None:
+    engine, factory = create_engine_and_sessionmaker(f"sqlite+aiosqlite:///{db_path}")
+    try:
+        await init_schema(engine)
+        async with factory() as session:
+            user = User(
+                username="sigterm_admin",
+                email="sigterm@example.local",
+                password_hash=f"placeholder-{secrets.token_hex(8)}",
+                role="admin",
+                is_active=True,
+            )
+            session.add(user)
+            await session.flush()
+            wh = AlertWebhook(
+                name="Localhost SSRF Trigger",
+                target_url="https://localhost/hook",
+                secret_encrypted=f"placeholder-{secrets.token_hex(8)}",
+                events_json=["ops.test"],
+                is_active=True,
+                created_by=user.id,
+            )
+            session.add(wh)
+            await session.flush()
+            session.add(
+                WebhookOutbox(
+                    webhook_id=wh.id,
+                    event_type="ops.test",
+                    payload_json={"sigterm": True},
+                    status="pending",
+                    next_attempt_at=utc_now() - timedelta(seconds=5),
+                )
+            )
+            await session.commit()
+    finally:
+        await engine.dispose()
+
+
+def _wait_for_path(target: Path, timeout_sec: float) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    waiter = threading.Event()
+    while time.monotonic() < deadline:
+        if target.exists():
+            return True
+        waiter.wait(0.05)
+    return target.exists()
+
+
+def test_m06_standalone_worker_subprocess_sigterm_clean_exit_and_cleanup(
+    tmp_path: Path,
+) -> None:
+    """M-06: Real `python -m app.worker` subprocess exits 0 on SIGTERM and cleans metrics file."""
+    db_path = tmp_path / "sigterm_worker.db"
+    mp_dir = tmp_path / "metrics_mp"
+    mp_dir.mkdir()
+    asyncio.run(_seed_worker_sigterm_db(db_path))
+
+    server_root = Path(__file__).resolve().parents[1]
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(server_root),
+        "HOSTGRID_ENV": "testing",
+        "HOSTGRID_JWT_SECRET": secrets.token_hex(32),
+        "DATABASE_URL": f"sqlite+aiosqlite:///{db_path}",
+        "HOSTGRID_METRICS_MULTIPROC_DIR": str(mp_dir),
+        "HOSTGRID_WORKER_POLL_INTERVAL_SEC": "0.2",
+    }
+    proc = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-m", "app.worker"],
+        cwd=str(server_root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    worker_file = mp_dir / f"worker-{proc.pid}.json"
+    try:
+        assert _wait_for_path(worker_file, timeout_sec=10.0), (
+            f"worker-{proc.pid}.json not created; poll={proc.poll()}"
+        )
+        proc.send_signal(signal.SIGTERM)
+        exit_code = proc.wait(timeout=10.0)
+        assert exit_code == 0, proc.stderr.read() if proc.stderr else ""
+        assert not worker_file.exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)

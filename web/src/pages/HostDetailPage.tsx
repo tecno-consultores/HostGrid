@@ -33,12 +33,20 @@ export function HostDetailPage() {
   const [snapshots, setSnapshots] = useState<readonly SnapshotSummary[]>([]);
   const [snapshotsTotal, setSnapshotsTotal] = useState(0);
   const [snapshotsOffset, setSnapshotsOffset] = useState(0);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
   const [selectedSnapshotId, setSelectedSnapshotId] = useState<string>("");
   const [activeTab, setActiveTab] = useState<DetailTab>("overview");
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<DetailTab>>(
+    () => new Set<DetailTab>(["overview"])
+  );
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const [tabRefreshNonce, setTabRefreshNonce] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const tabRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
+  const snapshotsAbortRef = useRef<AbortController | null>(null);
+  const prevHostIdRef = useRef<string>(hostId);
 
   const revokeDialogRef = useRef<HTMLDialogElement | null>(null);
   const [revokeRationale, setRevokeRationale] = useState("Credencial comprometida o nodo retirado");
@@ -47,13 +55,27 @@ export function HostDetailPage() {
   const [revokeNotice, setRevokeNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!hostId) return;
+    if (!hostId) return undefined;
+    const hostChanged = prevHostIdRef.current !== hostId;
+    prevHostIdRef.current = hostId;
+    snapshotsAbortRef.current?.abort();
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
-    setSnapshotsOffset(0);
+    if (hostChanged) {
+      setSelectedSnapshotId("");
+      setSnapshots([]);
+      setSnapshotsTotal(0);
+      setSnapshotsOffset(0);
+      setVisitedTabs(new Set<DetailTab>(["overview"]));
+      setExportError(null);
+      setRevokeNotice(null);
+    } else {
+      setSnapshotsOffset(0);
+    }
     Promise.all([
-      hostGridApi.getHost(hostId),
-      hostGridApi.listHostSnapshots(hostId, SNAPSHOT_PAGE_LIMIT, 0),
+      hostGridApi.getHost(hostId, controller.signal),
+      hostGridApi.listHostSnapshots(hostId, SNAPSHOT_PAGE_LIMIT, 0, controller.signal),
     ])
       .then(([hostRes, snapRes]) => {
         setHost(hostRes);
@@ -61,27 +83,60 @@ export function HostDetailPage() {
         setSnapshotsTotal(snapRes.total ?? (snapRes.items ?? []).length);
         const initialSnap = hostRes?.latest_snapshot_id ?? snapRes.items?.[0]?.id ?? "";
         setSelectedSnapshotId(initialSnap);
+        setTabRefreshNonce(refreshNonce);
       })
       .catch((err) => {
+        if (controller.signal.aborted) return;
         setError(err instanceof ApiError ? err.detail : "Error cargando detalle del servidor.");
       })
-      .finally(() => setLoading(false));
-  }, [hostId]);
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => {
+      controller.abort();
+      snapshotsAbortRef.current?.abort();
+    };
+  }, [hostId, refreshNonce]);
 
   const handleSnapshotsPage = async (nextOffset: number) => {
     if (!hostId) return;
+    snapshotsAbortRef.current?.abort();
+    const controller = new AbortController();
+    snapshotsAbortRef.current = controller;
+    setSnapshotsLoading(true);
+    setExportError(null);
     try {
-      const snapRes = await hostGridApi.listHostSnapshots(hostId, SNAPSHOT_PAGE_LIMIT, nextOffset);
-      setSnapshots(snapRes.items ?? []);
-      setSnapshotsTotal(snapRes.total ?? (snapRes.items ?? []).length);
+      const snapRes = await hostGridApi.listHostSnapshots(
+        hostId,
+        SNAPSHOT_PAGE_LIMIT,
+        nextOffset,
+        controller.signal
+      );
+      const nextItems = snapRes.items ?? [];
+      setSnapshots(nextItems);
+      setSnapshotsTotal(snapRes.total ?? nextItems.length);
       setSnapshotsOffset(nextOffset);
+      if (nextItems.length > 0) {
+        setSelectedSnapshotId((prev) =>
+          nextItems.some((s) => s.id === prev) ? prev : nextItems[0]!.id
+        );
+      }
     } catch (err) {
+      if (controller.signal.aborted) return;
       setExportError(err instanceof ApiError ? err.detail : "Error paginando snapshots.");
+    } finally {
+      if (!controller.signal.aborted) setSnapshotsLoading(false);
     }
   };
 
   const activateTab = (nextId: DetailTab, focusTab: boolean) => {
     setActiveTab(nextId);
+    setVisitedTabs((prev) => {
+      if (prev.has(nextId)) return prev;
+      const next = new Set(prev);
+      next.add(nextId);
+      return next;
+    });
     const btn = tabRefs.current[nextId];
     if (btn) {
       if (focusTab) btn.focus();
@@ -148,6 +203,12 @@ export function HostDetailPage() {
     openModalDialog(revokeDialogRef.current);
   };
 
+  const closeRevokeDialog = () => {
+    setRevokeError(null);
+    setRevokeRationale("Credencial comprometida o nodo retirado");
+    closeModalDialog(revokeDialogRef.current);
+  };
+
   const handleConfirmRevoke = async (evt: FormEvent<HTMLFormElement>) => {
     evt.preventDefault();
     if (!host) return;
@@ -193,6 +254,8 @@ export function HostDetailPage() {
         snapshots={snapshots}
         selectedSnapshotId={selectedSnapshotId}
         canOperate={canOperate}
+        refreshing={loading}
+        onRefresh={() => setRefreshNonce((n) => n + 1)}
         onSelectSnapshot={setSelectedSnapshotId}
         onDownloadJson={() => void handleDownloadStructuredReport("json")}
         onDownloadSarif={() => void handleDownloadStructuredReport("sarif")}
@@ -220,7 +283,7 @@ export function HostDetailPage() {
         revoking={revoking}
         error={revokeError}
         onChangeRationale={setRevokeRationale}
-        onClose={() => closeModalDialog(revokeDialogRef.current)}
+        onClose={closeRevokeDialog}
         onSubmit={(e) => void handleConfirmRevoke(e)}
       />
 
@@ -299,6 +362,7 @@ export function HostDetailPage() {
                   total={snapshotsTotal}
                   limit={SNAPSHOT_PAGE_LIMIT}
                   offset={snapshotsOffset}
+                  disabled={snapshotsLoading}
                   onPageChange={(next) => void handleSnapshotsPage(next)}
                 />
               )}
@@ -313,7 +377,9 @@ export function HostDetailPage() {
           hidden={activeTab !== "findings"}
           tabIndex={activeTab === "findings" ? 0 : undefined}
         >
-          <FindingsTab snapshotId={selectedSnapshotId} />
+          {(activeTab === "findings" || visitedTabs.has("findings")) && (
+            <FindingsTab snapshotId={selectedSnapshotId} refreshNonce={tabRefreshNonce} />
+          )}
         </div>
 
         <div
@@ -323,7 +389,9 @@ export function HostDetailPage() {
           hidden={activeTab !== "drift"}
           tabIndex={activeTab === "drift" ? 0 : undefined}
         >
-          <DriftTab snapshotId={selectedSnapshotId} />
+          {(activeTab === "drift" || visitedTabs.has("drift")) && (
+            <DriftTab snapshotId={selectedSnapshotId} refreshNonce={tabRefreshNonce} />
+          )}
         </div>
 
         <div
@@ -333,11 +401,14 @@ export function HostDetailPage() {
           hidden={activeTab !== "packages"}
           tabIndex={activeTab === "packages" ? 0 : undefined}
         >
-          <PackagesTab
-            hostId={host.id}
-            hostname={host.hostname}
-            latestSnapshotAt={host.latest_snapshot_at}
-          />
+          {(activeTab === "packages" || visitedTabs.has("packages")) && (
+            <PackagesTab
+              hostId={host.id}
+              hostname={host.hostname}
+              latestSnapshotAt={host.latest_snapshot_at}
+              refreshNonce={tabRefreshNonce}
+            />
+          )}
         </div>
       </div>
     </div>

@@ -76,13 +76,22 @@ detect_os() {
     OS_VERSION="unknown"
     if [ -r "$ROOT/etc/os-release" ] && [ -s "$ROOT/etc/os-release" ]; then
         raw_id=$(awk -F= '/^ID=/{gsub(/["\047]/,"",$2); print tolower($2); exit}' "$ROOT/etc/os-release")
+        raw_id_like=$(awk -F= '/^ID_LIKE=/{gsub(/["\047]/,"",$2); print tolower($2); exit}' "$ROOT/etc/os-release")
         raw_name=$(awk -F= '/^NAME=/{gsub(/["\047]/,"",$2); print $2; exit}' "$ROOT/etc/os-release")
         raw_ver=$(awk -F= '/^VERSION_ID=/{gsub(/["\047]/,"",$2); print $2; exit}' "$ROOT/etc/os-release")
         case "$raw_id" in
             debian|ubuntu|centos|rhel|alpine) OS_FAMILY="$raw_id" ;;
             sles|opensuse*) OS_FAMILY="suse" ;;
             rocky|almalinux|ol|fedora) OS_FAMILY="rhel" ;;
-            *) OS_FAMILY="other" ;;
+            *)
+                case "$raw_id_like" in
+                    *ubuntu*) OS_FAMILY="ubuntu" ;;
+                    *debian*) OS_FAMILY="debian" ;;
+                    *rhel*|*centos*|*fedora*) OS_FAMILY="rhel" ;;
+                    *suse*) OS_FAMILY="suse" ;;
+                    *) OS_FAMILY="other" ;;
+                esac
+                ;;
         esac
         if [ -n "$raw_name" ]; then
             OS_NAME="$raw_name"
@@ -176,10 +185,20 @@ EOF
 
 emit_pkginfo_awk() {
     cat <<'EOF'
-/PKGINST:/ { pkg=$2 }
-/VERSION:/ { ver=$2 }
-/ARCH:/ { arch=$2 }
-/^$/ {
+function field_val(line,    idx, v) {
+    idx = index(line, ":")
+    v = substr(line, idx + 1)
+    sub(/^[[:space:]]+/, "", v)
+    sub(/[[:space:]]+$/, "", v)
+    return v
+}
+/^[[:space:]]*(PKGINST|VERSION|ARCH):/ {
+    val = field_val($0)
+    if ($0 ~ /^[[:space:]]*PKGINST:/) pkg = val
+    else if ($0 ~ /^[[:space:]]*VERSION:/) ver = val
+    else if ($0 ~ /^[[:space:]]*ARCH:/) arch = val
+}
+/^[[:space:]]*$/ {
     if (pkg != "" && ver != "") printf "%s|%s|%s\n", pkg, ver, (arch==""?"unknown":arch)
     pkg=""; ver=""; arch=""
 }
@@ -280,7 +299,7 @@ emit_proc_net_file() {
                 o2 = hex2dec(substr(hexip, 5, 2))
                 o3 = hex2dec(substr(hexip, 3, 2))
                 o4 = hex2dec(substr(hexip, 1, 2))
-                if (o1 < 0) return ""
+                if (o1 < 0 || o2 < 0 || o3 < 0 || o4 < 0) return ""
                 return sprintf("%d.%d.%d.%d", o1, o2, o3, o4)
             }
             if (length(hexip) == 32) {
@@ -300,7 +319,7 @@ emit_proc_net_file() {
             split($2, parts, ":")
             ip = decode_ip(parts[1])
             port = hex2dec(parts[2])
-            if (ip != "" && port >= 0) {
+            if (ip != "" && port >= 0 && port <= 65535) {
                 printf "%s\t%s\t%d\t\n", proto, ip, port
             }
         }
@@ -325,7 +344,7 @@ emit_sockets() {
     printf '['
     if [ "$DISABLE_BIN" != "1" ] && command -v ss >/dev/null 2>&1; then
         ss -tulnp 2>/dev/null | awk '
-            $1 ~ /^(tcp|tcp6|udp|udp6)$/ {
+            ($1 ~ /^(tcp|tcp6)$/ && $2 == "LISTEN") || ($1 ~ /^(udp|udp6)$/ && $2 == "UNCONN") {
                 proc=""
                 if (match($0, /\(\("[^"]+"/)) proc=substr($0, RSTART+3, RLENGTH-4)
                 ep=$5
@@ -342,7 +361,7 @@ emit_sockets() {
         # Try GNU Linux netstat -tulnp first; fall back to BSD/Solaris netstat -an.
         if ns_out=$(netstat -tulnp 2>/dev/null); then
             printf '%s\n' "$ns_out" | awk '
-                /^(tcp|tcp6|udp|udp6)[[:space:]]/ {
+                ($1 ~ /^(tcp|tcp6)$/ && $6 == "LISTEN") || ($1 ~ /^(udp|udp6)$/ && $6 != "ESTABLISHED") {
                     proc=""
                     for (i=6; i<=NF; i++) {
                         if ($i ~ /^[0-9]+\//) {
@@ -379,6 +398,7 @@ emit_sockets() {
             emit_proc_net_file "$ROOT/proc/net/tcp" "tcp" "0A"
             emit_proc_net_file "$ROOT/proc/net/tcp6" "tcp6" "0A"
             emit_proc_net_file "$ROOT/proc/net/udp" "udp" "07"
+            emit_proc_net_file "$ROOT/proc/net/udp6" "udp6" "07"
         } | emit_socket_rows_json
     fi
     printf ']'
@@ -387,7 +407,7 @@ emit_sockets() {
 probe_init_script_state() {
     entry_path="$1"
     svc_name="$2"
-    if [ -x "$entry_path" ]; then
+    if [ "$DISABLE_BIN" != "1" ] && [ -x "$entry_path" ]; then
         if "$entry_path" status >/dev/null 2>&1; then
             printf 'running'
             return 0
@@ -411,7 +431,7 @@ probe_init_script_state() {
 emit_services() {
     init_sys="$1"
     printf '['
-    if [ "$init_sys" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ "$DISABLE_BIN" != "1" ] && [ "$init_sys" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
         systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null | awk '
             {
                 if ($1 ~ /\.service$/ && NF >= 4) {
@@ -436,7 +456,11 @@ emit_services() {
         for entry in "$ROOT"/etc/init.d/*; do
             [ -f "$entry" ] || continue
             svc_name=$(basename "$entry")
-            [ "$svc_name" = "README" ] && continue
+            case "$svc_name" in
+                README|halt|reboot|rc|rcS|rc.local|single|sendsigs|killprocs|umountfs|umountnfs.sh|umountroot|functions|skeleton|bootlogs|bootmisc.sh|checkfs.sh|checkroot.sh|mountall.sh|mountkernfs.sh|*.dpkg-*|*.rpmsave|*.rpmnew)
+                    continue
+                    ;;
+            esac
             svc_state=$(probe_init_script_state "$entry" "$svc_name")
             [ "$first_init" -eq 0 ] && printf ','
             first_init=0
@@ -447,13 +471,17 @@ emit_services() {
     printf ']'
 }
 
+extract_ssh_directive_from_file() {
+    awk -v key="$1" '{sub(/\r$/, ""); sub(/#.*$/, ""); gsub(/=/, " "); if (NF == 0) next; kw = tolower($1); if (kw == "match") exit; if (kw == tolower(key) && NF >= 2) { print $2; exit }}' "$2" 2>/dev/null || true
+}
+
 extract_ssh_directive() {
     directive="$1"
     # Check sshd_config.d/*.conf first (OpenSSH drop-in precedence), then main sshd_config.
     if [ -d "$ROOT/etc/ssh/sshd_config.d" ]; then
         for conf in "$ROOT"/etc/ssh/sshd_config.d/*.conf; do
             [ -r "$conf" ] || continue
-            found=$(awk -v key="$directive" 'tolower($1)==tolower(key) && $1 !~ /^#/ {print $2; exit}' "$conf" 2>/dev/null || true)
+            found=$(extract_ssh_directive_from_file "$directive" "$conf")
             if [ -n "$found" ]; then
                 printf '%s' "$found"
                 return 0
@@ -461,7 +489,7 @@ extract_ssh_directive() {
         done
     fi
     if [ -r "$ROOT/etc/ssh/sshd_config" ]; then
-        awk -v key="$directive" 'tolower($1)==tolower(key) && $1 !~ /^#/ {print $2; exit}' "$ROOT/etc/ssh/sshd_config" 2>/dev/null || true
+        extract_ssh_directive_from_file "$directive" "$ROOT/etc/ssh/sshd_config"
     fi
 }
 
@@ -502,6 +530,72 @@ emit_sysctl() {
     printf '}'
 }
 
+emit_deb822_sources_awk() {
+    cat <<'EOF'
+BEGIN { disabled = 0; active = ""; n_uris = 0 }
+function flush_stanza(    i) {
+    if (!disabled) {
+        for (i = 1; i <= n_uris; i++) print uris[i]
+    }
+    disabled = 0; active = ""; n_uris = 0
+}
+function add_uris(raw,    m, i, toks) {
+    m = split(raw, toks, /[[:space:]]+/)
+    for (i = 1; i <= m; i++) {
+        if (toks[i] != "" && toks[i] != ".") {
+            n_uris++
+            uris[n_uris] = toks[i]
+        }
+    }
+}
+function set_enabled(raw,    v) {
+    v = tolower(raw)
+    sub(/^[[:space:]]+/, "", v)
+    sub(/[[:space:]]+$/, "", v)
+    if (v == "no" || v == "false" || v == "0" || v == "off" || v == "disable" || v == "without") {
+        disabled = 1
+    } else if (v == "yes" || v == "true" || v == "1" || v == "on" || v == "enable" || v == "with") {
+        disabled = 0
+    }
+}
+{
+    line = $0
+    if (NR == 1) sub(/^\357\273\277/, "", line)
+    sub(/\r$/, "", line)
+    if (line ~ /^[[:space:]]*$/) {
+        flush_stanza()
+        next
+    }
+    if (line ~ /^[[:space:]]*#/) next
+    if (line ~ /^[ \t]/) {
+        val = line
+        sub(/^[[:space:]]+/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        if (active == "uris") add_uris(val)
+        else if (active == "enabled") set_enabled(val)
+        next
+    }
+    active = ""
+    colon = index(line, ":")
+    if (colon == 0) next
+    key = tolower(substr(line, 1, colon - 1))
+    sub(/^[[:space:]]+/, "", key)
+    sub(/[[:space:]]+$/, "", key)
+    val = substr(line, colon + 1)
+    sub(/^[[:space:]]+/, "", val)
+    sub(/[[:space:]]+$/, "", val)
+    if (key == "uris") {
+        active = "uris"
+        add_uris(val)
+    } else if (key == "enabled") {
+        active = "enabled"
+        set_enabled(val)
+    }
+}
+END { flush_stanza() }
+EOF
+}
+
 emit_repo_sources() {
     printf '['
     {
@@ -512,6 +606,11 @@ emit_repo_sources() {
             for f in "$ROOT"/etc/apt/sources.list.d/*.list; do
                 [ -r "$f" ] || continue
                 awk '!/^[[:space:]]*($|#)/ {print $0}' "$f"
+            done
+            deb822_awk=$(emit_deb822_sources_awk)
+            for f in "$ROOT"/etc/apt/sources.list.d/*.sources; do
+                [ -r "$f" ] || continue
+                awk "$deb822_awk" "$f"
             done
         fi
         for repodir in "$ROOT/etc/yum.repos.d" "$ROOT/etc/zypp/repos.d"; do
@@ -555,7 +654,7 @@ emit_capabilities() {
     fi
 
     sd_bin=""; sd_st="not_supported_on_os"
-    if [ "$init_sys" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ "$DISABLE_BIN" != "1" ] && [ "$init_sys" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
         sd_bin="systemctl"; sd_st="supported"
     fi
 
@@ -575,6 +674,8 @@ emit_capabilities() {
         pm_bin="rpm"; pm_st="supported"
     elif [ "$DISABLE_BIN" != "1" ] && command -v pkg >/dev/null 2>&1; then
         pm_bin="pkg"; pm_st="supported"
+    elif [ "$DISABLE_BIN" != "1" ] && command -v pkginfo >/dev/null 2>&1; then
+        pm_bin="pkginfo"; pm_st="supported"
     fi
 
     printf '{"network_inspector":{"status":"%s","binary":"%s","fallback_used":%s},"firewall_inspector":{"status":"%s","binary":"%s","fallback_used":%s},"systemd_security":{"status":"%s","binary":"%s","fallback_used":false},"mac_framework":{"status":"%s","binary":"%s","fallback_used":false},"package_manager":{"status":"%s","binary":"%s","fallback_used":false}}' \

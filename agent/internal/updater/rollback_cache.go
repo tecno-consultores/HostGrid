@@ -18,8 +18,10 @@ import (
 
 // DefaultRollbackCacheDir stores per-plan offline rollback manifests and cached package archives.
 const (
-	DefaultRollbackCacheDir = "/var/lib/hostgrid/rollback"
-	maxCachedPkgBytes       = 200 << 20 // 200 MiB safety cap per cached package archive
+	DefaultRollbackCacheDir    = "/var/lib/hostgrid/rollback"
+	maxCachedPkgBytes          = 200 << 20 // 200 MiB safety cap per cached package archive
+	maxRollbackPlanDirs        = 10
+	maxRollbackTotalCacheBytes = 512 << 20 // 512 MiB total cap across retained rollback plans
 )
 
 // RollbackManifest records pre-patch versions and locally cached package archives for offline rollback.
@@ -32,47 +34,18 @@ type RollbackManifest struct {
 	RollbackCoverage RollbackCoverage  `json:"rollback_coverage,omitempty"`
 }
 
+func resolveRollbackBaseDir(cacheBaseDir string) string {
+	if cacheBaseDir == "" {
+		return DefaultRollbackCacheDir
+	}
+	return cacheBaseDir
+}
+
 func resolveRollbackPlanDir(cacheBaseDir, planID string) (string, error) {
 	if !validPlanIDRe.MatchString(planID) || strings.Contains(planID, "..") {
 		return "", fmt.Errorf("invalid rollback plan_id %q", planID)
 	}
-	base := cacheBaseDir
-	if base == "" {
-		base = DefaultRollbackCacheDir
-	}
-	return filepath.Join(base, planID), nil
-}
-
-// SaveRollbackCache persists manifest.json and backs up matching local package archives for offline rollback.
-func SaveRollbackCache(
-	cacheBaseDir, rootDir, planID string,
-	pm PackageManager,
-	pkgVersions map[string]string,
-) (RollbackManifest, error) {
-	planDir, err := resolveRollbackPlanDir(cacheBaseDir, planID)
-	if err != nil {
-		return RollbackManifest{}, err
-	}
-	if err := os.MkdirAll(planDir, 0o700); err != nil {
-		return RollbackManifest{}, err
-	}
-	cachedFiles := backupCachedPackages(rootDir, planDir, pm, pkgVersions)
-	manifest := RollbackManifest{
-		PlanID:          planID,
-		CapturedAt:      time.Now().UTC(),
-		PackageManager:  pm,
-		PackageVersions: pkgVersions,
-		CachedFiles:     cachedFiles,
-	}
-	raw, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return RollbackManifest{}, err
-	}
-	manifestPath := filepath.Join(planDir, "manifest.json")
-	if err := os.WriteFile(manifestPath, append(raw, '\n'), 0o600); err != nil {
-		return RollbackManifest{}, err
-	}
-	return manifest, nil
+	return filepath.Join(resolveRollbackBaseDir(cacheBaseDir), planID), nil
 }
 
 // LoadRollbackCache reads a previously saved per-plan offline rollback manifest.
@@ -150,7 +123,7 @@ func maybeCopyArchive(
 	d os.DirEntry,
 	pkgVersions, cached map[string]string,
 ) {
-	if d.IsDir() || !strings.HasSuffix(d.Name(), ext) {
+	if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ext) {
 		return
 	}
 	pkgName, ok := matchCachedPackageArchive(d.Name(), pkgVersions)
@@ -262,8 +235,8 @@ func validCachedArchivePath(path string) (string, bool) {
 	if strings.TrimSpace(path) == "" {
 		return "", false
 	}
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
 	return path, true
@@ -403,7 +376,7 @@ func scanDirForMatchingArchives(
 	pkgVersions, found map[string]string,
 ) {
 	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ext) {
+		if err != nil || !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ext) {
 			return nil
 		}
 		if pkgName, ok := matchCachedPackageArchive(d.Name(), pkgVersions); ok {
@@ -411,6 +384,13 @@ func scanDirForMatchingArchives(
 		}
 		return nil
 	})
+}
+
+func selectBackupVersions(pkgVersions map[string]string, targetPackages []string) map[string]string {
+	if len(targetPackages) > 0 {
+		return filterTargetVersions(pkgVersions, targetPackages)
+	}
+	return pkgVersions
 }
 
 const prefetchArchiveTimeout = 45 * time.Second
@@ -432,7 +412,8 @@ func SaveRollbackCacheWithPrefetch(
 	if err := os.MkdirAll(planDir, 0o700); err != nil {
 		return RollbackManifest{}, err
 	}
-	cachedFiles := backupCachedPackages(env.RootDir, planDir, pm, pkgVersions)
+	backupVersions := selectBackupVersions(pkgVersions, targetPackages)
+	cachedFiles := backupCachedPackages(env.RootDir, planDir, pm, backupVersions)
 	prefetchMissingTargetArchives(ctx, env, run, pm, planDir, pkgVersions, targetPackages, cachedFiles)
 	manifest := RollbackManifest{
 		PlanID:           planID,
@@ -442,7 +423,110 @@ func SaveRollbackCacheWithPrefetch(
 		CachedFiles:      cachedFiles,
 		RollbackCoverage: EvaluateRollbackCoverage(targetPackages, cachedFiles),
 	}
-	return writeRollbackManifest(planDir, manifest)
+	written, err := writeRollbackManifest(planDir, manifest)
+	if err != nil {
+		return RollbackManifest{}, err
+	}
+	pruneRollbackCacheDirs(resolveRollbackBaseDir(cacheBaseDir), planID, maxRollbackPlanDirs, maxRollbackTotalCacheBytes)
+	return written, nil
+}
+
+type rollbackPlanEntry struct {
+	name    string
+	path    string
+	modTime time.Time
+	size    int64
+}
+
+func pruneRollbackCacheDirs(baseDir, activePlanID string, maxDirs int, maxTotalBytes int64) {
+	entries, totalBytes := collectRollbackPlanEntries(baseDir)
+	if !needsRollbackPrune(len(entries), totalBytes, maxDirs, maxTotalBytes) {
+		return
+	}
+	sortRollbackPlansOldestFirst(entries)
+	evictOldRollbackPlans(entries, activePlanID, totalBytes, maxDirs, maxTotalBytes)
+}
+
+func collectRollbackPlanEntries(baseDir string) ([]rollbackPlanEntry, int64) {
+	dirEntries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return nil, 0
+	}
+	var plans []rollbackPlanEntry
+	var totalBytes int64
+	for _, e := range dirEntries {
+		if plan, ok := inspectRollbackPlanEntry(baseDir, e); ok {
+			plans = append(plans, plan)
+			totalBytes += plan.size
+		}
+	}
+	return plans, totalBytes
+}
+
+func inspectRollbackPlanEntry(baseDir string, e os.DirEntry) (rollbackPlanEntry, bool) {
+	if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		return rollbackPlanEntry{}, false
+	}
+	info, err := e.Info()
+	if err != nil {
+		return rollbackPlanEntry{}, false
+	}
+	planPath := filepath.Join(baseDir, e.Name())
+	return rollbackPlanEntry{
+		name:    e.Name(),
+		path:    planPath,
+		modTime: info.ModTime(),
+		size:    rollbackDirBytes(planPath),
+	}, true
+}
+
+func rollbackDirBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if info, statErr := d.Info(); statErr == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
+}
+
+func sortRollbackPlansOldestFirst(plans []rollbackPlanEntry) {
+	sort.Slice(plans, func(i, j int) bool {
+		if !plans[i].modTime.Equal(plans[j].modTime) {
+			return plans[i].modTime.Before(plans[j].modTime)
+		}
+		return plans[i].name < plans[j].name
+	})
+}
+
+func needsRollbackPrune(remainingDirs int, totalBytes int64, maxDirs int, maxTotalBytes int64) bool {
+	return remainingDirs > maxDirs || totalBytes > maxTotalBytes
+}
+
+func tryRemoveRollbackPlan(p rollbackPlanEntry, activePlanID string) bool {
+	return p.name != activePlanID && os.RemoveAll(p.path) == nil
+}
+
+func evictOldRollbackPlans(
+	plans []rollbackPlanEntry,
+	activePlanID string,
+	totalBytes int64,
+	maxDirs int,
+	maxTotalBytes int64,
+) {
+	remaining := len(plans)
+	for _, p := range plans {
+		if !needsRollbackPrune(remaining, totalBytes, maxDirs, maxTotalBytes) {
+			return
+		}
+		if tryRemoveRollbackPlan(p, activePlanID) {
+			remaining--
+			totalBytes -= p.size
+		}
+	}
 }
 
 func writeRollbackManifest(planDir string, manifest RollbackManifest) (RollbackManifest, error) {

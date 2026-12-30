@@ -230,7 +230,7 @@ describe("HostGrid Web MVP", () => {
 
     await user.click(screen.getByRole("tab", { name: "Drift entre Snapshots" }));
     const driftPanel = screen.getByRole("tabpanel", { name: "Drift entre Snapshots" });
-    expect(within(driftPanel).getByText("+14")).toBeInTheDocument();
+    expect(await within(driftPanel).findByText("+14")).toBeInTheDocument();
 
     // Verify ArrowRight roving focus moves focus to Paquetes SBOM tab
     const driftTab = screen.getByRole("tab", { name: "Drift entre Snapshots" });

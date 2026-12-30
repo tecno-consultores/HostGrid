@@ -156,6 +156,16 @@ volumes:
 | `HOSTGRID_TRUSTED_PROXY_CIDRS` | No | — | Comma-separated trusted proxy CIDRs for rightmost untrusted `X-Forwarded-For` hop extraction |
 | `HOSTGRID_SYSLOG_SIEM_URL` | No | — | Optional post-commit RFC 5424/5425 Syslog SIEM sink (`udp://host:514`, `tcp://host:514`, or `tls://host:6514`) |
 | `HOSTGRID_SYSLOG_CA_CERT` | No | — | Optional CA PEM path for validating `tls://` RFC 5425 Syslog SIEM server certificates |
+| `HOSTGRID_ENABLE_EMBEDDED_WORKER` | No | `true` | Run embedded background worker in server lifespan (`false` when running dedicated `--profile worker` or when `HOSTGRID_UVICORN_WORKERS > 1`) |
+| `HOSTGRID_WORKER_POLL_INTERVAL_SEC` | No | `5.0` | Worker poll interval in seconds for `background_jobs` and `webhook_outbox` (`0.2..300.0`) |
+| `HOSTGRID_AUTO_PRUNE_INTERVAL_MINUTES` | No | `360` | Interval in minutes between scheduled `ops.retention_prune` background jobs (`15..10080`) |
+| `HOSTGRID_SNAPSHOT_RETENTION_DAYS` | No | `90` | Retention window in days for historical snapshots (`7..3650`) |
+| `HOSTGRID_MIN_SNAPSHOTS_PER_HOST` | No | `5` | Minimum recent snapshots preserved per host during retention pruning (`2..500`) |
+| `HOSTGRID_ALERT_DELIVERY_RETENTION_DAYS` | No | `90` | Retention window in days for `alert_deliveries` receipts (`7..3650`) |
+| `HOSTGRID_IDEMPOTENCY_RETENTION_DAYS` | No | `7` | Retention window in days for `idempotency_records` (`1..365`) |
+| `HOSTGRID_WEBHOOK_TIMEOUT_SEC` | No | `5.0` | Outbound HTTP timeout in seconds for HMAC-SHA256 alert webhooks (`0.5..60.0`) |
+| `HOSTGRID_ALLOW_PRIVATE_WEBHOOKS` | No | `false` | Permit webhook targets resolving to private/non-global IPs (disabled by default for anti-SSRF defense) |
+| `HOSTGRID_ALLOW_INSECURE_WEBHOOKS` | No | `false` | Permit plain `http://` webhook target URLs instead of mandatory `https://` (dev/testing only) |
 | `HOSTGRID_MCP_TOKEN` | No | — | Bearer JWT for authenticated CLI stdio MCP (`python -m app.mcp --stdio`) |
 | `HOSTGRID_METRICS_TOKEN` | No | — | Bearer token for `GET /metrics` (returns `404` when empty) |
 | `HOSTGRID_METRICS_MULTIPROC_DIR` | No | — | Shared directory for multi-worker Prometheus metric aggregation (auto `/tmp/hostgrid-metrics` when `HOSTGRID_UVICORN_WORKERS > 1`) |

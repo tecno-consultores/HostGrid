@@ -125,6 +125,9 @@ async def append_audit_log(
     details: dict[str, Any] | None = None,
 ) -> AuditLog:
     """Append an immutable hash-chained record to audit_logs."""
+    # Flush pending domain INSERT/UPDATE statements before acquiring the global WORM lock
+    # so Tier-1 row/FK locks are always acquired before Tier-2 hostgrid_worm_audit (AB-BA proof).
+    await session.flush()
     await _acquire_worm_lock(session)
     latest_result = await session.execute(
         select(AuditLog).order_by(desc(AuditLog.seq_num)).limit(1)

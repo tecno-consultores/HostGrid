@@ -252,7 +252,7 @@ for oci_dir in "${TMP_SCAN_DIR}"/*/; do
   [ -d "${oci_dir}" ] || continue
   oci_name="$(basename "${oci_dir%/}")"
   echo "  -> Trivy image (OCI): ${oci_name}"
-  docker run --rm --restart=no --security-opt=no-new-privileges:true \
+  docker run --rm --restart=no --cap-drop=ALL --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache \
     -v "${REPO_ROOT}:/app:ro" \
     -v "${TMP_SCAN_DIR}:/img-scan:ro" \

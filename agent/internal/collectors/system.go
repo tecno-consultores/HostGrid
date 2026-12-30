@@ -55,10 +55,31 @@ var (
 		{key: "ssh.PermitRootLogin", directive: "permitrootlogin"},
 		{key: "ssh.PasswordAuthentication", directive: "passwordauthentication"},
 	}
-	aptTrustedYesRe  = regexp.MustCompile(`(?i)\btrusted\s*[:=]\s*(yes|true|1)\b`)
-	rpmGPGCheckOffRe = regexp.MustCompile(`(?i)^\s*(repo_)?gpgcheck\s*=\s*(0|false|no)\s*$`)
-	deb822SignedByRe = regexp.MustCompile(`(?i)^\s*signed-by\s*:\s*\S+`)
-	safeServiceRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$`)
+	aptTrustedYesRe        = regexp.MustCompile(`(?i)\btrusted\s*[:=]\s*(yes|true|1)\b`)
+	rpmGPGCheckOffRe       = regexp.MustCompile(`(?i)^\s*(repo_)?gpgcheck\s*=\s*(0|false|no|off)\s*$`)
+	safeServiceRe          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$`)
+	ignoredSysVInitScripts = map[string]struct{}{
+		"README":         {},
+		"halt":           {},
+		"reboot":         {},
+		"rc":             {},
+		"rcS":            {},
+		"single":         {},
+		"sendsigs":       {},
+		"killprocs":      {},
+		"umountfs":       {},
+		"umountnfs.sh":   {},
+		"umountroot":     {},
+		"functions":      {},
+		"skeleton":       {},
+		"bootlogs":       {},
+		"bootmisc.sh":    {},
+		"checkfs.sh":     {},
+		"checkroot.sh":   {},
+		"mountall.sh":    {},
+		"mountkernfs.sh": {},
+		"rc.local":       {},
+	}
 )
 
 // CollectServices enumerates active services adapting to systemd, OpenRC, or SysVinit.
@@ -121,7 +142,23 @@ func collectInitDServices(ctx context.Context, env probe.Env, initSystem string)
 }
 
 func isIgnoredInitEntry(entry os.DirEntry, name string) bool {
-	return entry.IsDir() || strings.HasPrefix(name, ".") || name == "README" || !safeServiceRe.MatchString(name)
+	if entry.IsDir() || strings.HasPrefix(name, ".") || !safeServiceRe.MatchString(name) {
+		return true
+	}
+	return isIgnoredSysVInitName(name)
+}
+
+func isIgnoredSysVInitName(name string) bool {
+	if _, skip := ignoredSysVInitScripts[name]; skip {
+		return true
+	}
+	return hasPackageBackupSuffix(name)
+}
+
+func hasPackageBackupSuffix(name string) bool {
+	return strings.Contains(name, ".dpkg-") ||
+		strings.HasSuffix(name, ".rpmsave") ||
+		strings.HasSuffix(name, ".rpmnew")
 }
 
 func probeInitServiceState(
@@ -416,21 +453,75 @@ func collectIniRepoDir(dir string) []string {
 	return out
 }
 
-func extractIniRepoURLs(path string) []string {
-	var out []string
-	for _, line := range readNonCommentLines(path) {
-		if isIniRepoURL(line) {
-			out = append(out, line)
-		}
-	}
-	return out
+type iniRepoURLState struct {
+	result     []string
+	stanzaURLs []string
+	disabled   bool
 }
 
-func isIniRepoURL(line string) bool {
-	lower := strings.ToLower(line)
-	return strings.HasPrefix(lower, "baseurl=") ||
-		strings.HasPrefix(lower, "mirrorlist=") ||
-		strings.HasPrefix(lower, "metalink=")
+func (s *iniRepoURLState) flush() {
+	if !s.disabled && len(s.stanzaURLs) > 0 {
+		s.result = append(s.result, s.stanzaURLs...)
+	}
+	s.stanzaURLs = nil
+	s.disabled = false
+}
+
+func (s *iniRepoURLState) feedLine(trimmed string) {
+	if isIniCommentOrEmpty(trimmed) {
+		return
+	}
+	if isIniSectionHeader(trimmed) {
+		s.flush()
+		return
+	}
+	s.feedKeyValue(trimmed)
+}
+
+func (s *iniRepoURLState) feedKeyValue(trimmed string) {
+	key, val, ok := strings.Cut(trimmed, "=")
+	if !ok {
+		return
+	}
+	s.applyKeyValue(strings.ToLower(strings.TrimSpace(key)), val, trimmed)
+}
+
+func (s *iniRepoURLState) applyKeyValue(lowerKey, val, trimmed string) {
+	if lowerKey == "enabled" {
+		s.disabled = isIniDisabledValue(val)
+		return
+	}
+	if isIniRepoURLKey(lowerKey) && strings.TrimSpace(val) != "" {
+		s.stanzaURLs = append(s.stanzaURLs, trimmed)
+	}
+}
+
+func isIniRepoURLKey(lowerKey string) bool {
+	switch lowerKey {
+	case "baseurl", "mirrorlist", "metalink":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseIniRepoURLs(r io.Reader) []string {
+	var state iniRepoURLState
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		state.feedLine(strings.TrimSpace(scanner.Text()))
+	}
+	state.flush()
+	return state.result
+}
+
+func extractIniRepoURLs(path string) []string {
+	f, err := os.Open(path) // #nosec G304 -- reading local host .repo file under validated rootDir
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	return parseIniRepoURLs(io.LimitReader(f, maxRepoFileBytes))
 }
 
 // HasTrustedKeyring checks for local GPG keyrings or inline DEB822 Signed-By blocks.
@@ -478,19 +569,6 @@ func dirHasVisibleFile(dir string) bool {
 	return false
 }
 
-func dirHasMatchingFile(dir string, filter func(os.DirEntry) bool, re *regexp.Regexp) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		if filter(e) && fileMatchesLinePattern(filepath.Join(dir, e.Name()), re) {
-			return true
-		}
-	}
-	return false
-}
-
 func isDeb822SourcesEntry(e os.DirEntry) bool {
 	return !e.IsDir() && !strings.HasPrefix(e.Name(), ".") && strings.HasSuffix(e.Name(), ".sources")
 }
@@ -500,7 +578,112 @@ func isIniRepoEntry(e os.DirEntry) bool {
 }
 
 func hasInlineDeb822SignedBy(rootDir string) bool {
-	return dirHasMatchingFile(filepath.Join(rootDir, "etc/apt/sources.list.d"), isDeb822SourcesEntry, deb822SignedByRe)
+	dir := filepath.Join(rootDir, "etc/apt/sources.list.d")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if isSignedDeb822Entry(dir, e) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSignedDeb822Entry(dir string, e os.DirEntry) bool {
+	return isDeb822SourcesEntry(e) && fileHasActiveDeb822SignedBy(filepath.Join(dir, e.Name()))
+}
+
+func fileHasActiveDeb822SignedBy(path string) bool {
+	f, err := os.Open(path) // #nosec G304 -- reading local host .sources file under validated rootDir
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	return hasActiveDeb822SignedBy(io.LimitReader(f, maxRepoFileBytes))
+}
+
+type deb822SignedByState struct {
+	signedFound bool
+	disabled    bool
+	signedBy    bool
+	activeField string
+}
+
+func (s *deb822SignedByState) flush() {
+	if !s.disabled && s.signedBy {
+		s.signedFound = true
+	}
+	s.disabled = false
+	s.signedBy = false
+	s.activeField = ""
+}
+
+func applyDeb822SignedBy(val string, signedBy *bool) {
+	if val != "" && val != "." {
+		*signedBy = true
+	}
+}
+
+func (s *deb822SignedByState) feedLine(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		s.flush()
+		return
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		return
+	}
+	if isContinuationLine(raw) {
+		s.feedContinuation(trimmed)
+		return
+	}
+	s.feedHeader(raw)
+}
+
+func (s *deb822SignedByState) feedContinuation(trimmed string) {
+	switch s.activeField {
+	case "signed-by":
+		applyDeb822SignedBy(trimmed, &s.signedBy)
+	case "enabled":
+		applyDeb822Enabled(trimmed, &s.disabled)
+	}
+}
+
+func (s *deb822SignedByState) feedHeader(raw string) {
+	s.activeField = ""
+	key, val, ok := strings.Cut(raw, ":")
+	if !ok {
+		return
+	}
+	val = strings.TrimSpace(val)
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "signed-by":
+		s.activeField = "signed-by"
+		applyDeb822SignedBy(val, &s.signedBy)
+	case "enabled":
+		s.activeField = "enabled"
+		applyDeb822Enabled(val, &s.disabled)
+	}
+}
+
+func hasActiveDeb822SignedBy(r io.Reader) bool {
+	var state deb822SignedByState
+	reader := bufio.NewReader(r)
+	firstLine := true
+	for {
+		raw, err := reader.ReadString('\n')
+		if shouldStopReading(raw, err) {
+			break
+		}
+		state.feedLine(cleanDeb822Line(raw, &firstLine))
+		if err == io.EOF {
+			break
+		}
+	}
+	state.flush()
+	return state.signedFound
 }
 
 // HasUnsignedRepoDirective returns true if any APT, YUM/DNF, or Zypper config disables GPG verification.

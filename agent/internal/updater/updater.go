@@ -148,6 +148,7 @@ type PrePatchSnapshot struct {
 	KernelVersion    string            `json:"kernel_version"`
 	ActiveServices   []string          `json:"active_services"`
 	PackageVersions  map[string]string `json:"package_versions"`
+	TargetPackages   []string          `json:"target_packages,omitempty"`
 	RollbackCoverage RollbackCoverage  `json:"rollback_coverage,omitempty"`
 }
 

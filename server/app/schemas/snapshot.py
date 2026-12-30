@@ -8,7 +8,14 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_multiline, sanitize_single_line
+from app.schemas.common import (
+    StrictBaseModel,
+    normalize_multiline,
+    normalize_optional_blank_to_none,
+    normalize_single_line,
+    normalize_string_dict,
+    normalize_string_list,
+)
 from app.schemas.enrollment import (
     ArchType,
     ConnectivityMode,
@@ -26,10 +33,10 @@ class CapabilityItem(StrictBaseModel):
     reason: str | None = Field(default=None, max_length=255)
     fallback_used: bool = False
 
-    @field_validator("binary", "reason")
+    @field_validator("binary", "reason", mode="before")
     @classmethod
-    def _clean_optional(cls, value: str | None) -> str | None:
-        return sanitize_single_line(value) if value is not None else None
+    def _clean_optional(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class ProbePayload(StrictBaseModel):
@@ -43,10 +50,10 @@ class ProbePayload(StrictBaseModel):
     init_system: InitSystemType = "unknown"
     capabilities: dict[str, CapabilityItem] = Field(default_factory=dict)
 
-    @field_validator("os_name", "os_version", "kernel_version")
+    @field_validator("os_name", "os_version", "kernel_version", mode="before")
     @classmethod
-    def _clean_probe_text(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_probe_text(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class PackageItem(StrictBaseModel):
@@ -60,10 +67,15 @@ class PackageItem(StrictBaseModel):
     release: str = Field(default="", max_length=128)
     arch: str = Field(default="unknown", max_length=32)
 
-    @field_validator("name", "version", "arch")
+    @field_validator("name", "version", "arch", "epoch", "release", mode="before")
     @classmethod
-    def _clean_required(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_required(cls, value: Any) -> Any:
+        return normalize_single_line(value)
+
+    @field_validator("source_package", mode="before")
+    @classmethod
+    def _clean_source_package(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
 
 
 class ListeningSocket(StrictBaseModel):
@@ -75,10 +87,10 @@ class ListeningSocket(StrictBaseModel):
     process: str = Field(default="", max_length=128)
     pid: int | None = Field(default=None, ge=0)
 
-    @field_validator("local_addr", "process")
+    @field_validator("local_addr", "process", mode="before")
     @classmethod
-    def _clean_socket_text(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_socket_text(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class NetworkPayload(StrictBaseModel):
@@ -94,10 +106,10 @@ class ServiceItem(StrictBaseModel):
     state: str = Field(min_length=1, max_length=32)
     init_system: str = Field(default="unknown", max_length=32)
 
-    @field_validator("name", "state", "init_system")
+    @field_validator("name", "state", "init_system", mode="before")
     @classmethod
-    def _clean_service(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_service(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class ReposPayload(StrictBaseModel):
@@ -108,10 +120,15 @@ class ReposPayload(StrictBaseModel):
     configured_sources: list[str] = Field(default_factory=list)
     check_detail: str = Field(default="", max_length=255)
 
-    @field_validator("check_detail")
+    @field_validator("check_detail", mode="before")
     @classmethod
-    def _clean_detail(cls, value: str) -> str:
-        return sanitize_single_line(value)
+    def _clean_detail(cls, value: Any) -> Any:
+        return normalize_single_line(value)
+
+    @field_validator("configured_sources", mode="before")
+    @classmethod
+    def _clean_sources(cls, value: Any) -> Any:
+        return normalize_string_list(value)
 
 
 class LynisPayload(StrictBaseModel):
@@ -121,10 +138,15 @@ class LynisPayload(StrictBaseModel):
     lynis_version: str | None = Field(default=None, max_length=32)
     report_dat: str = Field(default="")
 
-    @field_validator("report_dat")
+    @field_validator("lynis_version", mode="before")
     @classmethod
-    def _clean_report(cls, value: str) -> str:
-        return sanitize_multiline(value)
+    def _clean_lynis_version(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
+
+    @field_validator("report_dat", mode="before")
+    @classmethod
+    def _clean_report(cls, value: Any) -> Any:
+        return normalize_multiline(value)
 
 
 class SnapshotIngestRequest(StrictBaseModel):
@@ -133,7 +155,7 @@ class SnapshotIngestRequest(StrictBaseModel):
     host_id: UUID | None = None
     hostname: str | None = Field(default=None, max_length=255)
     machine_id_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    environment: EnvironmentType = "prod"
+    environment: EnvironmentType | None = None
     collected_at: datetime
     agent_version: str = Field(min_length=1, max_length=32)
     connectivity_mode: ConnectivityMode = "lan"
@@ -145,10 +167,20 @@ class SnapshotIngestRequest(StrictBaseModel):
     repos: ReposPayload = Field(default_factory=ReposPayload)
     lynis: LynisPayload = Field(default_factory=LynisPayload)
 
-    @field_validator("agent_version")
+    @field_validator("hostname", mode="before")
     @classmethod
-    def _clean_version(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_hostname(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
+
+    @field_validator("machine_id_hash", "agent_version", mode="before")
+    @classmethod
+    def _clean_version(cls, value: Any) -> Any:
+        return normalize_single_line(value)
+
+    @field_validator("sysctl", mode="before")
+    @classmethod
+    def _clean_sysctl(cls, value: Any) -> Any:
+        return normalize_string_dict(value)
 
 
 class AgentlessIngestRequest(StrictBaseModel):
@@ -158,7 +190,7 @@ class AgentlessIngestRequest(StrictBaseModel):
     machine_id_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     environment: EnvironmentType = "prod"
     collected_at: datetime
-    agent_version: str = Field(default="agentless-posix-1.0", max_length=32)
+    agent_version: str = Field(default="agentless-posix-1.0", min_length=1, max_length=32)
     connectivity_mode: Literal["agentless"] = "agentless"
     probe: ProbePayload
     packages: list[PackageItem] = Field(default_factory=list)
@@ -168,10 +200,15 @@ class AgentlessIngestRequest(StrictBaseModel):
     repos: ReposPayload = Field(default_factory=ReposPayload)
     lynis: LynisPayload = Field(default_factory=LynisPayload)
 
-    @field_validator("hostname", "agent_version")
+    @field_validator("hostname", "machine_id_hash", "agent_version", mode="before")
     @classmethod
-    def _clean_agentless_text(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_agentless_text(cls, value: Any) -> Any:
+        return normalize_single_line(value)
+
+    @field_validator("sysctl", mode="before")
+    @classmethod
+    def _clean_sysctl(cls, value: Any) -> Any:
+        return normalize_string_dict(value)
 
 
 class BundleManifestFile(StrictBaseModel):
@@ -193,10 +230,10 @@ class BundleManifest(StrictBaseModel):
     signature_mode: Literal["ed25519", "hmac_host", "sha256_integrity_only"]
     files: dict[str, BundleManifestFile]
 
-    @field_validator("hostname", "agent_version")
+    @field_validator("hostname", "machine_id_hash", "agent_version", mode="before")
     @classmethod
-    def _clean_manifest_text(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_manifest_text(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class SnapshotCreatedResponse(StrictBaseModel):

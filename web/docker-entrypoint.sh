@@ -17,13 +17,14 @@ while [ "$#" -gt 0 ]; do
 done
 
 upstream="${HOSTGRID_WEB_UPSTREAM_URL:-http://server:8000}"
-upstream="${upstream%/}"
 ca="${HOSTGRID_WEB_UPSTREAM_CA:-}"
 client_cert="${HOSTGRID_WEB_UPSTREAM_CLIENT_CERT:-}"
 client_key="${HOSTGRID_WEB_UPSTREAM_CLIENT_KEY:-}"
 conf_out="${HOSTGRID_NGINX_CONF_OUT:-/tmp/nginx-default.conf}"
 headers_out="${HOSTGRID_NGINX_HEADERS_OUT:-/tmp/nginx-security-headers.conf}"
 default_ca_bundle="${HOSTGRID_WEB_DEFAULT_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+auth_rate_rpm="${HOSTGRID_NGINX_AUTH_RATE_PER_MIN:-10}"
+auth_burst="${HOSTGRID_NGINX_AUTH_BURST:-10}"
 
 validate_safe_value() {
   case "$1" in
@@ -34,16 +35,57 @@ validate_safe_value() {
   esac
 }
 
+validate_positive_int() {
+  case "$1" in
+    ""|0*|*[!0-9]*)
+      echo "ERROR: $2 must be a positive integer." >&2
+      exit 2
+      ;;
+  esac
+}
+
 validate_safe_value "$upstream" "HOSTGRID_WEB_UPSTREAM_URL"
 validate_safe_value "$conf_out" "HOSTGRID_NGINX_CONF_OUT"
 validate_safe_value "$headers_out" "HOSTGRID_NGINX_HEADERS_OUT"
 validate_safe_value "$default_ca_bundle" "HOSTGRID_WEB_DEFAULT_CA_BUNDLE"
+validate_positive_int "$auth_rate_rpm" "HOSTGRID_NGINX_AUTH_RATE_PER_MIN"
+validate_positive_int "$auth_burst" "HOSTGRID_NGINX_AUTH_BURST"
 
 case "$upstream" in
   http://*|https://*) ;;
   *)
     echo "ERROR: HOSTGRID_WEB_UPSTREAM_URL must start with http:// or https://." >&2
     exit 2
+    ;;
+esac
+
+upstream_authority="${upstream#*://}"
+if [ -n "$upstream_authority" ]; then
+  upstream="${upstream%/}"
+  upstream_authority="${upstream#*://}"
+fi
+
+if [ -z "$upstream_authority" ]; then
+  echo "ERROR: HOSTGRID_WEB_UPSTREAM_URL must include a non-empty host authority." >&2
+  exit 2
+fi
+
+case "$upstream_authority" in
+  */*|:*|*:|*:*:*)
+    echo "ERROR: HOSTGRID_WEB_UPSTREAM_URL must be an origin (scheme://host[:port]) without path suffixes." >&2
+    exit 2
+    ;;
+esac
+
+case "$upstream_authority" in
+  *:*)
+    upstream_port="${upstream_authority#*:}"
+    case "$upstream_port" in
+      *[!0-9]*)
+        echo "ERROR: HOSTGRID_WEB_UPSTREAM_URL port must be numeric." >&2
+        exit 2
+        ;;
+    esac
     ;;
 esac
 
@@ -116,14 +158,14 @@ EOF
 }
 
 {
-  cat <<'EOF'
+  cat <<EOF
 client_body_temp_path /tmp/client_temp;
 proxy_temp_path /tmp/proxy_temp;
 fastcgi_temp_path /tmp/fastcgi_temp;
 uwsgi_temp_path /tmp/uwsgi_temp;
 scgi_temp_path /tmp/scgi_temp;
 
-limit_req_zone $binary_remote_addr zone=hostgrid_auth:10m rate=10r/m;
+limit_req_zone \$binary_remote_addr zone=hostgrid_auth:10m rate=${auth_rate_rpm}r/m;
 
 server {
     listen 8080;
@@ -136,23 +178,23 @@ server {
     client_max_body_size 55m;
 
     location = /api/v1/auth/login {
-        limit_req zone=hostgrid_auth burst=10 nodelay;
+        limit_req zone=hostgrid_auth burst=${auth_burst} nodelay;
         limit_req_status 429;
 EOF
   write_proxy_block "$upstream"
-  cat <<'EOF'
+  cat <<EOF
     }
 
     location = /api/v1/auth/mfa/verify {
-        limit_req zone=hostgrid_auth burst=10 nodelay;
+        limit_req zone=hostgrid_auth burst=${auth_burst} nodelay;
         limit_req_status 429;
 EOF
   write_proxy_block "$upstream"
-  cat <<'EOF'
+  cat <<EOF
     }
 
     location = /api/v1/enrollments/register {
-        limit_req zone=hostgrid_auth burst=10 nodelay;
+        limit_req zone=hostgrid_auth burst=${auth_burst} nodelay;
         limit_req_status 429;
 EOF
   write_proxy_block "$upstream"

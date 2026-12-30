@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_single_line
+from app.schemas.common import StrictBaseModel, normalize_single_line
 
 AlertEventType = Literal[
     "cve.critical_exposed",
@@ -27,10 +27,10 @@ class AlertWebhookCreateRequest(StrictBaseModel):
     events: list[AlertEventType] = Field(min_length=1, max_length=10)
     is_active: bool = True
 
-    @field_validator("name", "target_url")
+    @field_validator("name", "target_url", "secret", mode="before")
     @classmethod
-    def _clean_fields(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_fields(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
     @field_validator("events")
     @classmethod
@@ -47,10 +47,10 @@ class AlertWebhookUpdateRequest(StrictBaseModel):
     events: list[AlertEventType] | None = Field(default=None, min_length=1, max_length=10)
     is_active: bool | None = None
 
-    @field_validator("name", "target_url")
+    @field_validator("name", "target_url", "secret", mode="before")
     @classmethod
-    def _clean_optional_fields(cls, value: str | None) -> str | None:
-        return sanitize_single_line(value).strip() if value is not None else None
+    def _clean_optional_fields(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
     @field_validator("events")
     @classmethod
@@ -94,6 +94,8 @@ class MaintenancePruneResponse(StrictBaseModel):
     pruned_snapshots: int = 0
     pruned_alert_deliveries: int = 0
     pruned_idempotency_records: int = 0
+    pruned_background_jobs: int = 0
+    pruned_webhook_outbox: int = 0
     dry_run: bool = False
     executed_at: str
 

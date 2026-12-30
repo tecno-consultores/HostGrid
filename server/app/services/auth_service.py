@@ -40,7 +40,7 @@ DEFAULT_PASSWORD_HISTORY_DEPTH = 5
 async def _load_user_for_login(session: AsyncSession, username: str) -> User | None:
     stmt = select(User).where(User.username == username)
     if session.get_bind().dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update(key_share=True)
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
@@ -72,6 +72,23 @@ async def _ensure_token_active(
         )
 
 
+def _ensure_session_within_max_lifetime(
+    claims: dict[str, Any],
+    settings: Settings,
+) -> int:
+    now_ts = int(utc_now().timestamp())
+    session_started_at = int(claims.get("sat", claims.get("iat", now_ts)))
+    max_lifetime_sec = settings.hostgrid_session_max_lifetime_minutes * 60
+    if now_ts - session_started_at >= max_lifetime_sec:
+        raise DomainError(
+            status_code=401,
+            title="Session Expired",
+            detail="Absolute session lifetime reached; re-authentication required.",
+            error_type="urn:hostgrid:error:auth",
+        )
+    return session_started_at
+
+
 async def resolve_user_from_jwt(
     token: str,
     session: AsyncSession,
@@ -79,6 +96,7 @@ async def resolve_user_from_jwt(
 ) -> tuple[User, ActorContext]:
     """Validate JWT signature/version/revocation and resolve active human actor context."""
     claims = decode_access_token(token, settings.hostgrid_jwt_secret)
+    _ensure_session_within_max_lifetime(claims, settings)
     try:
         user_id = UUID(str(claims["sub"]))
     except (KeyError, ValueError) as exc:
@@ -165,7 +183,13 @@ async def _record_failed_attempt(
     max_attempts: int,
     lockout_minutes: int,
 ) -> None:
+    if user.locked_until is not None:
+        user.failed_attempts = 0
+        user.locked_until = None
     user.failed_attempts += 1
+    should_lock = user.failed_attempts >= max_attempts
+    if should_lock:
+        user.locked_until = utc_now() + timedelta(minutes=lockout_minutes)
     await append_audit_log(
         session,
         actor_id=user.id,
@@ -175,8 +199,7 @@ async def _record_failed_attempt(
         resource_id=str(user.id),
         details={"failed_attempts": user.failed_attempts, "max_attempts": max_attempts},
     )
-    if user.failed_attempts >= max_attempts:
-        user.locked_until = utc_now() + timedelta(minutes=lockout_minutes)
+    if should_lock:
         await append_audit_log(
             session,
             actor_id=user.id,
@@ -389,16 +412,8 @@ async def refresh_user_session(
 ) -> TokenResponse:
     """Rotate active JWT with sliding TTL, enforcing absolute session max lifetime."""
     claims = decode_access_token(raw_token, settings.hostgrid_jwt_secret)
-    now_ts = int(utc_now().timestamp())
-    session_started_at = int(claims.get("sat", claims.get("iat", now_ts)))
-    max_lifetime_sec = settings.hostgrid_session_max_lifetime_minutes * 60
-    if now_ts - session_started_at >= max_lifetime_sec:
-        raise DomainError(
-            status_code=401,
-            title="Session Expired",
-            detail="Absolute session lifetime reached; re-authentication required.",
-            error_type="urn:hostgrid:error:auth",
-        )
+    session_started_at = _ensure_session_within_max_lifetime(claims, settings)
+    max_exp_ts = session_started_at + (settings.hostgrid_session_max_lifetime_minutes * 60)
     previous_jti, _ = await _revoke_token_jti(
         session,
         settings=settings,
@@ -414,6 +429,7 @@ async def refresh_user_session(
         expire_minutes=settings.hostgrid_jwt_expire_minutes,
         token_version=user.token_version,
         session_started_at=session_started_at,
+        max_exp_ts=max_exp_ts,
     )
     await append_audit_log(
         session,
@@ -442,6 +458,16 @@ async def change_own_password(
 ) -> TokenResponse:
     """Rotate authenticated user's password, enforce history, revoke prior JWTs, and re-issue."""
     if not verify_password(payload.current_password, user.password_hash):
+        await append_audit_log(
+            session,
+            actor_id=actor.actor_id,
+            actor_username=actor.username,
+            action="auth.password_change_failed",
+            resource_type="user",
+            resource_id=str(user.id),
+            details={"reason": "invalid_current_password"},
+        )
+        await session.commit()
         raise DomainError(
             status_code=401,
             title="Unauthorized",

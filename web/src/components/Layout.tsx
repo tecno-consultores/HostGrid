@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   UploadCloud,
 } from "lucide-react";
+import { version as APP_VERSION } from "../../package.json";
 import { ApiError, hostGridApi } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import type { AuditVerifyResponse, MfaEnrollResponse } from "../types/api";
@@ -228,7 +229,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
               <ShieldCheck className="h-5 w-5 text-sky-400" aria-hidden="true" />
               <span>HostGrid</span>
               <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
-                v0.3
+                v{APP_VERSION}
               </span>
             </NavLink>
 
@@ -318,9 +319,9 @@ export function Layout({ children }: { readonly children: ReactNode }) {
         aria-labelledby="change-pw-title"
         className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
-        <h1 id="change-pw-title" className="text-base font-semibold text-slate-50">
+        <h2 id="change-pw-title" className="text-base font-semibold text-slate-50">
           Cambiar contraseña
-        </h1>
+        </h2>
         <p className="mt-1 text-xs text-slate-400">
           Al actualizar tu contraseña se invalidarán tus sesiones JWT anteriores (DISA STIG mín. 15 caracteres).
         </p>
@@ -348,6 +349,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
               autoComplete="current-password"
               required
               autoFocus
+              data-autofocus=""
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
               className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
@@ -397,7 +399,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
             <button
               type="submit"
               disabled={pwSaving}
-              className="min-h-7 rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="min-h-7 rounded bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             >
               {pwSaving ? "Guardando..." : "Actualizar contraseña"}
             </button>
@@ -411,9 +413,9 @@ export function Layout({ children }: { readonly children: ReactNode }) {
         aria-labelledby="mfa-dialog-title"
         className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
-        <h1 id="mfa-dialog-title" className="text-base font-semibold text-slate-50">
+        <h2 id="mfa-dialog-title" className="text-base font-semibold text-slate-50">
           {user?.mfa_enabled ? "Gestionar MFA TOTP (Activo)" : "Configurar MFA TOTP (RFC 6238)"}
-        </h1>
+        </h2>
         <p className="mt-1 text-xs text-slate-400">
           El secreto TOTP se protege cifrado en el Vault AES-256-GCM del Control Plane.
         </p>
@@ -523,7 +525,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
                   <button
                     type="submit"
                     disabled={mfaBusy}
-                    className="min-h-7 rounded bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                    className="min-h-7 rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                   >
                     {mfaBusy ? "Desactivando..." : "Desactivar MFA"}
                   </button>
@@ -596,7 +598,7 @@ export function Layout({ children }: { readonly children: ReactNode }) {
                 <button
                   type="submit"
                   disabled={mfaBusy}
-                  className="min-h-7 rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                  className="min-h-7 rounded bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
                 >
                   {mfaBusy ? "Confirmando..." : "Confirmar y activar MFA"}
                 </button>

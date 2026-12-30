@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
-import { Download, PackageCheck } from "lucide-react";
+import { Download, PackageCheck, RefreshCw } from "lucide-react";
 import { ApiError, hostGridApi } from "../../api/client";
 import { PaginationBar } from "../../components/PaginationBar";
 import type {
@@ -37,7 +37,9 @@ export function ToolBundlesSection({ isAdmin, onAnnounce }: ToolBundlesSectionPr
   const [bundlesTotal, setBundlesTotal] = useState(0);
   const [bundlesOffset, setBundlesOffset] = useState(0);
   const [bundlesLoading, setBundlesLoading] = useState(false);
+  const [bundlesError, setBundlesError] = useState<string | null>(null);
   const [busyBundleId, setBusyBundleId] = useState<string | null>(null);
+  const bundlesAbortRef = useRef<AbortController | null>(null);
 
   const bundleToolRef = useRef<HTMLInputElement | null>(null);
   const bundleVersionRef = useRef<HTMLInputElement | null>(null);
@@ -50,22 +52,32 @@ export function ToolBundlesSection({ isAdmin, onAnnounce }: ToolBundlesSectionPr
   const bundleVersionInvalid = bundleVersionTouched && bundleVersionBad;
 
   const loadBundles = useCallback(async (offset: number) => {
+    bundlesAbortRef.current?.abort();
+    const controller = new AbortController();
+    bundlesAbortRef.current = controller;
     setBundlesLoading(true);
+    setBundlesError(null);
     try {
-      const res = await hostGridApi.listToolBundles(BUNDLE_PAGE_LIMIT, offset);
+      const res = await hostGridApi.listToolBundles(BUNDLE_PAGE_LIMIT, offset, controller.signal);
       if (res && Array.isArray(res.items)) {
         setBundles(res.items);
         setBundlesTotal(typeof res.total === "number" ? res.total : res.items.length);
       }
-    } catch {
-      // Non-fatal catalog fetch failure
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setBundlesError(
+        err instanceof ApiError ? err.detail : "Error cargando catálogo de bundles portables."
+      );
     } finally {
-      setBundlesLoading(false);
+      if (!controller.signal.aborted) setBundlesLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadBundles(bundlesOffset);
+    return () => {
+      bundlesAbortRef.current?.abort();
+    };
   }, [loadBundles, bundlesOffset]);
 
   const handleBundleFileChange = (evt: ChangeEvent<HTMLInputElement>) => {
@@ -175,18 +187,34 @@ export function ToolBundlesSection({ isAdmin, onAnnounce }: ToolBundlesSectionPr
   return (
     <section
       aria-labelledby="tool-bundles-heading"
-      className="space-y-4 rounded-md border border-slate-800 bg-[#0f172a] p-4"
+      className="min-w-0 space-y-4 rounded-md border border-slate-800 bg-[#0f172a] p-4"
     >
-      <div className="flex items-center gap-2">
-        <PackageCheck className="h-5 w-5 text-sky-400" aria-hidden="true" />
-        <h2 id="tool-bundles-heading" className="text-sm font-semibold text-slate-100">
-          Registro de Bundles Portables Firmados (Lynis)
-        </h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <PackageCheck className="h-5 w-5 text-sky-400" aria-hidden="true" />
+          <h2 id="tool-bundles-heading" className="text-sm font-semibold text-slate-100">
+            Registro de Bundles Portables Firmados (Lynis)
+          </h2>
+        </div>
+        <button
+          type="button"
+          disabled={bundlesLoading}
+          onClick={() => void loadBundles(bundlesOffset)}
+          className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Actualizar bundles</span>
+        </button>
       </div>
 
       {bundleError && (
         <div role="alert" className="rounded border border-red-800 bg-red-950 p-3 text-xs text-red-200">
           {bundleError}
+        </div>
+      )}
+      {bundlesError && (
+        <div role="alert" className="rounded border border-red-800 bg-red-950 p-3 text-xs text-red-200">
+          {bundlesError}
         </div>
       )}
 
@@ -293,7 +321,7 @@ export function ToolBundlesSection({ isAdmin, onAnnounce }: ToolBundlesSectionPr
             aria-invalid={bundleFileError ? "true" : "false"}
             aria-describedby={bundleFileError ? "bundle-file-err" : undefined}
             onChange={handleBundleFileChange}
-            className="hg-field-control block w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 file:mr-3 file:rounded file:border-0 file:bg-slate-800 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-sky-300"
+            className="hg-field-control block w-full min-w-0 max-w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 file:mr-3 file:rounded file:border-0 file:bg-slate-800 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-sky-300"
           />
           {bundleFile && (
             <p className="mt-1 font-mono text-[11px] text-emerald-300">

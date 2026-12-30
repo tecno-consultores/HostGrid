@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Bell, RefreshCw } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
 import type { AlertDeliveryItem, AlertWebhookItem, BackgroundJobItem } from "../types/api";
@@ -109,13 +109,22 @@ export function OpsTelemetryPanel({
   const [deliveriesError, setDeliveriesError] = useState<string | null>(null);
   const [jobs, setJobs] = useState<readonly BackgroundJobItem[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
+  const [jobsLoading, setJobsLoading] = useState(false);
+  const [jobsError, setJobsError] = useState<string | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
 
-  const loadMetrics = useCallback(async (announce = false) => {
+  const metricsAbortRef = useRef<AbortController | null>(null);
+  const deliveriesAbortRef = useRef<AbortController | null>(null);
+  const jobsAbortRef = useRef<AbortController | null>(null);
+
+  const loadMetrics = useCallback(async () => {
+    metricsAbortRef.current?.abort();
+    const controller = new AbortController();
+    metricsAbortRef.current = controller;
     setMetricsLoading(true);
     setMetricsError(null);
     try {
-      const text = await hostGridApi.getOpsMetrics();
+      const text = await hostGridApi.getOpsMetrics(controller.signal);
       const parsed = parsePrometheusMetrics(text);
       if (parsed.seriesCount > 0 || text.includes("# TYPE")) {
         setRawMetrics(text);
@@ -124,38 +133,45 @@ export function OpsTelemetryPanel({
         setRawMetrics("");
         setParsedMetrics(null);
       }
-      if (announce) {
-        setStatusAnnouncement("Métricas operativas Prometheus actualizadas.");
-      }
     } catch (err) {
+      if (controller.signal.aborted) return;
       setMetricsError(
         err instanceof ApiError ? err.detail : "Error consultando métricas operativas."
       );
     } finally {
-      setMetricsLoading(false);
+      if (!controller.signal.aborted) {
+        setMetricsLoading(false);
+      }
     }
   }, []);
 
   const loadDeliveries = useCallback(
-    async (offset: number, announce = false) => {
+    async (offset: number) => {
       if (!showDeliveries) return;
+      deliveriesAbortRef.current?.abort();
+      const controller = new AbortController();
+      deliveriesAbortRef.current = controller;
       setDeliveriesLoading(true);
       setDeliveriesError(null);
       try {
-        const res = await hostGridApi.listAlertDeliveries(DELIVERY_PAGE_LIMIT, offset);
+        const res = await hostGridApi.listAlertDeliveries(
+          DELIVERY_PAGE_LIMIT,
+          offset,
+          controller.signal
+        );
         if (res && Array.isArray(res.items)) {
           setDeliveries(res.items);
           setDeliveriesTotal(typeof res.total === "number" ? res.total : res.items.length);
         }
-        if (announce) {
-          setStatusAnnouncement("Historial de entregas de webhooks actualizado.");
-        }
       } catch (err) {
+        if (controller.signal.aborted) return;
         setDeliveriesError(
           err instanceof ApiError ? err.detail : "Error consultando entregas de webhooks."
         );
       } finally {
-        setDeliveriesLoading(false);
+        if (!controller.signal.aborted) {
+          setDeliveriesLoading(false);
+        }
       }
     },
     [showDeliveries]
@@ -163,24 +179,68 @@ export function OpsTelemetryPanel({
 
   const loadJobs = useCallback(async () => {
     if (!showDeliveries) return;
-    const res = await hostGridApi.listOpsJobs(10, 0).catch(() => null);
-    if (res && Array.isArray(res.items) && res.items.every((j) => typeof j.job_type === "string")) {
-      setJobs(res.items);
-      setJobsTotal(typeof res.total === "number" ? res.total : res.items.length);
+    jobsAbortRef.current?.abort();
+    const controller = new AbortController();
+    jobsAbortRef.current = controller;
+    setJobsLoading(true);
+    setJobsError(null);
+    try {
+      const res = await hostGridApi.listOpsJobs(10, 0, controller.signal);
+      if (
+        res &&
+        Array.isArray(res.items) &&
+        res.items.every((j) => typeof j.job_type === "string")
+      ) {
+        setJobs(res.items);
+        setJobsTotal(typeof res.total === "number" ? res.total : res.items.length);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setJobsError(
+        err instanceof ApiError
+          ? err.detail
+          : "Error consultando cola de trabajos asíncronos."
+      );
+    } finally {
+      if (!controller.signal.aborted) {
+        setJobsLoading(false);
+      }
     }
   }, [showDeliveries]);
 
   useEffect(() => {
-    void loadMetrics(false);
+    void loadMetrics();
+    return () => {
+      metricsAbortRef.current?.abort();
+    };
   }, [loadMetrics, refreshToken]);
 
   useEffect(() => {
-    if (showDeliveries) {
-      void loadDeliveries(deliveriesOffset, false);
-      void loadJobs();
-    }
-  }, [loadDeliveries, loadJobs, deliveriesOffset, refreshToken, showDeliveries]);
+    if (!showDeliveries) return undefined;
+    void loadDeliveries(deliveriesOffset);
+    return () => {
+      deliveriesAbortRef.current?.abort();
+    };
+  }, [loadDeliveries, deliveriesOffset, refreshToken, showDeliveries]);
 
+  useEffect(() => {
+    if (!showDeliveries) return undefined;
+    void loadJobs();
+    return () => {
+      jobsAbortRef.current?.abort();
+    };
+  }, [loadJobs, refreshToken, showDeliveries]);
+
+  const handleManualRefresh = async () => {
+    const tasks: Promise<unknown>[] = [loadMetrics()];
+    if (showDeliveries) {
+      tasks.push(loadDeliveries(deliveriesOffset), loadJobs());
+    }
+    await Promise.allSettled(tasks);
+    setStatusAnnouncement("Telemetría operativa actualizada.");
+  };
+
+  const isRefreshing = metricsLoading || deliveriesLoading || jobsLoading;
   const webhookNameById = new Map(webhooks.map((w) => [w.id, w.name]));
 
   return (
@@ -201,20 +261,12 @@ export function OpsTelemetryPanel({
         </div>
         <button
           type="button"
-          disabled={metricsLoading || deliveriesLoading}
-          onClick={() => {
-            void loadMetrics(true);
-            if (showDeliveries) {
-              void loadDeliveries(deliveriesOffset, true);
-              void loadJobs();
-            }
-          }}
+          disabled={isRefreshing}
+          onClick={() => void handleManualRefresh()}
           className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>
-            {metricsLoading || deliveriesLoading ? "Actualizando..." : "Refrescar telemetría"}
-          </span>
+          <span>{isRefreshing ? "Actualizando..." : "Refrescar telemetría"}</span>
         </button>
       </div>
 
@@ -415,10 +467,19 @@ export function OpsTelemetryPanel({
               Jobs: {jobsTotal}
             </span>
           </div>
+          {jobsError && (
+            <div role="alert" className="rounded border border-red-800 bg-red-950 p-2 text-xs text-red-200">
+              {jobsError}
+            </div>
+          )}
           {jobs.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              No hay trabajos en segundo plano registrados todavía.
-            </p>
+            !jobsError && (
+              <p className="text-xs text-slate-400">
+                {jobsLoading
+                  ? "Cargando cola de trabajos asíncronos..."
+                  : "No hay trabajos en segundo plano registrados todavía."}
+              </p>
+            )
           ) : (
             <ul className="divide-y divide-slate-800 text-xs">
               {jobs.map((job) => (

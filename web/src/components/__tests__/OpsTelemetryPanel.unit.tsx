@@ -2,7 +2,11 @@
 
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AppRoutes } from "../../App";
+import { setStoredToken } from "../../api/client";
+import { AuthProvider } from "../../context/AuthContext";
 import { OpsTelemetryPanel } from "../OpsTelemetryPanel";
 import type { AlertDeliveryItem, AlertWebhookItem } from "../../types/api";
 
@@ -78,6 +82,7 @@ const SAMPLE_DELIVERIES: readonly AlertDeliveryItem[] = [
 ];
 
 afterEach(() => {
+  setStoredToken(null);
   vi.restoreAllMocks();
 });
 
@@ -241,5 +246,375 @@ describe("OpsTelemetryPanel", () => {
 
     render(<OpsTelemetryPanel webhooks={[]} showDeliveries={true} />);
     expect(await screen.findByText("Total: 4")).toBeInTheDocument();
+  });
+
+  it("H-05: surfaces /api/v1/ops/jobs errors via alert, disables refresh during jobsLoading, and cancels out-of-order delayed responses", async () => {
+    // 1. /ops/jobs failure (ApiError and generic Error) surfaces role="alert" instead of empty state
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      if (url.includes("/api/v1/alerts/deliveries")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 25, offset: 0 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ detail: "Cola de jobs no disponible" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    const rApiErr = render(<OpsTelemetryPanel webhooks={[]} />);
+    expect(await screen.findByText(/Cola de jobs no disponible/i)).toBeInTheDocument();
+    expect(screen.queryByText(/No hay trabajos en segundo plano/i)).not.toBeInTheDocument();
+    rApiErr.unmount();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      if (url.includes("/api/v1/alerts/deliveries")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [], total: 0, limit: 25, offset: 0 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return Promise.reject(new Error("jobs network error"));
+    });
+
+    const rNetErr = render(<OpsTelemetryPanel webhooks={[]} />);
+    expect(
+      await screen.findByText(/Error consultando cola de trabajos asíncronos/i)
+    ).toBeInTheDocument();
+    rNetErr.unmount();
+
+    // 2. Out-of-order delayed responses are aborted on refreshToken change & refresh button disabled during jobsLoading
+    const capturedSignals: { metrics: AbortSignal[]; deliveries: AbortSignal[]; jobs: AbortSignal[] } = {
+      metrics: [],
+      deliveries: [],
+      jobs: [],
+    };
+    let jobsCall = 0;
+    let resolveSlowJob!: (resp: Response) => void;
+    let metricsCall = 0;
+    let deliveriesCall = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const signal = init?.signal;
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        if (signal) capturedSignals.metrics.push(signal);
+        metricsCall += 1;
+        if (metricsCall === 1) {
+          return new Promise<Response>((_res, rej) => {
+            signal?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+          });
+        }
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      if (url.includes("/api/v1/alerts/deliveries")) {
+        if (signal) capturedSignals.deliveries.push(signal);
+        deliveriesCall += 1;
+        if (deliveriesCall === 1) {
+          return new Promise<Response>((_res, rej) => {
+            signal?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: SAMPLE_DELIVERIES, total: 4, limit: 25, offset: 0 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (signal) capturedSignals.jobs.push(signal);
+      jobsCall += 1;
+      if (jobsCall === 1) {
+        return new Promise<Response>((res, rej) => {
+          resolveSlowJob = res;
+          signal?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: "job-fresh",
+                job_type: "eol.reevaluate_fleet",
+                status: "completed",
+                progress_current: 2,
+                progress_total: 2,
+                attempts: 1,
+                max_attempts: 3,
+                result: null,
+                error_detail: null,
+                created_at: "2026-12-29T18:00:00Z",
+                updated_at: "2026-12-29T18:00:01Z",
+                finished_at: "2026-12-29T18:00:01Z",
+              },
+            ],
+            total: 1,
+            limit: 10,
+            offset: 0,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    const { rerender } = render(<OpsTelemetryPanel webhooks={SAMPLE_WEBHOOKS} refreshToken={0} />);
+    await waitFor(() => expect(capturedSignals.jobs).toHaveLength(1));
+    expect(screen.getByRole("button", { name: /Actualizando/i })).toBeDisabled();
+
+    // Supersede first slow batch with refreshToken=1 -> all 3 initial controllers must abort
+    rerender(<OpsTelemetryPanel webhooks={SAMPLE_WEBHOOKS} refreshToken={1} />);
+    expect(capturedSignals.metrics[0]?.aborted).toBe(true);
+    expect(capturedSignals.deliveries[0]?.aborted).toBe(true);
+    expect(capturedSignals.jobs[0]?.aborted).toBe(true);
+
+    // Late resolution of aborted job promise cannot overwrite fresh data
+    resolveSlowJob(new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 }));
+    expect(await screen.findByText("eol.reevaluate_fleet")).toBeInTheDocument();
+    expect(screen.getByText("12")).toBeInTheDocument();
+  });
+
+  it("M-10: /telemetry fetches webhooks for operator/admin and displays webhook names instead of UUID prefixes", async () => {
+    setStoredToken("jwt-op-telemetry");
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: "u-op",
+              username: "op_tel",
+              email: "op@example.local",
+              role: "operator",
+              is_active: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.startsWith("/api/v1/alerts/webhooks")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: SAMPLE_WEBHOOKS, total: 1, limit: 100, offset: 0 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      if (url.includes("/api/v1/alerts/deliveries")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: [SAMPLE_DELIVERIES[0]], total: 1, limit: 25, offset: 0 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ items: [], total: 0, limit: 10, offset: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    const rOk = render(
+      <MemoryRouter initialEntries={["/telemetry"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("SOC SIEM")).toBeInTheDocument();
+    expect(screen.queryByText("wh-11111")).not.toBeInTheDocument();
+    rOk.unmount();
+
+    // Error branches on /telemetry webhook lookup (ApiError, generic Error, non-array items, abort on unmount)
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: "u-op",
+              username: "op_tel",
+              email: "op@example.local",
+              role: "operator",
+              is_active: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.startsWith("/api/v1/alerts/webhooks")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "Fallo listado webhooks" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ items: [], total: 0, limit: 25, offset: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    const rErr1 = render(
+      <MemoryRouter initialEntries={["/telemetry"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText(/Fallo listado webhooks/i)).toBeInTheDocument();
+    rErr1.unmount();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: "u-op",
+              username: "op_tel",
+              email: "op@example.local",
+              role: "operator",
+              is_active: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.startsWith("/api/v1/alerts/webhooks")) {
+        return Promise.reject(new Error("wh net err"));
+      }
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ items: [], total: 0, limit: 25, offset: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    const rErr2 = render(
+      <MemoryRouter initialEntries={["/telemetry"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(
+      await screen.findByText(/Error cargando nombres de webhooks de alertas/i)
+    ).toBeInTheDocument();
+    rErr2.unmount();
+
+    // Non-array items fallback + unmount abort ignore
+    let capturedAbort: AbortSignal | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: "u-op",
+              username: "op_tel",
+              email: "op@example.local",
+              role: "operator",
+              is_active: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.startsWith("/api/v1/alerts/webhooks")) {
+        capturedAbort = init?.signal ?? undefined;
+        return new Promise<Response>((_res, rej) => {
+          init?.signal?.addEventListener("abort", () =>
+            rej(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      return Promise.resolve(new Response("", { status: 200 }));
+    });
+    const rAbort = render(
+      <MemoryRouter initialEntries={["/telemetry"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(capturedAbort).toBeDefined());
+    rAbort.unmount();
+    expect(capturedAbort?.aborted).toBe(true);
+
+    // Non-array webhooks items fallback
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: "u-op",
+              username: "op_tel",
+              email: "op@example.local",
+              role: "operator",
+              is_active: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.startsWith("/api/v1/alerts/webhooks")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ items: null }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (url.endsWith("/api/v1/ops/metrics")) {
+        return Promise.resolve(new Response(SAMPLE_PROMETHEUS, { status: 200 }));
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ items: [], total: 0, limit: 25, offset: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+    const rNullItems = render(
+      <MemoryRouter initialEntries={["/telemetry"]}>
+        <AuthProvider>
+          <AppRoutes />
+        </AuthProvider>
+      </MemoryRouter>
+    );
+    expect(await screen.findByText("12")).toBeInTheDocument();
+    rNullItems.unmount();
   });
 });

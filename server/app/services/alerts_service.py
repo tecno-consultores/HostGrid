@@ -73,6 +73,18 @@ def _validate_scheme(parsed: ParseResult, *, allow_insecure: bool) -> None:
     )
 
 
+def _ensure_idna_hostname(normalized: str) -> None:
+    try:
+        normalized.encode("idna")
+    except UnicodeError as exc:
+        raise DomainError(
+            status_code=422,
+            title="Invalid Webhook URL",
+            detail="Webhook target_url contains an invalid IDNA hostname.",
+            error_type="urn:hostgrid:error:webhook_ssrf_blocked",
+        ) from exc
+
+
 def _ensure_hostname_allowed(host: str, *, allow_private: bool) -> None:
     normalized = host.strip().lower()
     if not normalized:
@@ -84,6 +96,7 @@ def _ensure_hostname_allowed(host: str, *, allow_private: bool) -> None:
         )
     if _validate_ip_literal(normalized, allow_private=allow_private):
         return
+    _ensure_idna_hostname(normalized)
     if not allow_private and (
         normalized == "localhost" or normalized.endswith((".localhost", ".local"))
     ):
@@ -97,7 +110,7 @@ def _ensure_hostname_allowed(host: str, *, allow_private: bool) -> None:
 
 def _validate_port(parsed: ParseResult) -> None:
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise DomainError(
             status_code=422,
@@ -105,6 +118,13 @@ def _validate_port(parsed: ParseResult) -> None:
             detail="Webhook target_url contains an invalid port.",
             error_type="urn:hostgrid:error:webhook_ssrf_blocked",
         ) from exc
+    if port == 0:
+        raise DomainError(
+            status_code=422,
+            title="Invalid Webhook URL",
+            detail="Webhook target_url port must be between 1 and 65535.",
+            error_type="urn:hostgrid:error:webhook_ssrf_blocked",
+        )
 
 
 def validate_webhook_target_url(target_url: str, *, settings: Settings) -> str:
@@ -139,7 +159,7 @@ async def _resolve_safe_pinned_target(
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise DomainError(
             status_code=502,
             title="Webhook DNS Failure",
@@ -441,9 +461,9 @@ async def _post_signed_payload(
     if host_header:
         headers["Host"] = host_header
     extensions: dict[str, Any] = {}
-    if sni_hostname and request_url.startswith("https://"):
-        extensions["sni_hostname"] = sni_hostname.encode("idna")
     try:
+        if sni_hostname and request_url.startswith("https://"):
+            extensions["sni_hostname"] = sni_hostname.encode("idna")
         async with httpx.AsyncClient(
             timeout=timeout_sec,
             follow_redirects=False,

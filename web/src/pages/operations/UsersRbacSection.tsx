@@ -177,12 +177,24 @@ export function UsersRbacSection({
     }
   };
 
+  const wipeResetModal = () => {
+    setResetPasswordVal("");
+    setShowResetPw(false);
+    setResetError(null);
+    setResetTarget(null);
+  };
+
   const openResetPasswordModal = (target: UserProfile) => {
     setResetTarget(target);
     setResetPasswordVal("");
     setShowResetPw(false);
     setResetError(null);
     openModalDialog(resetDialogRef.current);
+  };
+
+  const closeResetPasswordModal = () => {
+    wipeResetModal();
+    closeModalDialog(resetDialogRef.current);
   };
 
   const handleConfirmResetPassword = async (evt: FormEvent<HTMLFormElement>) => {
@@ -199,7 +211,7 @@ export function UsersRbacSection({
       setNotice(
         `Contraseña de "${updated.username}" restablecida y sesiones previas revocadas.`
       );
-      closeModalDialog(resetDialogRef.current);
+      closeResetPasswordModal();
       await onReload();
     } catch (err) {
       setResetError(err instanceof ApiError ? err.detail : "Error restableciendo contraseña.");
@@ -536,12 +548,13 @@ export function UsersRbacSection({
 
       <dialog
         ref={resetDialogRef}
+        onClose={wipeResetModal}
         aria-labelledby="admin-reset-pw-title"
         className="w-full max-w-md rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
-        <h1 id="admin-reset-pw-title" className="text-base font-semibold text-slate-50">
+        <h2 id="admin-reset-pw-title" className="text-base font-semibold text-slate-50">
           Restablecer contraseña de {resetTarget?.username ?? "usuario"}
-        </h1>
+        </h2>
         <p className="mt-1 text-xs text-slate-400">
           Desbloquea la cuenta e invalida cualquier sesión JWT activa de este usuario.
         </p>
@@ -584,6 +597,7 @@ export function UsersRbacSection({
               minLength={15}
               required
               autoFocus
+              data-autofocus=""
               value={resetPasswordVal}
               onChange={(e) => setResetPasswordVal(e.target.value)}
               className="hg-field-control w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
@@ -593,7 +607,7 @@ export function UsersRbacSection({
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => closeModalDialog(resetDialogRef.current)}
+              onClick={closeResetPasswordModal}
               className="min-h-7 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             >
               Cancelar
@@ -601,7 +615,7 @@ export function UsersRbacSection({
             <button
               type="submit"
               disabled={resetSaving}
-              className="min-h-7 rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              className="min-h-7 rounded bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
             >
               {resetSaving ? "Restableciendo..." : "Confirmar restablecimiento"}
             </button>

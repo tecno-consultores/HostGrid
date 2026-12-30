@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { KeyRound, Trash2 } from "lucide-react";
+import { KeyRound, RefreshCw, Trash2 } from "lucide-react";
 import { ApiError, hostGridApi } from "../../api/client";
 import { CopyActionButton } from "../../components/CopyActionButton";
 import { PaginationBar } from "../../components/PaginationBar";
@@ -66,6 +66,8 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
   const [tokensTotal, setTokensTotal] = useState(0);
   const [tokensOffset, setTokensOffset] = useState(0);
   const [tokensLoading, setTokensLoading] = useState(false);
+  const [tokensError, setTokensError] = useState<string | null>(null);
+  const tokensAbortRef = useRef<AbortController | null>(null);
 
   const revokeDialogRef = useRef<HTMLDialogElement | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<EnrollmentTokenListItem | null>(null);
@@ -85,22 +87,41 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
   const enrollServerUrlInvalid = enrollServerUrlTouched && enrollServerUrlBad;
 
   const loadTokens = useCallback(async (offset: number) => {
+    tokensAbortRef.current?.abort();
+    const controller = new AbortController();
+    tokensAbortRef.current = controller;
     setTokensLoading(true);
+    setTokensError(null);
     try {
-      const res = await hostGridApi.listEnrollmentTokens(TOKEN_PAGE_LIMIT, offset);
+      const res = await hostGridApi.listEnrollmentTokens(
+        TOKEN_PAGE_LIMIT,
+        offset,
+        controller.signal
+      );
       if (res && Array.isArray(res.items)) {
+        const total = typeof res.total === "number" ? res.total : res.items.length;
+        if (res.items.length === 0 && total > 0 && offset > 0) {
+          setTokensOffset(Math.max(0, offset - TOKEN_PAGE_LIMIT));
+          return;
+        }
         setTokens(res.items);
-        setTokensTotal(typeof res.total === "number" ? res.total : res.items.length);
+        setTokensTotal(total);
       }
-    } catch {
-      // Keep UI usable if list fails transiently
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setTokensError(
+        err instanceof ApiError ? err.detail : "Error cargando tokens de enrolamiento."
+      );
     } finally {
-      setTokensLoading(false);
+      if (!controller.signal.aborted) setTokensLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadTokens(tokensOffset);
+    return () => {
+      tokensAbortRef.current?.abort();
+    };
   }, [loadTokens, tokensOffset]);
 
   const handleIssueToken = async (evt: FormEvent<HTMLFormElement>) => {
@@ -155,7 +176,11 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
       await hostGridApi.deleteEnrollmentToken(revokeTarget.id);
       closeModalDialog(revokeDialogRef.current);
       setRevokeTarget(null);
-      await loadTokens(tokensOffset);
+      if (tokens.length === 1 && tokensOffset > 0) {
+        setTokensOffset(Math.max(0, tokensOffset - TOKEN_PAGE_LIMIT));
+      } else {
+        await loadTokens(tokensOffset);
+      }
     } catch (err) {
       setEnrollError(err instanceof ApiError ? err.detail : "Error revocando token.");
       closeModalDialog(revokeDialogRef.current);
@@ -174,18 +199,34 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
   return (
     <section
       aria-labelledby="enrollment-tokens-heading"
-      className="space-y-4 rounded-md border border-slate-800 bg-[#0f172a] p-4"
+      className="min-w-0 space-y-4 rounded-md border border-slate-800 bg-[#0f172a] p-4"
     >
-      <div className="flex items-center gap-2">
-        <KeyRound className="h-5 w-5 text-sky-400" aria-hidden="true" />
-        <h2 id="enrollment-tokens-heading" className="text-sm font-semibold text-slate-100">
-          Tokens de Enrolamiento de Agentes
-        </h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <KeyRound className="h-5 w-5 text-sky-400" aria-hidden="true" />
+          <h2 id="enrollment-tokens-heading" className="text-sm font-semibold text-slate-100">
+            Tokens de Enrolamiento de Agentes
+          </h2>
+        </div>
+        <button
+          type="button"
+          disabled={tokensLoading}
+          onClick={() => void loadTokens(tokensOffset)}
+          className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Actualizar tokens</span>
+        </button>
       </div>
 
       {enrollError && (
         <div role="alert" className="rounded border border-red-800 bg-red-950 p-3 text-xs text-red-200">
           {enrollError}
+        </div>
+      )}
+      {tokensError && (
+        <div role="alert" className="rounded border border-red-800 bg-red-950 p-3 text-xs text-red-200">
+          {tokensError}
         </div>
       )}
 
@@ -441,12 +482,13 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
 
       <dialog
         ref={revokeDialogRef}
+        onClose={() => setRevokeTarget(null)}
         aria-labelledby="revoke-token-title"
         className="w-full max-w-md rounded-lg border border-red-800 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
       >
-        <h1 id="revoke-token-title" className="text-base font-semibold text-slate-50">
+        <h2 id="revoke-token-title" className="text-base font-semibold text-slate-50">
           Revocar token {revokeTarget?.label}
-        </h1>
+        </h2>
         <p className="mt-2 text-xs text-slate-300">
           El token dejará de ser válido para nuevos enrolamientos de agentes inmediatamente.
         </p>
@@ -454,6 +496,7 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
           <button
             type="button"
             autoFocus
+            data-autofocus=""
             onClick={() => closeModalDialog(revokeDialogRef.current)}
             className="min-h-7 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200"
           >
@@ -463,7 +506,7 @@ export function EnrollmentTokensSection({ onAnnounce }: EnrollmentTokensSectionP
             type="button"
             disabled={revoking}
             onClick={() => void handleConfirmRevoke()}
-            className="min-h-7 rounded bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+            className="min-h-7 rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50"
           >
             {revoking ? "Revocando..." : "Confirmar revocación de token"}
           </button>

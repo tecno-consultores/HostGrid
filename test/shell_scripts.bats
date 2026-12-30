@@ -458,6 +458,13 @@ case "$*" in
     done
     ;;
   *"image --input /img-scan/"*)
+    case " $* " in
+      *" --cap-drop=ALL "*) ;;
+      *)
+        echo "ERROR: Trivy OCI scan container missing --cap-drop=ALL" >&2
+        exit 1
+        ;;
+    esac
     scan_host=""
     input_arg=""
     prev=""
@@ -632,10 +639,13 @@ printf 'docker %s\n' "$*"
 exit 0
 EOF
   chmod 0755 "$tmpdir/docker"
-  run env PATH="$tmpdir:$PATH" HOSTGRID_PATCH_TMP_BASE="$tmpdir" bash scripts/test-patching-real-distros.sh
+  run env -u HOSTGRID_PATCH_TMP_BASE -u TMPDIR PATH="$tmpdir:$PATH" bash scripts/test-patching-real-distros.sh
   [ "$status" -eq 0 ]
+  [[ "$output" == *"/tmp/hostgrid-patch-real."*":/out"* ]]
+  [[ "$output" == *"--cap-drop=ALL"* ]]
   [[ "$output" == *"updater-real.test"* ]]
   [[ "$output" == *"HOSTGRID_REAL_DEB_TEST=1"* ]]
+  [ -z "$(find . -maxdepth 1 -name '.tmp-patch-real-*' -print)" ]
   rm -rf "$tmpdir"
 }
 
@@ -736,6 +746,13 @@ EOF
   run env PATH="$tmpdir:$PATH" bash scripts/test-postgres.sh
   [ "$status" -eq 0 ]
   grep -Fq 'pg_isready -h 127.0.0.1 -U hostgrid -d hostgrid_test' "$tmpdir/docker.log"
+  grep -Fq 'sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d' "$tmpdir/docker.log"
+  grep -Fq 'uv sync --frozen --all-extras --no-install-project -q' "$tmpdir/docker.log"
+  grep -Fq '/src/uv.lock' "$tmpdir/docker.log"
+  grep -Fq -- '--cap-drop=ALL' "$tmpdir/docker.log"
+  grep -Fq -- '--cap-add=CHOWN' "$tmpdir/docker.log"
+  ! grep -Fq 'pip install' "$tmpdir/docker.log"
+  grep -Fq 'PY_UV_IMAGE="$(PY_UV_IMAGE)"' Makefile
   rm -rf "$tmpdir"
 }
 
@@ -784,6 +801,7 @@ EOF
   # Explicit read-only target `help` is allowed via socketless --network none container
   run env PATH="$tmpdir/bin" bash scripts/make-in-docker.sh help
   [ "$status" -eq 0 ]
+  grep -Fq 'docker build -q -t hostgrid-make:local -' "$tmpdir/docker.log"
   grep -Fq -- '--network none' "$tmpdir/docker.log"
   ! grep -Fq '/var/run/docker.sock' "$tmpdir/docker.log"
   rm -rf "$tmpdir"
@@ -847,6 +865,7 @@ EOF
   tmpdir="$(mktemp -d /tmp/hostgrid-pkg-prerm.XXXXXX)"
   mkdir -p "$tmpdir/bin" "$tmpdir/run-systemd"
   sed -n '/^write_service_prerm()/,/^}/p' tools-packaging/build_linux_packages.sh > "$tmpdir/funcs.sh"
+  sed -n '/^write_relay_post_body()/,/^}/p' tools-packaging/build_linux_packages.sh >> "$tmpdir/funcs.sh"
   sed -n '/^write_relay_postinst()/,/^}/p' tools-packaging/build_linux_packages.sh >> "$tmpdir/funcs.sh"
 
   sh -c '. "$1"; write_service_prerm hostgrid-agent "$2"; write_relay_postinst "$3"' _ \
@@ -1187,15 +1206,15 @@ EOF
   rm -rf "$tmpdir"
 }
 
-@test "deploy/install-host.sh ensure_relay_user creates hostgrid group and user across GNU and Alpine toolsets" {
+@test "deploy/install-host.sh ensure_relay_user creates hostgrid group and user across GNU, Debian, and BusyBox/Alpine toolsets" {
   tmpdir="$(mktemp -d /tmp/hostgrid-install-relay.XXXXXX)"
   printf '#!/bin/sh\nexit 0\n' > "$tmpdir/fake-relay"
   chmod 0755 "$tmpdir/fake-relay"
 
-  for mode in gnu alpine_with_group alpine_no_group; do
+  for mode in gnu debian_with_group debian_no_group alpine_with_group alpine_no_group; do
     mb="$tmpdir/inst-$mode"
     mkdir -p "$mb"
-    for tool in sh bash dirname mkdir chmod cp chown sed; do
+    for tool in sh bash dirname mkdir chmod cp chown sed grep; do
       tp="$(command -v "$tool" 2>/dev/null || true)"
       [ -n "$tp" ] && ln -sf "$tp" "$mb/$tool"
     done
@@ -1211,6 +1230,32 @@ EOF
       printf '#!/bin/sh\nexit 0\n' > "$mb/groupadd"
       printf '#!/bin/sh\nexit 0\n' > "$mb/useradd"
       chmod 0755 "$mb/getent" "$mb/groupadd" "$mb/useradd"
+    elif [ "$mode" = "debian_with_group" ]; then
+      cat > "$mb/getent" <<EOF
+#!/bin/sh
+if [ -f "$mb/getent.seen" ]; then exit 0; fi
+: > "$mb/getent.seen"
+exit 2
+EOF
+      cat > "$mb/addgroup" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then printf 'Usage: addgroup --system GROUP\n'; exit 0; fi
+exit 0
+EOF
+      cat > "$mb/adduser" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then printf 'Usage: adduser --system --ingroup GROUP USER\n'; exit 0; fi
+exit 0
+EOF
+      chmod 0755 "$mb/getent" "$mb/addgroup" "$mb/adduser"
+    elif [ "$mode" = "debian_no_group" ]; then
+      printf '#!/bin/sh\nexit 2\n' > "$mb/getent"
+      cat > "$mb/adduser" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then printf 'Usage: adduser --system --group USER\n'; exit 0; fi
+exit 0
+EOF
+      chmod 0755 "$mb/getent" "$mb/adduser"
     elif [ "$mode" = "alpine_with_group" ]; then
       cat > "$mb/getent" <<EOF
 #!/bin/sh
@@ -1218,12 +1263,33 @@ if [ -f "$mb/getent.seen" ]; then exit 0; fi
 : > "$mb/getent.seen"
 exit 2
 EOF
-      printf '#!/bin/sh\nexit 0\n' > "$mb/addgroup"
-      printf '#!/bin/sh\nexit 0\n' > "$mb/adduser"
+      cat > "$mb/addgroup" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then printf 'BusyBox v1.37 addgroup [-g GID] [-S] GROUP\n' >&2; exit 1; fi
+for a in "$@"; do
+  case "$a" in --*) printf 'BusyBox addgroup rejects GNU flag: %s\n' "$a" >&2; exit 99 ;; esac
+done
+exit 0
+EOF
+      cat > "$mb/adduser" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then printf 'BusyBox v1.37 adduser [-h DIR] [-G GRP] [-S] [-D] [-H] [-s SHELL] USER\n' >&2; exit 1; fi
+for a in "$@"; do
+  case "$a" in --*) printf 'BusyBox adduser rejects GNU flag: %s\n' "$a" >&2; exit 99 ;; esac
+done
+exit 0
+EOF
       chmod 0755 "$mb/getent" "$mb/addgroup" "$mb/adduser"
     else
       printf '#!/bin/sh\nexit 2\n' > "$mb/getent"
-      printf '#!/bin/sh\nexit 0\n' > "$mb/adduser"
+      cat > "$mb/adduser" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then printf 'BusyBox v1.37 adduser [-h DIR] [-G GRP] [-S] [-D] [-H] [-s SHELL] USER\n' >&2; exit 1; fi
+for a in "$@"; do
+  case "$a" in --*) printf 'BusyBox adduser rejects GNU flag: %s\n' "$a" >&2; exit 99 ;; esac
+done
+exit 0
+EOF
       chmod 0755 "$mb/getent" "$mb/adduser"
     fi
 
@@ -1232,11 +1298,27 @@ EOF
     if [ "$mode" = "gnu" ]; then
       [[ "$output" == *"[dry-run] groupadd --system hostgrid"* ]]
       [[ "$output" == *"[dry-run] useradd --system -g hostgrid"* ]]
-    elif [ "$mode" = "alpine_with_group" ]; then
+    elif [ "$mode" = "debian_with_group" ]; then
       [[ "$output" == *"[dry-run] addgroup --system hostgrid"* ]]
       [[ "$output" == *"[dry-run] adduser --system --ingroup hostgrid"* ]]
-    else
+    elif [ "$mode" = "debian_no_group" ]; then
       [[ "$output" == *"[dry-run] adduser --system --group"* ]]
+    elif [ "$mode" = "alpine_with_group" ]; then
+      [[ "$output" == *"[dry-run] addgroup -S hostgrid"* ]]
+      [[ "$output" == *"[dry-run] adduser -S -G hostgrid -H -D -s /sbin/nologin hostgrid"* ]]
+      [[ "$output" != *"--system"* ]]
+      [[ "$output" != *"--ingroup"* ]]
+      # Direct execution against strict BusyBox stubs must exit 0 (fails with 99 if any GNU flag leaks)
+      rm -f "$mb/getent.seen"
+      sed -n '/^ensure_relay_user()/,/^}/p' deploy/install-host.sh > "$tmpdir/fn-relay.sh"
+      run env PATH="$mb" sh -c 'run_cmd() { "$@"; }; . "$1"; ensure_relay_user' _ "$tmpdir/fn-relay.sh"
+      [ "$status" -eq 0 ]
+    else
+      [[ "$output" == *"[dry-run] adduser -S -H -D -s /sbin/nologin hostgrid"* ]]
+      [[ "$output" != *"--system"* ]]
+      sed -n '/^ensure_relay_user()/,/^}/p' deploy/install-host.sh > "$tmpdir/fn-relay.sh"
+      run env PATH="$mb" sh -c 'run_cmd() { "$@"; }; . "$1"; ensure_relay_user' _ "$tmpdir/fn-relay.sh"
+      [ "$status" -eq 0 ]
     fi
   done
   rm -rf "$tmpdir"
@@ -1293,7 +1375,14 @@ case "$*" in
     exit 0
     ;;
   *"probe-a"*)
-    exit 99
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "-v" ]; then
+        case "$a" in *:/state) printf 'mock-enroll-token\n' > "${a%:/state}/enroll_token" ;; esac
+      fi
+      prev="$a"
+    done
+    exit 0
     ;;
 esac
 exit 0
@@ -1309,11 +1398,544 @@ EOF
   grep -Fq "up --no-start" "$tmpdir/e2e-fail.log"
   grep -Fq "network connect" "$tmpdir/e2e-fail.log"
 
-  # Pass hostgrid_app verification and proceed to Phase A probe
+  # Pass hostgrid_app verification and execute full E2E orchestration through Phase D5
   run env PATH="$tmpdir/e2e-bin:$PATH" E2E_LOG="$tmpdir/e2e-ok.log" MOCK_DB_USER="hostgrid_app" \
     bash scripts/integration-e2e.sh
-  [ "$status" -eq 99 ]
+  [ "$status" -eq 0 ]
   grep -Fq "probe-a" "$tmpdir/e2e-ok.log"
+  grep -Fq "probe-d5" "$tmpdir/e2e-ok.log"
+  grep -Fq "alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e" "$tmpdir/e2e-ok.log"
+  # Every docker run invocation inside integration-e2e.sh must drop all Linux capabilities
+  run_lines="$(grep '^docker run ' "$tmpdir/e2e-ok.log")"
+  [ -n "$run_lines" ]
+  while IFS= read -r rl; do
+    [[ "$rl" == *"--cap-drop=ALL"* ]]
+  done <<< "$run_lines"
+
+  rm -rf "$tmpdir"
+}
+
+@test "Alpine 3.25 digest parity, logrotate maxsize, .dockerignore hardening, and compose/env alignment" {
+  canonical_alpine="alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
+  for ref_file in \
+    relay/Dockerfile \
+    deploy/Dockerfile.make \
+    deploy/Dockerfile.packager \
+    scripts/integration-e2e.sh \
+    scripts/limpieza.sh; do
+    grep -Fq "$canonical_alpine" "$ref_file"
+  done
+  grep -Fq 'apk upgrade --no-cache' deploy/Dockerfile.make
+  grep -Fq 'apk upgrade --no-cache' deploy/Dockerfile.packager
+
+  # M-03: logrotate uses daily + maxsize 10M + copytruncate without contradictory size/create
+  grep -Eq '^[[:space:]]*daily$' deploy/logrotate/hostgrid-agent
+  grep -Eq '^[[:space:]]*maxsize 10M$' deploy/logrotate/hostgrid-agent
+  grep -Eq '^[[:space:]]*copytruncate$' deploy/logrotate/hostgrid-agent
+  ! grep -Eq '^[[:space:]]*size[[:space:]]' deploy/logrotate/hostgrid-agent
+  ! grep -Eq '^[[:space:]]*create[[:space:]]' deploy/logrotate/hostgrid-agent
+
+  # L-06: hardened root .dockerignore + env/compose alignment
+  for pat in '.env' '.env.*' '*.key' '*.pem' '*.crt' 'tools-packaging/keys/' '**/.venv/' '*.db' '*.sqlite*' '.tmp-*/'; do
+    grep -Fqx "$pat" .dockerignore
+  done
+  grep -Fq 'HOSTGRID_SESSION_MAX_LIFETIME_MINUTES' deploy/.env.example
+  grep -Fq 'HOSTGRID_WORKER_POLL_INTERVAL_SEC' deploy/.env.example
+  grep -Fq 'HOSTGRID_SESSION_MAX_LIFETIME_MINUTES' deploy/docker-compose.yml
+  grep -Fq 'HOSTGRID_WORKER_POLL_INTERVAL_SEC' deploy/docker-compose.yml
+  # Standalone worker service in deploy/docker-compose.yml must not declare HOSTGRID_METRICS_MULTIPROC_DIR
+  worker_block="$(awk '/^  worker:/{f=1} /^  web:/{f=0} f' deploy/docker-compose.yml)"
+  [[ "$worker_block" != *"HOSTGRID_METRICS_MULTIPROC_DIR"* ]]
+
+  # L-01 / L-04 / L-05 checks
+  grep -Fq 'sinfallas/base-node-ionic:26@sha256:3349056a95914ff0d8ea2373ef21f9519d2350c5fbf14cbc99b5b87b1904ccf9' docker-compose.qa.yml
+  grep -Fq 'HOSTGRID_AUDIT_HMAC_KEY:' docker-compose.qa.yml
+  grep -Fq '/reports/k6-smoke-summary.json' docker-compose.qa.yml
+  grep -Fq '/reports/k6-fleet-summary.json' docker-compose.qa.yml
+  grep -Fq 'HOSTGRID_E2E_VAULT_KEYRING_JSON:?' deploy/docker-compose.integration.yml
+  grep -Fq 'qa-contracts' Makefile
+}
+
+@test "scripts/auditar-infra.sh enforces QA-DOCKER-LOOP-01 on integration files and hardens Trivy flags under bash kcov" {
+  run bash scripts/auditar-infra.sh --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"auditar-infra.sh"* ]]
+
+  run bash scripts/auditar-infra.sh --unknown-flag
+  [ "$status" -eq 1 ]
+
+  run bash scripts/auditar-infra.sh --static-only
+  [ "$status" -eq 0 ]
+
+  tmpdir="$(mktemp -d /tmp/hostgrid-auditar-test.XXXXXX)"
+  mkdir -p "$tmpdir/deploy" "$tmpdir/scripts" "$tmpdir/bin" "$tmpdir/cache"
+
+  # Catch restart: unless-stopped in docker-compose.integration.yml
+  cat > "$tmpdir/deploy/docker-compose.integration.yml" <<'EOF'
+services:
+  server:
+    restart: unless-stopped
+EOF
+  run env HOSTGRID_REPO_ROOT="$tmpdir" bash scripts/auditar-infra.sh --static-only
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"QA-DOCKER-LOOP-01"* ]]
+
+  # Fix integration compose, break scripts/integration-e2e.sh missing --wait-timeout
+  printf 'services:\n  server:\n    restart: "no"\n' > "$tmpdir/deploy/docker-compose.integration.yml"
+  cat > "$tmpdir/scripts/integration-e2e.sh" <<'EOF'
+#!/bin/sh
+docker compose -f deploy/docker-compose.integration.yml up -d --wait
+EOF
+  run env HOSTGRID_REPO_ROOT="$tmpdir" bash scripts/auditar-infra.sh --static-only
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"QA-DOCKER-LOOP-01"* ]]
+
+  # Fix script, verify full Trivy invocation flags via stubbed docker
+  printf '#!/bin/sh\ndocker compose -f deploy/docker-compose.integration.yml up -d --wait --wait-timeout 60\n' > "$tmpdir/scripts/integration-e2e.sh"
+  cp .trivy.yaml "$tmpdir/.trivy.yaml"
+  cat > "$tmpdir/bin/docker" <<EOF
+#!/bin/sh
+printf 'docker %s\n' "\$*" >> "$tmpdir/docker.log"
+exit 0
+EOF
+  chmod 0755 "$tmpdir/bin/docker"
+
+  run env HOSTGRID_REPO_ROOT="$tmpdir" QA11X_TRIVY_CACHE_DIR="$tmpdir/cache" PATH="$tmpdir/bin:$PATH" bash scripts/auditar-infra.sh --force
+  [ "$status" -eq 0 ]
+  grep -Fq -- '--cap-drop=ALL' "$tmpdir/docker.log"
+  grep -Fq -- '--cpus=2 --memory=2g --pids-limit=256' "$tmpdir/docker.log"
+  grep -Fq -- '--network none' "$tmpdir/docker.log"
+  grep -Fq -- 'config . --quiet --config .trivy.yaml --timeout 10m' "$tmpdir/docker.log"
+  grep -Fq -- '--scanners vuln,secret' "$tmpdir/docker.log"
+  rm -rf "$tmpdir"
+}
+
+@test "scripts/limpieza.sh enforces --yes for --docker-prune, preserves reports by default, and prunes deploy/certs from chown" {
+  run bash scripts/limpieza.sh --docker-prune
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--yes"* ]]
+
+  run bash scripts/limpieza.sh --unknown-flag
+  [ "$status" -eq 1 ]
+
+  tmpdir="$(mktemp -d /tmp/hostgrid-limpieza-test.XXXXXX)"
+  mkdir -p "$tmpdir/repo/.pytest_cache" "$tmpdir/repo/reports" "$tmpdir/repo/deploy/certs" "$tmpdir/bin" "$tmpdir/home" "$tmpdir/tmp"
+  printf 'cache\n' > "$tmpdir/repo/.pytest_cache/data"
+  printf '{"ok":true}\n' > "$tmpdir/repo/reports/zap-report.json"
+  printf 'cert\n' > "$tmpdir/repo/deploy/certs/server.key"
+  cat > "$tmpdir/bin/docker" <<EOF
+#!/bin/sh
+printf 'docker %s\n' "\$*" >> "$tmpdir/docker.log"
+exit 0
+EOF
+  chmod 0755 "$tmpdir/bin/docker"
+
+  # Default L1 cleanup removes caches, preserves reports/ and deploy/certs, and prunes deploy/certs in Alpine chown
+  run env HOSTGRID_REPO_ROOT="$tmpdir/repo" HOME="$tmpdir/home" TMPDIR="$tmpdir/tmp" PATH="$tmpdir/bin:$PATH" bash scripts/limpieza.sh
+  [ "$status" -eq 0 ]
+  [ ! -e "$tmpdir/repo/.pytest_cache" ]
+  [ -f "$tmpdir/repo/reports/zap-report.json" ]
+  [ -f "$tmpdir/repo/deploy/certs/server.key" ]
+  grep -Fq 'alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e' "$tmpdir/docker.log"
+  grep -Fq -- '-path "/workspace/deploy/certs"' "$tmpdir/docker.log"
+
+  # --include-reports removes L2 reports while preserving deploy/certs
+  run env HOSTGRID_REPO_ROOT="$tmpdir/repo" HOME="$tmpdir/home" TMPDIR="$tmpdir/tmp" PATH="$tmpdir/bin:$PATH" bash scripts/limpieza.sh --include-reports
+  [ "$status" -eq 0 ]
+  [ ! -e "$tmpdir/repo/reports" ]
+  [ -f "$tmpdir/repo/deploy/certs/server.key" ]
+  rm -rf "$tmpdir"
+}
+
+@test "agentless/collect_posix.sh C-02 and H-01 never invoke dangerous SysVinit scripts or disabled host binaries" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-c02h01.XXXXXX)"
+  mkdir -p "$tmpdir/sysv/etc/init.d" "$tmpdir/sysv/proc/1234" "$tmpdir/sd/run/systemd/system" "$tmpdir/bin"
+
+  for bad in halt reboot rc rcS; do
+    cat > "$tmpdir/sysv/etc/init.d/$bad" <<EOF
+#!/bin/sh
+printf 'INVOKED:%s\n' "$bad" >> "$tmpdir/sentinel.log"
+exit 0
+EOF
+    chmod 0755 "$tmpdir/sysv/etc/init.d/$bad"
+  done
+  cat > "$tmpdir/sysv/etc/init.d/sshd" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "status" ]; then exit 0; fi
+exit 1
+EOF
+  chmod 0755 "$tmpdir/sysv/etc/init.d/sshd"
+
+  for runner in sh bash; do
+    run env HOSTGRID_ROOT_DIR="$tmpdir/sysv" HOSTGRID_DISABLE_HOST_BINARIES=0 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [ ! -e "$tmpdir/sentinel.log" ]
+    [[ "$output" == *'"name":"sshd","state":"running","init_system":"sysvinit"'* ]]
+    [[ "$output" != *'"name":"halt"'* ]]
+    [[ "$output" != *'"name":"reboot"'* ]]
+    [[ "$output" != *'"name":"rc"'* ]]
+    [[ "$output" != *'"name":"rcS"'* ]]
+  done
+
+  # H-01: HOSTGRID_DISABLE_HOST_BINARIES=1 must never execute systemctl or /etc/init.d/demo and must fall back to /proc/PID/comm
+  cat > "$tmpdir/bin/systemctl" <<EOF
+#!/bin/sh
+printf 'SYSTEMCTL_CALLED\n' >> "$tmpdir/sd_called.log"
+printf 'sshd.service loaded active running OpenSSH Daemon\n'
+EOF
+  chmod 0755 "$tmpdir/bin/systemctl"
+
+  for runner in sh bash; do
+    run env PATH="$tmpdir/bin:$PATH" HOSTGRID_ROOT_DIR="$tmpdir/sd" HOSTGRID_DISABLE_HOST_BINARIES=1 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [ ! -e "$tmpdir/sd_called.log" ]
+    [[ "$output" == *'"systemd_security":{"status":"not_supported_on_os"'* ]]
+    [[ "$output" == *'"services":[]'* ]]
+  done
+
+  # Also verify systemd enabled path under bash (kcov-traced)
+  run env PATH="$tmpdir/bin:$PATH" HOSTGRID_ROOT_DIR="$tmpdir/sd" HOSTGRID_DISABLE_HOST_BINARIES=0 bash agentless/collect_posix.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"systemd_security":{"status":"supported","binary":"systemctl"'* ]]
+  [[ "$output" == *'"name":"sshd","state":"running","init_system":"systemd"'* ]]
+
+  mkdir -p "$tmpdir/demo/etc/init.d" "$tmpdir/demo/proc/4242"
+  cat > "$tmpdir/demo/etc/init.d/demo" <<EOF
+#!/bin/sh
+printf 'DEMO_INIT_CALLED\n' >> "$tmpdir/demo_called.log"
+exit 1
+EOF
+  chmod 0755 "$tmpdir/demo/etc/init.d/demo"
+  printf 'demo\n' > "$tmpdir/demo/proc/4242/comm"
+
+  for runner in sh bash; do
+    run env HOSTGRID_ROOT_DIR="$tmpdir/demo" HOSTGRID_DISABLE_HOST_BINARIES=1 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [ ! -e "$tmpdir/demo_called.log" ]
+    [[ "$output" == *'"name":"demo","state":"running","init_system":"sysvinit"'* ]]
+  done
+
+  rm -rf "$tmpdir"
+}
+
+@test "agentless/collect_posix.sh H-08 SSH Match cutoff and H-09 DEB822 multi-line URIs work under sh and bash" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-h08h09.XXXXXX)"
+  mkdir -p "$tmpdir/etc/ssh" "$tmpdir/etc/apt/sources.list.d"
+
+  cat > "$tmpdir/etc/ssh/sshd_config" <<'EOF'
+PasswordAuthentication=yes
+Match User backup
+    PermitRootLogin yes
+    PasswordAuthentication no
+EOF
+
+  cat > "$tmpdir/etc/apt/sources.list.d/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+ http://security.ubuntu.com/ubuntu/
+Suites: noble noble-updates
+Components: main universe
+
+Enabled: no
+Types: deb
+URIs: http://disabled.example.invalid/ubuntu/
+Suites: noble
+Components: main
+EOF
+
+  for runner in sh bash; do
+    run env HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=1 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"ssh.PasswordAuthentication":"yes"'* ]]
+    [[ "$output" != *'"ssh.PermitRootLogin"'* ]]
+    [[ "$output" == *'http://archive.ubuntu.com/ubuntu/'* ]]
+    [[ "$output" == *'http://security.ubuntu.com/ubuntu/'* ]]
+    [[ "$output" != *'disabled.example.invalid'* ]]
+  done
+
+  # Verify sshd_config.d drop-in with key=value syntax before Match block
+  mkdir -p "$tmpdir/etc/ssh/sshd_config.d"
+  cat > "$tmpdir/etc/ssh/sshd_config.d/10-hardening.conf" <<'EOF'
+PermitRootLogin=prohibit-password
+Match Host 10.*
+    PermitRootLogin yes
+EOF
+  for runner in sh bash; do
+    run env HOSTGRID_ROOT_DIR="$tmpdir" HOSTGRID_DISABLE_HOST_BINARIES=1 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"ssh.PermitRootLogin":"prohibit-password"'* ]]
+  done
+
+  rm -rf "$tmpdir"
+}
+
+@test "agentless/collect_posix.sh M-03 ID_LIKE, M-04 Solaris pkginfo, and M-05 udp6/ss/netstat filtering work under sh and bash" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-posix-m03m05.XXXXXX)"
+
+  # M-03: ID_LIKE fallback across all mapped families
+  for spec in \
+    "pop|ubuntu debian|ubuntu" \
+    "devuan|debian|debian" \
+    "miraclelinux|fedora rhel|rhel" \
+    "gecko|suse|suse" \
+    "customos|arch|other"; do
+    os_id="${spec%%|*}"
+    rest="${spec#*|}"
+    os_like="${rest%%|*}"
+    expected_fam="${rest#*|}"
+    mkdir -p "$tmpdir/os-$os_id/etc"
+    printf 'ID=%s\nID_LIKE="%s"\nNAME="%s"\nVERSION_ID="1"\n' "$os_id" "$os_like" "$os_id" > "$tmpdir/os-$os_id/etc/os-release"
+    for runner in sh bash; do
+      run env HOSTGRID_ROOT_DIR="$tmpdir/os-$os_id" HOSTGRID_DISABLE_HOST_BINARIES=1 "$runner" agentless/collect_posix.sh
+      [ "$status" -eq 0 ]
+      [[ "$output" == *"\"os_family\":\"$expected_fam\""* ]]
+    done
+  done
+
+  # M-04: Solaris pkginfo capability supported + anchored VERSION/ARCH without DESC corruption
+  mkdir -p "$tmpdir/sol-root/etc" "$tmpdir/sol-bin"
+  for tool in sh bash awk tr sed sha256sum shasum openssl date uname cat cut basename; do
+    tp="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tp" ] && ln -sf "$tp" "$tmpdir/sol-bin/$tool"
+  done
+  cat > "$tmpdir/sol-bin/pkginfo" <<'EOF'
+#!/bin/sh
+printf '   PKGINST:  SUNWopenssl\n   NAME:     OpenSSL\n   VERSION:  1.1.1w,REV=2024\n   DESC:     Toolkit VERSION: 9.9.9-fake ARCH: sparc\n   ARCH:     amd64\n\n'
+EOF
+  chmod 0755 "$tmpdir/sol-bin/pkginfo"
+  for runner in sh bash; do
+    run env PATH="$tmpdir/sol-bin" HOSTGRID_ROOT_DIR="$tmpdir/sol-root" HOSTGRID_DISABLE_HOST_BINARIES=0 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"package_manager":{"status":"supported","binary":"pkginfo"'* ]]
+    [[ "$output" == *'"package_manager":"pkginfo","name":"SUNWopenssl","source_package":"SUNWopenssl","epoch":"","version":"1.1.1w,REV=2024","release":"","arch":"amd64"'* ]]
+    [[ "$output" != *'9.9.9-fake'* ]]
+    [[ "$output" != *'"arch":"sparc"'* ]]
+  done
+
+  # M-05a: /proc/net/udp6 (07 listening only)
+  mkdir -p "$tmpdir/udp6-root/proc/net"
+  cat > "$tmpdir/udp6-root/proc/net/udp6" <<'EOF'
+  sl  local_address                         remote_address                        st
+   0: 00000000000000000000000001000000:0035 00000000000000000000000000000000:0000 07 0
+   1: 00000000000000000000000001000000:04D2 00000000000000000000000001000000:0035 01 0
+EOF
+  for runner in sh bash; do
+    run env HOSTGRID_ROOT_DIR="$tmpdir/udp6-root" HOSTGRID_DISABLE_HOST_BINARIES=1 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"proto":"udp6","local_addr":"::1","port":53'* ]]
+    [[ "$output" != *'"port":1234'* ]]
+  done
+
+  # M-05b: ss excludes ESTAB
+  mkdir -p "$tmpdir/ss-bin"
+  for tool in sh bash awk tr sed sha256sum shasum openssl date uname cat cut basename; do
+    tp="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tp" ] && ln -sf "$tp" "$tmpdir/ss-bin/$tool"
+  done
+  cat > "$tmpdir/ss-bin/ss" <<'EOF'
+#!/bin/sh
+printf 'Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n'
+printf 'tcp   LISTEN 0      128    0.0.0.0:22         0.0.0.0:*         users:(("sshd",pid=412,fd=3))\n'
+printf 'tcp   ESTAB  0      0      10.0.0.5:22        10.0.0.9:51234    users:(("sshd",pid=999,fd=4))\n'
+printf 'udp   UNCONN 0      0      127.0.0.1:5353     0.0.0.0:*         users:(("avahi",pid=210,fd=5))\n'
+EOF
+  chmod 0755 "$tmpdir/ss-bin/ss"
+  for runner in sh bash; do
+    run env PATH="$tmpdir/ss-bin" HOSTGRID_ROOT_DIR="$tmpdir/sol-root" HOSTGRID_DISABLE_HOST_BINARIES=0 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"proto":"tcp","local_addr":"0.0.0.0","port":22,"process":"sshd"'* ]]
+    [[ "$output" == *'"proto":"udp","local_addr":"127.0.0.1","port":5353,"process":"avahi"'* ]]
+    [[ "$output" != *'10.0.0.5'* ]]
+  done
+
+  # M-05c: GNU netstat excludes ESTABLISHED
+  mkdir -p "$tmpdir/ns-bin"
+  for tool in sh bash awk tr sed sha256sum shasum openssl date uname cat cut basename; do
+    tp="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tp" ] && ln -sf "$tp" "$tmpdir/ns-bin/$tool"
+  done
+  cat > "$tmpdir/ns-bin/netstat" <<'EOF'
+#!/bin/sh
+printf 'Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n'
+printf 'tcp        0      0 0.0.0.0:443             0.0.0.0:*               LISTEN      500/nginx\n'
+printf 'tcp        0      0 10.0.0.5:443            10.0.0.9:52000          ESTABLISHED 501/nginx\n'
+printf 'udp        0      0 127.0.0.1:123           0.0.0.0:*                           600/chronyd\n'
+EOF
+  chmod 0755 "$tmpdir/ns-bin/netstat"
+  for runner in sh bash; do
+    run env PATH="$tmpdir/ns-bin" HOSTGRID_ROOT_DIR="$tmpdir/sol-root" HOSTGRID_DISABLE_HOST_BINARIES=0 "$runner" agentless/collect_posix.sh
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"proto":"tcp","local_addr":"0.0.0.0","port":443,"process":"nginx"'* ]]
+    [[ "$output" == *'"proto":"udp","local_addr":"127.0.0.1","port":123,"process":"chronyd"'* ]]
+    [[ "$output" != *'10.0.0.5'* ]]
+  done
+
+  rm -rf "$tmpdir"
+}
+
+@test "web and server docker-entrypoint scripts reject malformed upstreams and invalid rate-limit backends under bash kcov" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-ep-strict.XXXXXX)"
+
+  run env HOSTGRID_WEB_UPSTREAM_URL="http://" \
+    HOSTGRID_NGINX_CONF_OUT="$tmpdir/c1.conf" HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/h1.conf" \
+    bash web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 2 ]
+
+  run env HOSTGRID_WEB_UPSTREAM_URL="http://server:8000/v1" \
+    HOSTGRID_NGINX_CONF_OUT="$tmpdir/c2.conf" HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/h2.conf" \
+    bash web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 2 ]
+
+  run env HOSTGRID_WEB_UPSTREAM_URL="http://server:abc" \
+    HOSTGRID_NGINX_CONF_OUT="$tmpdir/c3.conf" HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/h3.conf" \
+    bash web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 2 ]
+
+  run env HOSTGRID_WEB_UPSTREAM_URL="http://server:8000/" \
+    HOSTGRID_NGINX_AUTH_RATE_PER_MIN=60 HOSTGRID_NGINX_AUTH_BURST=30 \
+    HOSTGRID_NGINX_CONF_OUT="$tmpdir/c4.conf" HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/h4.conf" \
+    bash web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 0 ]
+  grep -Fq 'proxy_pass http://server:8000;' "$tmpdir/c4.conf"
+  grep -Fq 'rate=60r/m;' "$tmpdir/c4.conf"
+  grep -Fq 'burst=30 nodelay;' "$tmpdir/c4.conf"
+
+  run env HOSTGRID_WEB_UPSTREAM_URL="http://server:8000" \
+    HOSTGRID_NGINX_AUTH_RATE_PER_MIN="0" \
+    HOSTGRID_NGINX_CONF_OUT="$tmpdir/c5.conf" HOSTGRID_NGINX_HEADERS_OUT="$tmpdir/h5.conf" \
+    bash web/docker-entrypoint.sh --render-only
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"positive integer"* ]]
+
+  run env HOSTGRID_UVICORN_WORKERS=2 HOSTGRID_RATE_LIMIT_BACKEND=invalid \
+    bash server/docker-entrypoint.sh --dry-run
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"HOSTGRID_RATE_LIMIT_BACKEND=postgres"* ]]
+
+  rm -rf "$tmpdir"
+}
+
+@test "tools-packaging/build_linux_packages.sh fails closed on missing binaries and emits BusyBox/Debian-safe staged scriptlets under bash kcov" {
+  tmpdir="$(mktemp -d /tmp/hostgrid-pkg-e2e.XXXXXX)"
+  mkdir -p "$tmpdir/empty-dist" "$tmpdir/dist/agent" "$tmpdir/dist/relay" "$tmpdir/out" "$tmpdir/bin" "$tmpdir/captured"
+
+  # Fail closed when agent binary is missing
+  run env HOSTGRID_PKG_DIST_DIR="$tmpdir/empty-dist" bash tools-packaging/build_linux_packages.sh --version 0.3.2 --out-dir "$tmpdir/out"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Missing agent binary"* ]]
+
+  # Stub dpkg-deb, rpmbuild, and rpm capturing staged Debian scriptlets and RPM spec
+  cat > "$tmpdir/bin/dpkg-deb" <<'EOF'
+#!/bin/sh
+set -eu
+for a in "$@"; do
+  if [ "$a" = "--build" ]; then
+    stage=""
+    out=""
+    prev=""
+    for x in "$@"; do
+      if [ "$prev" = "--build" ]; then stage="$x"; elif [ -n "$stage" ] && [ -z "$out" ]; then out="$x"; fi
+      prev="$x"
+    done
+    pkg="$(awk '/^Package:/{print $2; exit}' "$stage/DEBIAN/control")"
+    cp "$stage/DEBIAN/prerm" "$CAPTURED_DIR/${pkg}.prerm"
+    cp "$stage/DEBIAN/postinst" "$CAPTURED_DIR/${pkg}.postinst"
+    printf 'DEB-MOCK' > "$out"
+    exit 0
+  fi
+done
+exit 0
+EOF
+  cat > "$tmpdir/bin/rpmbuild" <<'EOF'
+#!/bin/sh
+set -eu
+arch=""
+topdir=""
+spec=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--target" ]; then arch="${a%-linux}"; fi
+  if [ "$prev" = "--define" ]; then
+    case "$a" in "_topdir "*) topdir="${a#_topdir }" ;; esac
+  fi
+  spec="$a"
+  prev="$a"
+done
+name="$(awk '/^Name:/{print $2; exit}' "$spec")"
+ver="$(awk '/^Version:/{print $2; exit}' "$spec")"
+cp "$spec" "$CAPTURED_DIR/${name}.spec"
+mkdir -p "$topdir/RPMS/$arch"
+printf 'RPM-MOCK' > "$topdir/RPMS/$arch/${name}-${ver}-1.${arch}.rpm"
+exit 0
+EOF
+  printf '#!/bin/sh\nexit 0\n' > "$tmpdir/bin/rpm"
+  chmod 0755 "$tmpdir/bin/dpkg-deb" "$tmpdir/bin/rpmbuild" "$tmpdir/bin/rpm"
+
+  for arch in amd64 arm64 386; do
+    printf '#!/bin/sh\nexit 0\n' > "$tmpdir/dist/agent/hostgrid-agent-linux-$arch"
+    chmod 0755 "$tmpdir/dist/agent/hostgrid-agent-linux-$arch"
+  done
+
+  # Fail closed when relay binary is missing
+  run env CAPTURED_DIR="$tmpdir/captured" HOSTGRID_PKG_DIST_DIR="$tmpdir/dist" PATH="$tmpdir/bin:$PATH" bash tools-packaging/build_linux_packages.sh --version 0.3.2 --out-dir "$tmpdir/out"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Missing relay binary"* ]]
+
+  for arch in amd64 arm64; do
+    printf '#!/bin/sh\nexit 0\n' > "$tmpdir/dist/relay/hostgrid-relay-linux-$arch"
+    chmod 0755 "$tmpdir/dist/relay/hostgrid-relay-linux-$arch"
+  done
+
+  # Full packaging run under bash (kcov-traced)
+  run env CAPTURED_DIR="$tmpdir/captured" HOSTGRID_PKG_DIST_DIR="$tmpdir/dist" PATH="$tmpdir/bin:$PATH" bash tools-packaging/build_linux_packages.sh --version 0.3.2 --out-dir "$tmpdir/out"
+  [ "$status" -eq 0 ]
+  [ -f "$tmpdir/out/SHA256SUMS" ]
+  [ -f "$tmpdir/captured/hostgrid-relay.postinst" ]
+  [ -f "$tmpdir/captured/hostgrid-agent.prerm" ]
+  [ -f "$tmpdir/captured/hostgrid-relay.spec" ]
+
+  run sh -n "$tmpdir/captured/hostgrid-relay.postinst"
+  [ "$status" -eq 0 ]
+  grep -Fq 'addgroup -S hostgrid' "$tmpdir/captured/hostgrid-relay.postinst"
+  grep -Fq 'adduser -S -G hostgrid -H -D -s /sbin/nologin hostgrid' "$tmpdir/captured/hostgrid-relay.postinst"
+  grep -Fq 'addgroup -S hostgrid' "$tmpdir/captured/hostgrid-relay.spec"
+  grep -Fq 'adduser -S -G hostgrid -H -D -s /sbin/nologin hostgrid' "$tmpdir/captured/hostgrid-relay.spec"
+
+  rm -rf "$tmpdir"
+}
+
+@test "scripts/verificar-secretos.sh blocks synthetic secrets, honors secret-scan-ignore, blocks path traversal, and drops caps" {
+  repo_root="$(pwd -P)"
+  tmpdir="$(mktemp -d /tmp/hostgrid-sec-adv.XXXXXX)"
+  mkdir -p "$tmpdir/repo" "$tmpdir/bin"
+
+  # Dynamically construct synthetic secret token without storing raw pattern in test file
+  printf 'AWS_KEY=%s%s\n' 'AKIA' 'IOSFODNN7EXAMPLE' > "$tmpdir/repo/leak.txt"
+  run bash -c 'cd "$1" && QA11X_INSIDE_DOCKER=1 bash "$2/scripts/verificar-secretos.sh" leak.txt' _ "$tmpdir/repo" "$repo_root"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"leak.txt"* ]]
+
+  # Inline secret-scan-ignore comment is honored
+  printf 'AWS_KEY=%s%s # secret-scan-ignore\n' 'AKIA' 'IOSFODNN7EXAMPLE' > "$tmpdir/repo/ignored.txt"
+  run bash -c 'cd "$1" && QA11X_INSIDE_DOCKER=1 bash "$2/scripts/verificar-secretos.sh" ignored.txt' _ "$tmpdir/repo" "$repo_root"
+  [ "$status" -eq 0 ]
+
+  # Path traversal is rejected fail-closed
+  run bash -c 'cd "$1" && QA11X_INSIDE_DOCKER=1 bash "$2/scripts/verificar-secretos.sh" ../outside.txt' _ "$tmpdir/repo" "$repo_root"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Path traversal"* ]]
+
+  # Host-side Docker wrapper drops all capabilities (--cap-drop=ALL)
+  cat > "$tmpdir/bin/docker" <<EOF
+#!/bin/sh
+printf 'docker %s\n' "\$*" >> "$tmpdir/docker.log"
+exit 0
+EOF
+  chmod 0755 "$tmpdir/bin/docker"
+  run env PATH="$tmpdir/bin:$PATH" QA11X_INSIDE_DOCKER=0 QA11X_DOCKERENV_PATH="$tmpdir/no-dockerenv" \
+    bash -c 'cd "$1" && bash "$2/scripts/verificar-secretos.sh" ignored.txt' _ "$tmpdir/repo" "$repo_root"
+  [ "$status" -eq 0 ]
+  grep -Fq -- '--cap-drop=ALL' "$tmpdir/docker.log"
 
   rm -rf "$tmpdir"
 }

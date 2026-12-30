@@ -368,7 +368,9 @@ def classify_suites(union_files: set[str]) -> dict[str, bool]:
         Path(item).name == "lint_test_antipatterns.py" for item in union_files
     )
     run_frontend = (
-        _matches_any_prefix(union_files, ("vue3/", "react-frontend/", "frontend/"))
+        _matches_any_prefix(
+            union_files, ("vue3/", "react-frontend/", "frontend/", "web/")
+        )
         or linter_touched
     )
     run_mobile = (
@@ -385,6 +387,10 @@ def classify_suites(union_files: set[str]) -> dict[str, bool]:
                 "php/",
                 "bash-scripts/",
                 "backend/",
+                "server/",
+                "agent/",
+                "relay/",
+                "agentless/",
                 "vibe-rescue/",
                 "dotnet/",
                 "java/",
@@ -416,7 +422,7 @@ def classify_suites(union_files: set[str]) -> dict[str, bool]:
             ),
         )
         or any(
-            f.startswith("tests/") and not f.startswith("tests/evals/")
+            f.startswith(("tests/", "test/")) and not f.startswith("tests/evals/")
             for f in union_files
         )
         or any(is_manifest_tracked_doc(f) for f in union_files)

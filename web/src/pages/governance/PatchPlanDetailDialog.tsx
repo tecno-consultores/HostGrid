@@ -21,15 +21,17 @@ export function PatchPlanDetailDialog({
   return (
     <dialog
       ref={dialogRef}
+      onClose={onClose}
       aria-labelledby="plan-detail-title"
       className="w-full max-w-2xl rounded-lg border border-slate-700 bg-[#0f172a] p-5 text-slate-100 shadow-xl"
     >
       <div className="flex items-start justify-between gap-2">
-        <h1 id="plan-detail-title" className="text-base font-semibold text-slate-50">
+        <h2 id="plan-detail-title" className="text-base font-semibold text-slate-50">
           {plan ? `Detalle de Plan: ${plan.title}` : "Detalle de Plan de Parcheo"}
-        </h1>
+        </h2>
         <button
           type="button"
+          data-autofocus=""
           onClick={onClose}
           className="min-h-7 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
         >
@@ -49,23 +51,23 @@ export function PatchPlanDetailDialog({
           </div>
 
           <div>
-            <h2 className="mb-1 text-xs font-semibold text-slate-200">Servidores objetivo</h2>
+            <h3 className="mb-1 text-xs font-semibold text-slate-200">Servidores objetivo</h3>
             <p className="font-mono text-[11px] text-slate-300">
               {plan.target_host_ids.map((id) => hostNameById.get(id) ?? id).join(", ")}
             </p>
           </div>
 
           <div>
-            <h2 className="mb-1 text-xs font-semibold text-slate-200">Reporte Dry-Run</h2>
+            <h3 className="mb-1 text-xs font-semibold text-slate-200">Reporte Dry-Run</h3>
             <pre className="hg-scroller max-h-40 overflow-auto rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[11px] text-slate-200">
               {JSON.stringify(plan.dry_run_report ?? {}, null, 2)}
             </pre>
           </div>
 
           <div>
-            <h2 className="mb-1 text-xs font-semibold text-slate-200">
+            <h3 className="mb-1 text-xs font-semibold text-slate-200">
               Reportes de Oleadas ({plan.wave_reports.length})
-            </h2>
+            </h3>
             <pre className="hg-scroller max-h-40 overflow-auto rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[11px] text-slate-200">
               {JSON.stringify(plan.wave_reports, null, 2)}
             </pre>
@@ -73,9 +75,9 @@ export function PatchPlanDetailDialog({
 
           {plan.approvals.length > 0 && (
             <div>
-              <h2 className="mb-1 text-xs font-semibold text-slate-200">
+              <h3 className="mb-1 text-xs font-semibold text-slate-200">
                 Historial Maker-Checker
-              </h2>
+              </h3>
               <ul className="space-y-1 text-[11px] text-slate-300">
                 {plan.approvals.map((a) => (
                   <li key={a.id}>

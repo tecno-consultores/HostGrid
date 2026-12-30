@@ -7,8 +7,10 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -173,6 +175,7 @@ class MetricsRegistry:
 
     def __init__(self, *, multiproc_dir: str = "") -> None:
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._http_requests: dict[tuple[str, str, int], int] = {}
         self._duration_sum: dict[tuple[str, str], float] = {}
         self._duration_count: dict[tuple[str, str], int] = {}
@@ -230,23 +233,37 @@ class MetricsRegistry:
         if self._multiproc_dir is None:
             return
         now = time.monotonic()
-        if not force and (now - self._last_flush_monotonic) < _MULTIPROC_FLUSH_INTERVAL_SEC:
-            return
-        self._last_flush_monotonic = now
+        with self._lock:
+            if not force and (now - self._last_flush_monotonic) < _MULTIPROC_FLUSH_INTERVAL_SEC:
+                return
+            self._last_flush_monotonic = now
         self._write_worker_snapshot()
 
     def _write_worker_snapshot(self) -> None:
         if self._multiproc_dir is None:
             return
+        with self._write_lock:
+            self._write_worker_snapshot_locked(self._multiproc_dir)
+
+    def _write_worker_snapshot_locked(self, target_dir: Path) -> None:
+        tmp_path: Path | None = None
         try:
-            self._multiproc_dir.mkdir(parents=True, exist_ok=True)
+            target_dir.mkdir(parents=True, exist_ok=True)
             data = json.dumps(_serialize_snapshot(self._snapshot()), separators=(",", ":"))
-            tmp_path = self._multiproc_dir / f".worker-{self._pid}.tmp"
-            final_path = self._multiproc_dir / f"worker-{self._pid}.json"
-            tmp_path.write_text(data, encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".worker-{self._pid}-",
+                suffix=".tmp",
+                dir=str(target_dir),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(data)
+            final_path = target_dir / f"worker-{self._pid}.json"
             os.replace(tmp_path, final_path)
         except OSError:
-            return
+            if tmp_path is not None:
+                with suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
 
     def cleanup_worker_file(self) -> None:
         """Remove this worker's multiproc metrics file on graceful shutdown."""
@@ -271,7 +288,8 @@ class MetricsRegistry:
             return None
         pid = int(match.group(1))
         if pid != self._pid and not _is_pid_alive(pid):
-            path.unlink(missing_ok=True)
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
             return None
         return self._load_json_dict(path)
 

@@ -3,12 +3,15 @@ package updater
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tecno-consultores/HostGrid/agent/internal/probe"
 )
@@ -222,8 +225,8 @@ func TestZypperArgBuildersAndParsers(t *testing.T) {
 	if got := strings.Join(zypperRepoCheckArgs(), " "); !strings.Contains(got, "lr -E") {
 		t.Fatalf("unexpected zypper repo args: %s", got)
 	}
-	if got := strings.Join(zypperDryRunArgs([]string{"openssl"}), " "); !strings.Contains(got, "--dry-run") {
-		t.Fatalf("unexpected zypper dry-run args: %s", got)
+	if got := strings.Join(zypperDryRunArgs([]string{"openssl"}), " "); !strings.Contains(got, "update -v --dry-run -- openssl") {
+		t.Fatalf("expected -v and --dry-run in zypper dry-run args, got: %s", got)
 	}
 	if got := strings.Join(zypperApplyArgs([]string{"openssl"}), " "); !strings.Contains(got, "update -- openssl") {
 		t.Fatalf("unexpected zypper apply args: %s", got)
@@ -241,13 +244,59 @@ func TestZypperArgBuildersAndParsers(t *testing.T) {
 	}
 	ch2, ok2 := parseZypperDryRunLine("v | curl | 7.88.0 | 7.88.1 | x86_64")
 	if !ok2 || ch2.Name != "curl" || ch2.CurrentVersion != "7.88.0" || ch2.TargetVersion != "7.88.1" {
-		t.Fatalf("unexpected table parse result: ok=%v ch=%+v", ok2, ch2)
+		t.Fatalf("unexpected 5-col table parse result: ok=%v ch=%+v", ok2, ch2)
 	}
 	if _, ok3 := parseZypperDryRunLine("invalid | bad!pkg | 1.0 | 2.0 | x86_64"); ok3 {
 		t.Fatal("expected invalid package name to be rejected")
 	}
 	if _, ok4 := parseZypperDryRunLine("short | line"); ok4 {
 		t.Fatal("expected short table line to be rejected")
+	}
+
+	// Verbatim zypper -v update --dry-run output + prose non-version arrow rejection.
+	verboseOutput := strings.Join([]string{
+		"Loading repository data...",
+		"Reading installed packages...",
+		"The following 2 packages are going to be upgraded:",
+		"  openssh               8.4p1-1.1 -> 8.4p1-2.1",
+		"    x86_64  SLE-Module-Basesystem15-SP6-Updates  SUSE LLC <https://www.suse.com/>",
+		"  openssl-3             3.1.4-150600.5.3.1 -> 3.1.4-150600.5.9.1",
+		"  note foo -> bar",
+	}, "\n")
+	verboseChanges := parseDryRunOutput(PackageManagerZypper, []byte(verboseOutput))
+	if len(verboseChanges) != 2 {
+		t.Fatalf("expected 2 verbose zypper changes, got %+v", verboseChanges)
+	}
+	if verboseChanges[0].Name != "openssh" || verboseChanges[0].CurrentVersion != "8.4p1-1.1" || verboseChanges[0].TargetVersion != "8.4p1-2.1" {
+		t.Fatalf("unexpected first verbose zypper change: %+v", verboseChanges[0])
+	}
+	if verboseChanges[1].Name != "openssl-3" || verboseChanges[1].CurrentVersion != "3.1.4-150600.5.3.1" || verboseChanges[1].TargetVersion != "3.1.4-150600.5.9.1" {
+		t.Fatalf("unexpected second verbose zypper change: %+v", verboseChanges[1])
+	}
+
+	// Verbatim 6-column and 5-column zypper tables reject headers, dividers, and non-version rows.
+	tableOutput := strings.Join([]string{
+		"S  | Repository                          | Name    | Current Version | Available Version | Arch",
+		"---+-------------------------------------+---------+-----------------+-------------------+-------",
+		"v  | openSUSE-Leap-15.6-Update           | openssl | 3.1.4-1.1       | 3.1.4-2.1         | x86_64",
+		"i+ | SLE-Module-Basesystem15-SP6-Updates | curl    | 7.88.0-1.1      | 7.88.1-2.1        | x86_64",
+		"Status | Name | Current | Available | Arch",
+		"--- | --- | --- | --- | ---",
+		"v  | zlib | 1.2.13-1 | 1.2.13-2 | x86_64",
+		"v  | fake | 1.0 | noversion | x86_64",
+	}, "\n")
+	tableChanges := parseDryRunOutput(PackageManagerZypper, []byte(tableOutput))
+	if len(tableChanges) != 3 {
+		t.Fatalf("expected exactly 3 table changes (zero headers/dividers), got %+v", tableChanges)
+	}
+	if tableChanges[0].Name != "openssl" || tableChanges[0].CurrentVersion != "3.1.4-1.1" || tableChanges[0].TargetVersion != "3.1.4-2.1" {
+		t.Fatalf("unexpected 6-col table row 0: %+v", tableChanges[0])
+	}
+	if tableChanges[1].Name != "curl" || tableChanges[1].CurrentVersion != "7.88.0-1.1" || tableChanges[1].TargetVersion != "7.88.1-2.1" {
+		t.Fatalf("unexpected 6-col table row 1: %+v", tableChanges[1])
+	}
+	if tableChanges[2].Name != "zlib" || tableChanges[2].CurrentVersion != "1.2.13-1" || tableChanges[2].TargetVersion != "1.2.13-2" {
+		t.Fatalf("unexpected 5-col table row 2: %+v", tableChanges[2])
 	}
 }
 
@@ -533,5 +582,165 @@ func TestExecutorApplyPropagatesPrefetchedRollbackCoverageAndAvoidsGuardRace(t *
 	wg.Wait()
 	if len(guard.TargetPackages) != 0 {
 		t.Fatalf("concurrent applies must not leak into guard.TargetPackages, got %v", guard.TargetPackages)
+	}
+}
+
+type stubErrDirEntry struct {
+	name string
+}
+
+func (e stubErrDirEntry) Name() string               { return e.name }
+func (e stubErrDirEntry) IsDir() bool                { return true }
+func (e stubErrDirEntry) Type() fs.FileMode          { return fs.ModeDir }
+func (e stubErrDirEntry) Info() (fs.FileInfo, error) { return nil, errors.New("stat vanished") }
+
+func TestRollbackCacheScopesTargetsSkipsSymlinksAndPrunesRetention(t *testing.T) {
+	if got := resolveRollbackBaseDir(""); got != DefaultRollbackCacheDir {
+		t.Fatalf("expected DefaultRollbackCacheDir for empty base, got %q", got)
+	}
+
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "hostroot")
+	aptCache := filepath.Join(rootDir, "var", "cache", "apt", "archives")
+	if err := os.MkdirAll(aptCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretTarget := filepath.Join(tmp, "secret.txt")
+	if err := os.WriteFile(secretTarget, []byte("secret-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aptCache, "openssl_3.0.11_amd64.deb"), []byte("target-deb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aptCache, "unrelated_1.0.0_amd64.deb"), []byte("unrelated-deb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretTarget, filepath.Join(aptCache, "symlinked_2.0.0_amd64.deb")); err != nil {
+		t.Fatal(err)
+	}
+
+	versions := map[string]string{
+		"openssl":   "3.0.11",
+		"unrelated": "1.0.0",
+		"symlinked": "2.0.0",
+	}
+
+	// 1. Symlinked .deb MUST be skipped by InspectHostRollbackCoverage AND SaveRollbackCacheWithPrefetch.
+	if cov := InspectHostRollbackCoverage(rootDir, PackageManagerAPT, versions, []string{"symlinked"}); cov != RollbackCoverageOnlineOnly {
+		t.Fatalf("expected symlinked archive to be skipped in host coverage, got %s", cov)
+	}
+	if _, ok := validCachedArchivePath(filepath.Join(aptCache, "symlinked_2.0.0_amd64.deb")); ok {
+		t.Fatal("expected validCachedArchivePath to reject symlink")
+	}
+
+	// 2. SaveRollbackCacheWithPrefetch copies ONLY target .deb (never unrelated or symlinked).
+	rbBase := filepath.Join(tmp, "rollback-store")
+	env := probe.Env{
+		RootDir:  rootDir,
+		LookPath: func(string) (string, error) { return "", errors.New("missing") },
+	}
+	manifest, err := SaveRollbackCacheWithPrefetch(
+		context.Background(), env, nil, rbBase, "plan-scoped", PackageManagerAPT, versions, []string{"openssl", "symlinked"},
+	)
+	if err != nil {
+		t.Fatalf("SaveRollbackCacheWithPrefetch failed: %v", err)
+	}
+	if _, ok := manifest.CachedFiles["openssl"]; !ok {
+		t.Fatalf("expected target openssl cached, got %v", manifest.CachedFiles)
+	}
+	if _, ok := manifest.CachedFiles["unrelated"]; ok {
+		t.Fatalf("unrelated package archive MUST NOT be copied when targets are specified: %v", manifest.CachedFiles)
+	}
+	if _, ok := manifest.CachedFiles["symlinked"]; ok {
+		t.Fatalf("symlinked archive MUST NOT be copied: %v", manifest.CachedFiles)
+	}
+	if _, statErr := os.Stat(filepath.Join(rbBase, "plan-scoped", "unrelated_1.0.0_amd64.deb")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected unrelated deb not on disk in planDir, statErr=%v", statErr)
+	}
+
+	// 3. writeRollbackManifest error path (manifest.json occupied by directory).
+	badPlanDir := filepath.Join(rbBase, "plan-bad-manifest", "manifest.json")
+	if err := os.MkdirAll(badPlanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveRollbackCacheWithPrefetch(
+		context.Background(), env, nil, rbBase, "plan-bad-manifest", PackageManagerAPT, versions, []string{"openssl"},
+	); err == nil {
+		t.Fatal("expected error when manifest.json path is a directory")
+	}
+
+	// 4. Deterministic retention pruning past maxRollbackPlanDirs (10), preserving active plan.
+	pruneBase := filepath.Join(tmp, "prune-count")
+	if err := os.MkdirAll(filepath.Join(pruneBase, ".hidden-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pruneBase, "stray-file.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 1; i <= 12; i++ {
+		planID := fmt.Sprintf("plan-%02d", i)
+		if _, saveErr := SaveRollbackCacheWithPrefetch(
+			context.Background(), env, nil, pruneBase, planID, PackageManagerAPT, versions, []string{"openssl"},
+		); saveErr != nil {
+			t.Fatalf("save %s failed: %v", planID, saveErr)
+		}
+		// Give plan-01 and plan-02 identical modTime to cover lexicographical tie-break.
+		mt := baseTime.Add(time.Duration(i) * time.Minute)
+		if i == 2 {
+			mt = baseTime.Add(time.Minute)
+		}
+		if err := os.Chtimes(filepath.Join(pruneBase, planID), mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Run one final save with plan-13 to trigger prune after controlled modTimes.
+	if _, saveErr := SaveRollbackCacheWithPrefetch(
+		context.Background(), env, nil, pruneBase, "plan-13", PackageManagerAPT, versions, []string{"openssl"},
+	); saveErr != nil {
+		t.Fatalf("save plan-13 failed: %v", saveErr)
+	}
+	for _, pruned := range []string{"plan-01", "plan-02", "plan-03"} {
+		if _, err := os.Stat(filepath.Join(pruneBase, pruned)); !os.IsNotExist(err) {
+			t.Fatalf("expected oldest plan %s to be pruned, stat err=%v", pruned, err)
+		}
+	}
+	for _, kept := range []string{"plan-04", "plan-13"} {
+		if _, err := os.Stat(filepath.Join(pruneBase, kept)); err != nil {
+			t.Fatalf("expected newer/active plan %s to be kept: %v", kept, err)
+		}
+	}
+
+	// 5. Byte-budget pruning never removes activePlanID even if it is the oldest/largest.
+	byteBase := filepath.Join(tmp, "prune-bytes")
+	for idx, name := range []string{"plan-active-oldest", "plan-second", "plan-third"} {
+		pDir := filepath.Join(byteBase, name)
+		if err := os.MkdirAll(pDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pDir, "data.bin"), []byte(strings.Repeat("A", 100)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := baseTime.Add(time.Duration(idx+1) * time.Minute)
+		if err := os.Chtimes(pDir, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneRollbackCacheDirs(byteBase, "plan-active-oldest", 10, 50)
+	if _, err := os.Stat(filepath.Join(byteBase, "plan-active-oldest")); err != nil {
+		t.Fatalf("active plan must NEVER be pruned even when exceeding byte cap: %v", err)
+	}
+	for _, evicted := range []string{"plan-second", "plan-third"} {
+		if _, err := os.Stat(filepath.Join(byteBase, evicted)); !os.IsNotExist(err) {
+			t.Fatalf("expected non-active plan %s evicted under byte cap, err=%v", evicted, err)
+		}
+	}
+
+	// 6. Edge branches: nonexistent base dir + DirEntry.Info error.
+	if entries, total := collectRollbackPlanEntries(filepath.Join(tmp, "does-not-exist")); len(entries) != 0 || total != 0 {
+		t.Fatalf("expected empty entries for missing base dir, got %d / %d", len(entries), total)
+	}
+	if _, ok := inspectRollbackPlanEntry(tmp, stubErrDirEntry{name: "vanished"}); ok {
+		t.Fatal("expected inspectRollbackPlanEntry false when DirEntry.Info fails")
 	}
 }

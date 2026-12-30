@@ -25,7 +25,15 @@ from app.core.config import Settings
 from app.core.security import hash_password, sha256_hex, utc_now
 from app.core.vault import VaultCryptoEnvelope
 from app.db.base import create_engine_and_sessionmaker
-from app.db.models import AlertDelivery, AlertWebhook, User, WebhookOutbox
+from app.db.models import (
+    AlertDelivery,
+    AlertWebhook,
+    BackgroundJob,
+    IdempotencyRecord,
+    Snapshot,
+    User,
+    WebhookOutbox,
+)
 from app.db.role_bootstrap import provision_runtime_pg_role
 from app.db.schema import init_schema
 from app.main import create_app
@@ -34,6 +42,7 @@ from app.services.alerts_service import (
     process_due_webhook_outbox,
 )
 from app.services.eol.detector import seed_eol_catalog
+from app.services.jobs_service import JOB_TYPE_RETENTION_PRUNE, _claim_next_job
 from app.services.rate_limit_store import PostgresRateLimiter, prune_stale_rate_limit_hits
 from app.services.worm import append_audit_log, verify_audit_chain
 from tests.conftest import FIXTURES_DIR, login_as
@@ -1086,3 +1095,362 @@ def test_postgres_role_bootstrap_least_privilege_and_worm_hmac(
     monkeypatch.setenv("DATABASE_URL", pg_url)
     command.upgrade(_alembic_config(), "head")
     asyncio.run(_verify_pg_role_bootstrap_and_worm(pg_url))
+
+
+async def _fetch_public_indexes(pg_url: str) -> set[str]:
+    engine, _ = create_engine_and_sessionmaker(pg_url)
+    try:
+        async with engine.connect() as conn:
+            result = await conn.execute(
+                text("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")
+            )
+            return {str(row[0]) for row in result.fetchall()}
+    finally:
+        await engine.dispose()
+
+
+def test_postgres_migration_0009_indexes_and_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-03: Verify Alembic 0009 creates operational indexes and drops redundant CVE index."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    cfg = _alembic_config()
+    new_indexes = {
+        "ix_rate_limit_hits_hit_at",
+        "ix_background_jobs_status_locked_at",
+        "ix_webhook_outbox_status_updated_at",
+    }
+
+    command.upgrade(cfg, "head")
+    idx_head = asyncio.run(_fetch_public_indexes(pg_url))
+    assert new_indexes.issubset(idx_head)
+    assert "ix_cve_ecosystem_pkg_id" not in idx_head
+
+    command.downgrade(cfg, "0008_v030_pg_rate_limit")
+    idx_0008 = asyncio.run(_fetch_public_indexes(pg_url))
+    assert new_indexes.isdisjoint(idx_0008)
+    assert "ix_cve_ecosystem_pkg_id" in idx_0008
+
+    command.upgrade(cfg, "head")
+    idx_final = asyncio.run(_fetch_public_indexes(pg_url))
+    assert new_indexes.issubset(idx_final)
+    assert "ix_cve_ecosystem_pkg_id" not in idx_final
+
+
+async def _verify_pg_concurrent_background_jobs_and_stale_reclaim(pg_url: str) -> None:
+    engine, session_factory = create_engine_and_sessionmaker(pg_url)
+    now = utc_now()
+    stale_at = now - timedelta(seconds=1000)
+    try:
+        await _truncate_all_tables(engine)
+        async with session_factory() as session:
+            pending_jobs = [
+                BackgroundJob(
+                    job_type=JOB_TYPE_RETENTION_PRUNE,
+                    status="pending",
+                    payload_json={"idx": i},
+                    run_after=now - timedelta(seconds=10 - i),
+                )
+                for i in range(6)
+            ]
+            reclaimable = BackgroundJob(
+                job_type=JOB_TYPE_RETENTION_PRUNE,
+                status="running",
+                payload_json={"stale": "reclaim"},
+                attempts=1,
+                max_attempts=3,
+                run_after=stale_at,
+                locked_by="crashed-worker-a",
+                locked_at=stale_at,
+            )
+            exhausted = BackgroundJob(
+                job_type=JOB_TYPE_RETENTION_PRUNE,
+                status="running",
+                payload_json={"stale": "exhausted"},
+                attempts=3,
+                max_attempts=3,
+                run_after=stale_at - timedelta(seconds=1),
+                locked_by="crashed-worker-b",
+                locked_at=stale_at,
+            )
+            session.add_all([*pending_jobs, reclaimable, exhausted])
+            await session.commit()
+            rec_id, ex_id = reclaimable.id, exhausted.id
+
+        async def _claim_one(idx: int) -> str | None:
+            async with session_factory() as session:
+                job = await _claim_next_job(session, worker_id=f"pg-worker-{idx}")
+                return str(job.id) if job is not None else None
+
+        claimed_raw = await asyncio.gather(*[_claim_one(i) for i in range(8)])
+        claimed_ids = [cid for cid in claimed_raw if cid is not None]
+        assert len(claimed_ids) == 7
+        assert len(set(claimed_ids)) == 7
+        assert str(rec_id) in claimed_ids
+
+        async with session_factory() as session:
+            rec_row = (
+                await session.execute(select(BackgroundJob).where(BackgroundJob.id == rec_id))
+            ).scalar_one()
+            ex_row = (
+                await session.execute(select(BackgroundJob).where(BackgroundJob.id == ex_id))
+            ).scalar_one()
+        assert rec_row.attempts == 2
+        assert ex_row.status == "failed"
+        assert ex_row.error_detail == "Worker lease expired"
+        assert ex_row.finished_at is not None
+    finally:
+        await engine.dispose()
+
+
+def test_postgres_background_jobs_concurrent_skip_locked_and_stale_reclaim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-03: Verify PG17 SKIP LOCKED zero-duplicate job claim + stale running reclaim."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_concurrent_background_jobs_and_stale_reclaim(pg_url))
+
+
+async def _verify_pg_enrollment_and_snapshot_concurrency_races(pg_url: str) -> None:
+    settings = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        DATABASE_URL=pg_url,
+    )
+    app = create_app(settings)
+    admin_pw = f"PgRace-{secrets.token_hex(8)}!1"
+    try:
+        await _truncate_all_tables(app.state.engine)
+        async with app.state.session_factory() as session:
+            await seed_eol_catalog(session)
+            session.add(
+                User(
+                    username="pg_race_admin",
+                    email="race@hostgrid.local",
+                    password_hash=hash_password(admin_pw),
+                    role="admin",
+                    is_active=True,
+                )
+            )
+            await session.commit()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://pgtest") as client:
+            tok = await login_as(client, "pg_race_admin", admin_pw)
+            hdr = {"Authorization": f"Bearer {tok}"}
+
+            enr_tok = await client.post(
+                "/api/v1/enrollments/tokens",
+                headers=hdr,
+                json={"label": "pg-race-tok", "environment": "prod", "ttl_minutes": 15},
+            )
+            assert enr_tok.status_code == 201
+            raw_tok = enr_tok.json()["enrollment_token"]
+
+            def _reg_body(idx: int) -> dict[str, object]:
+                return {
+                    "enrollment_token": raw_tok,
+                    "hostname": f"race-node-{idx}.internal",
+                    "machine_id_hash": sha256_hex(f"pg-race-machine-{idx}"),
+                    "os_family": "debian",
+                    "os_name": "Debian GNU/Linux",
+                    "os_version": "12",
+                    "kernel_version": "6.1.0",
+                    "arch": "amd64",
+                    "init_system": "systemd",
+                    "connectivity_mode": "lan",
+                }
+
+            r1, r2 = await asyncio.gather(
+                client.post("/api/v1/enrollments/register", json=_reg_body(1)),
+                client.post("/api/v1/enrollments/register", json=_reg_body(2)),
+            )
+            assert sorted([r1.status_code, r2.status_code]) == [201, 401]
+            winner = r1 if r1.status_code == 201 else r2
+            host_id = str(winner.json()["host_id"])
+            agent_hdr = {"Authorization": f"Bearer {winner.json()['agent_credential']}"}
+
+            idem_key = str(uuid4())
+            snap_payload = _build_pg_snapshot_payload(host_id)
+            snap_resps = await asyncio.gather(
+                *[
+                    client.post(
+                        "/api/v1/snapshots",
+                        headers={**agent_hdr, "Idempotency-Key": idem_key},
+                        json=snap_payload,
+                    )
+                    for _ in range(4)
+                ]
+            )
+            assert [r.status_code for r in snap_resps] == [201, 201, 201, 201]
+            snap_ids = {r.json()["snapshot_id"] for r in snap_resps}
+            assert len(snap_ids) == 1
+
+        async with app.state.session_factory() as session:
+            snap_count = int(
+                (await session.execute(select(func.count(Snapshot.id)))).scalar_one()
+            )
+            idem_count = int(
+                (await session.execute(select(func.count(IdempotencyRecord.id)))).scalar_one()
+            )
+        assert snap_count == 1 and idem_count == 1
+    finally:
+        await app.state.engine.dispose()
+
+
+def test_postgres_enrollment_token_and_idempotent_snapshot_races(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PG17 atomic single-use EnrollmentToken (1x201/1x401) and snapshot idempotency race."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_enrollment_and_snapshot_concurrency_races(pg_url))
+
+
+async def _verify_pg_crud_api_as_hostgrid_app(pg_url: str, tmp_path: Path) -> None:
+    app_pw = f"hg_app_{secrets.token_hex(12)}!1"
+    admin_pw = f"AppCrudAdmin-{secrets.token_hex(8)}!1"
+    admin_engine, _ = create_engine_and_sessionmaker(pg_url)
+    try:
+        await _truncate_all_tables(admin_engine)
+        assert await provision_runtime_pg_role(
+            admin_engine, role_name="hostgrid_app", password=app_pw
+        )
+    finally:
+        await admin_engine.dispose()
+
+    app_url = make_url(pg_url).set(username="hostgrid_app", password=app_pw)
+    settings = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        HOSTGRID_AUDIT_HMAC_KEY=secrets.token_hex(24),
+        DATABASE_URL=app_url.render_as_string(hide_password=False),
+        HOSTGRID_BUNDLES_DIR=str(tmp_path / "app_bundles"),
+        HOSTGRID_CVE_CACHE_DIR=str(tmp_path / "app_cve"),
+        HOSTGRID_BOOTSTRAP_ADMIN_USERNAME="lp_admin",
+        HOSTGRID_BOOTSTRAP_ADMIN_EMAIL="lp-admin@hostgrid.local",
+        HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD=admin_pw,
+    )
+    app = create_app(settings)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://pgapp") as client:
+                tok = await login_as(client, "lp_admin", admin_pw)
+                hdr = {"Authorization": f"Bearer {tok}"}
+                host_id = await _enroll_host_and_ingest(client, hdr)
+
+                listed = await client.get("/api/v1/hosts", headers=hdr)
+                assert listed.status_code == 200 and listed.json()["total"] == 1
+
+                patched = await client.patch(
+                    f"/api/v1/hosts/{host_id}",
+                    headers=hdr,
+                    json={"environment": "staging"},
+                )
+                assert patched.status_code == 200 and patched.json()["environment"] == "staging"
+
+                verified = await client.get("/api/v1/audit/verify", headers=hdr)
+                assert verified.status_code == 200 and verified.json()["valid"] is True
+
+                deleted = await client.delete(f"/api/v1/hosts/{host_id}", headers=hdr)
+                assert deleted.status_code == 204
+    finally:
+        await app.state.engine.dispose()
+
+
+def test_postgres_crud_api_as_least_privilege_hostgrid_app(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify full REST CRUD & WORM API execution connected strictly as hostgrid_app."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_crud_api_as_hostgrid_app(pg_url, tmp_path))
+
+
+async def _verify_pg_concurrent_login_and_worm_mutations(pg_url: str, tmp_path: Path) -> None:
+    admin_pw = f"DeadlockAdmin-{secrets.token_hex(8)}!1"
+    reset_engine, _ = create_engine_and_sessionmaker(pg_url)
+    try:
+        await _truncate_all_tables(reset_engine)
+    finally:
+        await reset_engine.dispose()
+
+    settings = Settings(
+        HOSTGRID_ENV="testing",
+        HOSTGRID_JWT_SECRET=secrets.token_hex(32),
+        HOSTGRID_AUDIT_HMAC_KEY=secrets.token_hex(24),
+        HOSTGRID_AUTH_RATE_LIMIT_PER_MIN=200,
+        DATABASE_URL=pg_url,
+        HOSTGRID_BUNDLES_DIR=str(tmp_path / "dl_bundles"),
+        HOSTGRID_CVE_CACHE_DIR=str(tmp_path / "dl_cve"),
+        HOSTGRID_BOOTSTRAP_ADMIN_USERNAME="dl_admin",
+        HOSTGRID_BOOTSTRAP_ADMIN_EMAIL="dl-admin@hostgrid.local",
+        HOSTGRID_BOOTSTRAP_ADMIN_PASSWORD=admin_pw,
+    )
+    app = create_app(settings)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://pgdl") as client:
+                tokens = [await login_as(client, "dl_admin", admin_pw) for _ in range(4)]
+
+                async def _do_login() -> int:
+                    r = await client.post(
+                        "/api/v1/auth/login",
+                        json={"username": "dl_admin", "password": admin_pw},
+                    )
+                    return r.status_code
+
+                async def _do_refresh(tok: str) -> int:
+                    r = await client.post(
+                        "/api/v1/auth/refresh",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                    return r.status_code
+
+                async def _do_enroll_token(tok: str, idx: int) -> int:
+                    r = await client.post(
+                        "/api/v1/enrollments/tokens",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        json={"label": f"dl-tok-{idx}", "environment": "prod", "ttl_minutes": 15},
+                    )
+                    return r.status_code
+
+                statuses = await asyncio.gather(
+                    _do_login(),
+                    _do_login(),
+                    _do_login(),
+                    _do_refresh(tokens[0]),
+                    _do_refresh(tokens[1]),
+                    _do_enroll_token(tokens[2], 1),
+                    _do_enroll_token(tokens[3], 2),
+                )
+                assert all(code in (200, 201) for code in statuses), statuses
+
+                verify_tok = await login_as(client, "dl_admin", admin_pw)
+                worm = await client.get(
+                    "/api/v1/audit/verify",
+                    headers={"Authorization": f"Bearer {verify_tok}"},
+                )
+                assert worm.status_code == 200
+                assert worm.json()["valid"] is True
+    finally:
+        await app.state.engine.dispose()
+
+
+def test_postgres_concurrent_login_and_worm_mutations_zero_deadlocks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify concurrent logins + refresh/token mutations for same user never AB-BA deadlock."""
+    pg_url = _require_pg_url()
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    command.upgrade(_alembic_config(), "head")
+    asyncio.run(_verify_pg_concurrent_login_and_worm_mutations(pg_url, tmp_path))

@@ -107,7 +107,8 @@ def extract_client_ip(
     trusted_proxy_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
 ) -> str:
     """Resolve client IP from socket or rightmost untrusted X-Forwarded-For hop."""
-    peer_ip = request.client.host if request.client is not None else "unknown"
+    raw_peer = request.client.host if request.client is not None else "unknown"
+    peer_ip = _sanitize_ip_candidate(raw_peer) or raw_peer
     if not trust_proxy_headers or not is_trusted_proxy_peer(peer_ip, trusted_proxy_cidrs):
         return peer_ip
     forwarded = request.headers.get("x-forwarded-for", "")

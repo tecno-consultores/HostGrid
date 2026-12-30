@@ -485,3 +485,77 @@ func TestNewClientRejectsDisallowedSchemesOnLoopbackAndUnsafeDownloadPaths(t *te
 		}
 	}
 }
+
+func TestClientReusesSingleTCPConnectionAcrossSequentialCalls(t *testing.T) {
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/agents/h-ka/heartbeat":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
+		case "/api/v1/snapshots":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"snapshot_id":"snap-1"}` + "\n"))
+		case "/api/v1/agents/h-ka/patch-jobs/plan-1/result":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"recorded":true}` + "\n"))
+		case "/api/v1/agents/h-ka/patch-jobs":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"plan_id":"plan-1","mode":"dry_run","packages":["curl"]}]` + "\n"))
+		case "/api/v1/bundles/lynis/missing/download":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"detail":"bundle not found"}` + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	client, err := transport.NewClient(transport.ClientOptions{
+		ServerURL:    srv.URL,
+		Credential:   "hg_agent_keepalive",
+		AgentVersion: "0.3.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	if err := client.Heartbeat(ctx, "h-ka", transport.HeartbeatRequest{AgentVersion: "0.3.2", UptimeSec: 10}); err != nil {
+		t.Fatalf("Heartbeat 1 failed: %v", err)
+	}
+	if err := client.SendSnapshot(ctx, transport.SnapshotPayload{HostID: "h-ka", Hostname: "srv-ka"}); err != nil {
+		t.Fatalf("SendSnapshot failed: %v", err)
+	}
+	if err := client.ReportPatchJobResult(ctx, "h-ka", "plan-1", transport.PatchJobResult{Mode: "dry_run", Status: "dry_run_only", Succeeded: true}); err != nil {
+		t.Fatalf("ReportPatchJobResult 1 failed: %v", err)
+	}
+	if err := client.Heartbeat(ctx, "h-ka", transport.HeartbeatRequest{AgentVersion: "0.3.2", UptimeSec: 20}); err != nil {
+		t.Fatalf("Heartbeat 2 failed: %v", err)
+	}
+	if err := client.ReportPatchJobResult(ctx, "h-ka", "plan-1", transport.PatchJobResult{Mode: "dry_run", Status: "dry_run_only", Succeeded: true}); err != nil {
+		t.Fatalf("ReportPatchJobResult 2 failed: %v", err)
+	}
+	jobs, err := client.FetchPatchJobs(ctx, "h-ka")
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("FetchPatchJobs failed: jobs=%+v err=%v", jobs, err)
+	}
+	if stream, dlErr := client.DownloadToolStream(ctx, "/api/v1/bundles/lynis/missing/download"); dlErr == nil {
+		_ = stream.Close()
+		t.Fatal("expected 404 error from DownloadToolStream")
+	}
+	if err := client.Heartbeat(ctx, "h-ka", transport.HeartbeatRequest{AgentVersion: "0.3.2", UptimeSec: 30}); err != nil {
+		t.Fatalf("Heartbeat 3 after 404 download failed: %v", err)
+	}
+
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected all sequential calls to reuse 1 TCP keep-alive connection, got newConns=%d", got)
+	}
+}

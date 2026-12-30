@@ -55,7 +55,7 @@ test.describe("Fleet Filters, Air-Gap/POSIX Ingestion, ScoreTrendChart SVG, Repo
       machine_id_hash: posixMachineHash,
       environment: "prod",
       collected_at: "2026-12-04T11:00:00.000Z",
-      agent_version: "agentless-posix-0.2.0",
+      agent_version: "agentless-posix-0.3.2",
       connectivity_mode: "agentless",
       probe: {
         os_family: "other",

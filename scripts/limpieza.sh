@@ -8,7 +8,7 @@ LC_ALL=C
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${HOSTGRID_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 cd "${REPO_ROOT}"
 
 QUIET=false
@@ -259,7 +259,7 @@ find . \
 CURRENT_UID="$(id -u)"
 CURRENT_GID="$(id -g)"
 if command -v docker >/dev/null 2>&1; then
-  docker run --rm --network none --restart=no --security-opt=no-new-privileges:true -v "${REPO_ROOT}:/workspace" alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab sh -c '
+  docker run --rm --network none --restart=no --security-opt=no-new-privileges:true -v "${REPO_ROOT}:/workspace" alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e sh -c '
     rm -rf /workspace/.coverage /workspace/.coverage.* /workspace/.pnpm-store /workspace/.turbo \
            /workspace/*/.pnpm-store /workspace/*/.turbo /workspace/mcp-server/example/.pnpm-store \
            /workspace/mobile-appium/.pnpm-store \
@@ -304,10 +304,10 @@ if command -v docker >/dev/null 2>&1; then
              /workspace/frontend/dist /workspace/vue3/dist /workspace/react-frontend/dist \
              /workspace/node-backend/dist /workspace/python/dist 2>/dev/null || true
     fi
-    find /workspace \( -name ".git" -o -name "node_modules" \) -prune -o -type d \( -name "__pycache__" -o -name "*.egg-info" \) -prune -exec rm -rf {} + 2>/dev/null || true
-    find /workspace \( -name ".git" -o -name "node_modules" \) -prune -o -type f \( -name "*.py[cod]" -o -name ".DS_Store" -o -name "Thumbs.db" -o -name "*.swp" -o -name "*.swo" -o -name "*~" -o -name "*.orig" -o -name "*.rej" -o -name "*.bak" \) -exec rm -f {} + 2>/dev/null || true
+    find /workspace \( -name ".git" -o -name "node_modules" -o -path "/workspace/deploy/certs" \) -prune -o -type d \( -name "__pycache__" -o -name "*.egg-info" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    find /workspace \( -name ".git" -o -name "node_modules" -o -path "/workspace/deploy/certs" \) -prune -o -type f \( -name "*.py[cod]" -o -name ".DS_Store" -o -name "Thumbs.db" -o -name "*.swp" -o -name "*.swo" -o -name "*~" -o -name "*.orig" -o -name "*.rej" -o -name "*.bak" \) -exec rm -f {} + 2>/dev/null || true
     chown -hR "$1:$2" /workspace/src /workspace/tests /workspace/test /workspace/scripts /workspace/docs /workspace/mcp-server /workspace/.agents /workspace/graphify-out /workspace/*/graphify-out 2>/dev/null || true
-    find /workspace \( -name ".git" -o -name "node_modules" \) -prune -o \( -user 0 -o -user 10001 \) -exec chown -h "$1:$2" {} + 2>/dev/null || true
+    find /workspace \( -name ".git" -o -name "node_modules" -o -path "/workspace/deploy/certs" \) -prune -o \( -user 0 -o -user 10001 \) -exec chown -h "$1:$2" {} + 2>/dev/null || true
   ' _ "${CURRENT_UID}" "${CURRENT_GID}" "${INCLUDE_REPORTS}" "${DEEP_CLEAN}" >/dev/null 2>&1 || true
 fi
 

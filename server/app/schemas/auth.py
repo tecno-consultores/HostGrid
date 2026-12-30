@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_single_line
+from app.schemas.common import StrictBaseModel, normalize_single_line
 
 
 class LoginRequest(StrictBaseModel):
@@ -16,10 +16,10 @@ class LoginRequest(StrictBaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
 
-    @field_validator("username")
+    @field_validator("username", mode="before")
     @classmethod
-    def _clean_username(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_username(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class TokenResponse(StrictBaseModel):
@@ -58,10 +58,10 @@ class MfaVerifyRequest(StrictBaseModel):
     challenge_token: str = Field(min_length=16, max_length=256)
     code: str = Field(min_length=6, max_length=32)
 
-    @field_validator("challenge_token", "code")
+    @field_validator("challenge_token", "code", mode="before")
     @classmethod
-    def _clean_mfa_fields(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_mfa_fields(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class MfaEnrollResponse(StrictBaseModel):
@@ -79,10 +79,10 @@ class MfaCodeRequest(StrictBaseModel):
 
     code: str = Field(min_length=6, max_length=12)
 
-    @field_validator("code")
+    @field_validator("code", mode="before")
     @classmethod
-    def _clean_code(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_code(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class MfaConfirmResponse(StrictBaseModel):
@@ -99,10 +99,10 @@ class MfaDisableRequest(StrictBaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     code: str = Field(min_length=6, max_length=32)
 
-    @field_validator("code")
+    @field_validator("code", mode="before")
     @classmethod
-    def _clean_disable_code(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_disable_code(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 def _validate_stig_password(value: str) -> str:
@@ -119,10 +119,10 @@ class UserCreateRequest(StrictBaseModel):
     password: str = Field(min_length=15, max_length=256)
     role: Literal["admin", "approver", "operator", "viewer"] = "viewer"
 
-    @field_validator("username", "email")
+    @field_validator("username", "email", mode="before")
     @classmethod
-    def _clean_user_fields(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_user_fields(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
     @field_validator("password")
     @classmethod

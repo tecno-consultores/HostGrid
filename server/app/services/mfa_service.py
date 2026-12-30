@@ -140,14 +140,14 @@ async def issue_mfa_challenge(
 async def _fetch_challenge_locked(session: AsyncSession, chal_hash: str) -> MfaChallenge | None:
     stmt = select(MfaChallenge).where(MfaChallenge.challenge_hash == chal_hash)
     if session.get_bind().dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update(key_share=True)
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def _fetch_user_locked(session: AsyncSession, user_id: UUID) -> User | None:
     stmt = select(User).where(User.id == user_id)
     if session.get_bind().dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update(key_share=True)
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
@@ -389,6 +389,25 @@ async def confirm_mfa_enrollment(
     )
 
 
+async def _audit_mfa_disable_failure(
+    session: AsyncSession,
+    *,
+    actor: ActorContext,
+    user: User,
+    reason: str,
+) -> None:
+    await append_audit_log(
+        session,
+        actor_id=actor.actor_id,
+        actor_username=actor.username,
+        action="auth.mfa_disable_failed",
+        resource_type="user",
+        resource_id=str(user.id),
+        details={"reason": reason},
+    )
+    await session.commit()
+
+
 async def disable_own_mfa(
     session: AsyncSession,
     *,
@@ -406,6 +425,9 @@ async def disable_own_mfa(
             error_type="urn:hostgrid:error:mfa_not_enabled",
         )
     if not verify_password(payload.current_password, user.password_hash):
+        await _audit_mfa_disable_failure(
+            session, actor=actor, user=user, reason="invalid_current_password"
+        )
         raise DomainError(
             status_code=401,
             title="Unauthorized",
@@ -422,6 +444,9 @@ async def disable_own_mfa(
         last_used_step=user.mfa_last_totp_step,
     )
     if not ok:
+        await _audit_mfa_disable_failure(
+            session, actor=actor, user=user, reason="invalid_mfa_code"
+        )
         raise DomainError(
             status_code=401,
             title="Unauthorized",

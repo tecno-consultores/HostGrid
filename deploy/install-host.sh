@@ -60,7 +60,11 @@ ensure_relay_user() {
         if command -v groupadd >/dev/null 2>&1; then
             run_cmd groupadd --system hostgrid
         elif command -v addgroup >/dev/null 2>&1; then
-            run_cmd addgroup --system hostgrid
+            if addgroup --help 2>&1 | grep -Fq -- '--system'; then
+                run_cmd addgroup --system hostgrid
+            else
+                run_cmd addgroup -S hostgrid
+            fi
         fi
     fi
     if id -u hostgrid >/dev/null 2>&1; then
@@ -69,10 +73,18 @@ ensure_relay_user() {
     if command -v useradd >/dev/null 2>&1; then
         run_cmd useradd --system -g hostgrid --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
     elif command -v adduser >/dev/null 2>&1; then
-        if getent group hostgrid >/dev/null 2>&1; then
-            run_cmd adduser --system --ingroup hostgrid --no-create-home --shell /sbin/nologin hostgrid
+        if adduser --help 2>&1 | grep -Fq -- '--system'; then
+            if getent group hostgrid >/dev/null 2>&1; then
+                run_cmd adduser --system --ingroup hostgrid --no-create-home --shell /sbin/nologin hostgrid
+            else
+                run_cmd adduser --system --group --no-create-home --shell /sbin/nologin hostgrid
+            fi
         else
-            run_cmd adduser --system --group --no-create-home --shell /sbin/nologin hostgrid
+            if getent group hostgrid >/dev/null 2>&1; then
+                run_cmd adduser -S -G hostgrid -H -D -s /sbin/nologin hostgrid
+            else
+                run_cmd adduser -S -H -D -s /sbin/nologin hostgrid
+            fi
         fi
     else
         printf 'Error: neither useradd nor adduser is available to create user hostgrid.\n' >&2

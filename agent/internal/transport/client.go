@@ -21,7 +21,10 @@ import (
 	"github.com/tecno-consultores/HostGrid/agent/internal/tools"
 )
 
-const maxJSONResponseBytes int64 = 16 << 20 // 16 MiB cap for JSON API responses
+const (
+	maxJSONResponseBytes int64 = 16 << 20 // 16 MiB cap for JSON API responses
+	maxDrainBodyBytes    int64 = 64 << 10 // 64 KiB cap for draining response tails for keep-alive reuse
+)
 
 // SnapshotPayload matches SPEC.md section 4.5 snapshot ingestion payload.
 type SnapshotPayload struct {
@@ -377,6 +380,10 @@ func decodeJSONResponse(resp *http.Response, respBody any) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseBytes)).Decode(respBody)
 }
 
+func drainResponseBody(body io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBodyBytes))
+}
+
 func (c *Client) doJSON(
 	ctx context.Context,
 	method, path string,
@@ -393,7 +400,10 @@ func (c *Client) doJSON(
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		drainResponseBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 	return decodeJSONResponse(resp, respBody)
 }
 
@@ -500,6 +510,7 @@ func (c *Client) DownloadToolStream(ctx context.Context, downloadPath string) (i
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
+		drainResponseBody(resp.Body)
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("bundle download failed with HTTP %d", resp.StatusCode)
 	}

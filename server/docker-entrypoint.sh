@@ -45,7 +45,7 @@ esac
 
 if [ "$workers" -gt 1 ]; then
   rate_limit_backend="${HOSTGRID_RATE_LIMIT_BACKEND:-memory}"
-  if [ "$rate_limit_backend" = "memory" ]; then
+  if [ "$rate_limit_backend" != "postgres" ]; then
     echo "ERROR: HOSTGRID_UVICORN_WORKERS=$workers requires HOSTGRID_RATE_LIMIT_BACKEND=postgres (fail-closed)." >&2
     exit 2
   fi

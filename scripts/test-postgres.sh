@@ -6,7 +6,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 PG_IMAGE="${PG_IMAGE:-postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73}"
-PY_IMAGE="${PY_IMAGE:-python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}"
+PY_UV_IMAGE="${PY_UV_IMAGE:-sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d}"
 
 NET_NAME="hostgrid-pg-net-$$"
 DB_NAME="hostgrid-pg-db-$$"
@@ -33,6 +33,12 @@ docker run -d --rm \
     --cpus=2 \
     --memory=1g \
     --pids-limit=256 \
+    --cap-drop=ALL \
+    --cap-add=CHOWN \
+    --cap-add=DAC_OVERRIDE \
+    --cap-add=FOWNER \
+    --cap-add=SETGID \
+    --cap-add=SETUID \
     --security-opt=no-new-privileges:true \
     --network "$NET_NAME" \
     --network-alias pgdb \
@@ -64,19 +70,19 @@ docker run --rm \
     --cpus=2 \
     --memory=2g \
     --pids-limit=256 \
+    --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -u "$(id -u):$(id -g)" \
     --network "$NET_NAME" \
     -e HOME=/tmp \
     -e PYTHONDONTWRITEBYTECODE=1 \
-    -e PIP_CACHE_DIR=/tmp/pip-cache \
+    -e UV_CACHE_DIR=/tmp/uv-cache \
+    -e UV_PROJECT_ENVIRONMENT=/tmp/qa-venv \
     -e "HOSTGRID_PG_TEST_URL=postgresql+asyncpg://hostgrid:${PG_PASS}@pgdb:5432/hostgrid_test" \
     -v "$ROOT_DIR/server:/src:ro" \
     -w /src \
-    "$PY_IMAGE" sh -c '\
+    "$PY_UV_IMAGE" bash -c '\
         set -eu; \
-        mkdir -p /tmp/build_pkg && cp /src/pyproject.toml /tmp/build_pkg/ && cp -r /src/app /tmp/build_pkg/; \
-        python3 -m venv /tmp/venv; \
-        /tmp/venv/bin/pip install --quiet "/tmp/build_pkg[dev]"; \
-        /tmp/venv/bin/pip uninstall -y --quiet hostgrid-server; \
-        PYTHONPATH=/src /tmp/venv/bin/pytest -o cache_dir=/tmp/pytest-cache -m postgres --no-cov -v'
+        mkdir -p /tmp/srv_work && cp /src/pyproject.toml /src/uv.lock /tmp/srv_work/ && cp -r /src/app /tmp/srv_work/; \
+        cd /tmp/srv_work && uv sync --frozen --all-extras --no-install-project -q; \
+        cd /src && PYTHONPATH=/src /tmp/qa-venv/bin/pytest -o cache_dir=/tmp/pytest-cache -m postgres --no-cov -v'

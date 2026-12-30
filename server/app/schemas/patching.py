@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import StrictBaseModel, sanitize_single_line
+from app.schemas.common import StrictBaseModel, normalize_single_line, sanitize_single_line
 
 _VALID_PKG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,127}$")
 
@@ -25,13 +25,10 @@ class PatchPlanCreateRequest(StrictBaseModel):
     max_failed_hosts: int = Field(default=0, ge=0, le=100)
     rollback_on_unreachable: bool = True
 
-    @field_validator("title")
+    @field_validator("title", mode="before")
     @classmethod
-    def _clean_title(cls, value: str) -> str:
-        cleaned = sanitize_single_line(value).strip()
-        if len(cleaned) < 3:
-            raise ValueError("Patch plan title must be at least 3 visible characters.")
-        return cleaned
+    def _clean_title(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
     @field_validator("packages")
     @classmethod
@@ -75,10 +72,10 @@ class PatchDecisionRequest(StrictBaseModel):
     decision: Literal["approved", "rejected"]
     rationale: str = Field(min_length=3, max_length=1000)
 
-    @field_validator("rationale")
+    @field_validator("rationale", mode="before")
     @classmethod
-    def _clean_rationale(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_rationale(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class PatchPlanCancelRequest(StrictBaseModel):
@@ -86,13 +83,10 @@ class PatchPlanCancelRequest(StrictBaseModel):
 
     rationale: str = Field(min_length=3, max_length=1000)
 
-    @field_validator("rationale")
+    @field_validator("rationale", mode="before")
     @classmethod
-    def _clean_rationale(cls, value: str) -> str:
-        cleaned = sanitize_single_line(value).strip()
-        if len(cleaned) < 3:
-            raise ValueError("Cancellation rationale must be at least 3 visible characters.")
-        return cleaned
+    def _clean_rationale(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class WaveHealthReportRequest(StrictBaseModel):
@@ -179,10 +173,10 @@ class AgentPatchJobResultRequest(StrictBaseModel):
     detail: str = Field(default="", max_length=500)
     warnings: list[str] = Field(default_factory=list, max_length=32)
 
-    @field_validator("detail")
+    @field_validator("detail", mode="before")
     @classmethod
-    def _clean_detail(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_detail(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
     @field_validator("warnings")
     @classmethod

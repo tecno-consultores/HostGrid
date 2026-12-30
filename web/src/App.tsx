@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { Suspense, lazy, useEffect } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { ApiError, hostGridApi } from "./api/client";
 import { Layout } from "./components/Layout";
 import { OpsTelemetryPanel } from "./components/OpsTelemetryPanel";
 import { useAuth } from "./context/AuthContext";
 import { LoginPage } from "./pages/LoginPage";
+import type { AlertWebhookItem } from "./types/api";
 
 const FleetPage = lazy(() => import("./pages/FleetPage").then((m) => ({ default: m.FleetPage })));
 const HostDetailPage = lazy(() =>
@@ -48,6 +50,33 @@ function RouteTitleSync() {
 function TelemetryView() {
   const { user } = useAuth();
   const canSeeDeliveries = user?.role === "operator" || user?.role === "admin";
+  const [webhooks, setWebhooks] = useState<readonly AlertWebhookItem[]>([]);
+  const [webhooksError, setWebhooksError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!canSeeDeliveries) {
+      setWebhooks([]);
+      setWebhooksError(null);
+      return undefined;
+    }
+    const controller = new AbortController();
+    setWebhooksError(null);
+    hostGridApi
+      .listAlertWebhooks(100, 0, { signal: controller.signal })
+      .then((res) => {
+        setWebhooks(Array.isArray(res.items) ? res.items : []);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setWebhooksError(
+          err instanceof ApiError
+            ? err.detail
+            : "Error cargando nombres de webhooks de alertas."
+        );
+      });
+    return () => controller.abort();
+  }, [canSeeDeliveries]);
+
   return (
     <div className="space-y-4">
       <div>
@@ -56,7 +85,12 @@ function TelemetryView() {
           Exposición Prometheus 0.0.4 autenticada y estado operativo en vivo
         </p>
       </div>
-      <OpsTelemetryPanel webhooks={[]} showDeliveries={canSeeDeliveries} />
+      {webhooksError && (
+        <div role="alert" className="rounded-md border border-red-800 bg-red-950 p-3 text-xs text-red-200">
+          {webhooksError}
+        </div>
+      )}
+      <OpsTelemetryPanel webhooks={webhooks} showDeliveries={canSeeDeliveries} />
     </div>
   );
 }

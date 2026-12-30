@@ -374,8 +374,10 @@ export const hostGridApi = {
     });
   },
 
-  getHost(hostId: string): Promise<HostDetailResponse> {
-    return apiRequest<HostDetailResponse>(`/api/v1/hosts/${encodeURIComponent(hostId)}`);
+  getHost(hostId: string, signal?: AbortSignal): Promise<HostDetailResponse> {
+    return apiRequest<HostDetailResponse>(`/api/v1/hosts/${encodeURIComponent(hostId)}`, {
+      signal,
+    });
   },
 
   updateHost(hostId: string, payload: HostUpdateRequest): Promise<HostDetailResponse> {
@@ -394,12 +396,14 @@ export const hostGridApi = {
   listHostSnapshots(
     hostId: string,
     limit = 50,
-    offset = 0
+    offset = 0,
+    signal?: AbortSignal
   ): Promise<PaginatedResponse<SnapshotSummary>> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (offset > 0) params.set("offset", String(offset));
     return apiRequest<PaginatedResponse<SnapshotSummary>>(
-      `/api/v1/hosts/${encodeURIComponent(hostId)}/snapshots?${params.toString()}`
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/snapshots?${params.toString()}`,
+      { signal }
     );
   },
 
@@ -424,26 +428,29 @@ export const hostGridApi = {
     severity?: string,
     category?: string,
     limit = 100,
-    offset = 0
+    offset = 0,
+    signal?: AbortSignal
   ): Promise<PaginatedResponse<FindingItem>> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (offset > 0) params.set("offset", String(offset));
     if (severity) params.set("severity", severity);
     if (category) params.set("category", category);
     return apiRequest<PaginatedResponse<FindingItem>>(
-      `/api/v1/snapshots/${encodeURIComponent(snapshotId)}/findings?${params.toString()}`
+      `/api/v1/snapshots/${encodeURIComponent(snapshotId)}/findings?${params.toString()}`,
+      { signal }
     );
   },
 
-  getSnapshotDrift(snapshotId: string): Promise<DriftResponse> {
+  getSnapshotDrift(snapshotId: string, signal?: AbortSignal): Promise<DriftResponse> {
     return apiRequest<DriftResponse>(
-      `/api/v1/snapshots/${encodeURIComponent(snapshotId)}/drift`
+      `/api/v1/snapshots/${encodeURIComponent(snapshotId)}/drift`,
+      { signal }
     );
   },
 
-  searchCves(query: string): Promise<CveSearchResponse> {
+  searchCves(query: string, signal?: AbortSignal): Promise<CveSearchResponse> {
     const params = new URLSearchParams({ q: query });
-    return apiRequest<CveSearchResponse>(`/api/v1/cves/search?${params.toString()}`);
+    return apiRequest<CveSearchResponse>(`/api/v1/cves/search?${params.toString()}`, { signal });
   },
 
   syncCveAdvisories(payload: CveSyncRequest): Promise<CveSyncResponse> {
@@ -503,10 +510,17 @@ export const hostGridApi = {
     });
   },
 
-  listAuditLogs(limit = 50, offset = 0): Promise<PaginatedResponse<AuditLogItem>> {
+  listAuditLogs(
+    limit = 50,
+    offset = 0,
+    signal?: AbortSignal
+  ): Promise<PaginatedResponse<AuditLogItem>> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (offset > 0) params.set("offset", String(offset));
-    return apiRequest<PaginatedResponse<AuditLogItem>>(`/api/v1/audit/logs?${params.toString()}`);
+    return apiRequest<PaginatedResponse<AuditLogItem>>(
+      `/api/v1/audit/logs?${params.toString()}`,
+      { signal }
+    );
   },
 
   verifyWormAudit(): Promise<AuditVerifyResponse> {
@@ -516,13 +530,15 @@ export const hostGridApi = {
   listPatchPlans(
     statusFilter?: string,
     limit = 50,
-    offset = 0
+    offset = 0,
+    signal?: AbortSignal
   ): Promise<PaginatedResponse<PatchPlanItem>> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (offset > 0) params.set("offset", String(offset));
     if (statusFilter) params.set("status", statusFilter);
     return apiRequest<PaginatedResponse<PatchPlanItem>>(
-      `/api/v1/patching/plans?${params.toString()}`
+      `/api/v1/patching/plans?${params.toString()}`,
+      { signal }
     );
   },
 
@@ -597,9 +613,15 @@ export const hostGridApi = {
     );
   },
 
-  listUsers(limit = 50, offset = 0): Promise<PaginatedResponse<UserProfile>> {
+  listUsers(
+    limit = 50,
+    offset = 0,
+    signal?: AbortSignal
+  ): Promise<PaginatedResponse<UserProfile>> {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-    return apiRequest<PaginatedResponse<UserProfile>>(`/api/v1/users?${params.toString()}`);
+    return apiRequest<PaginatedResponse<UserProfile>>(`/api/v1/users?${params.toString()}`, {
+      signal,
+    });
   },
 
   createUser(payload: UserCreateRequest): Promise<UserProfile> {
@@ -634,8 +656,8 @@ export const hostGridApi = {
     );
   },
 
-  getVaultStatus(): Promise<VaultStatusResponse> {
-    return apiRequest<VaultStatusResponse>("/api/v1/vault/status");
+  getVaultStatus(signal?: AbortSignal): Promise<VaultStatusResponse> {
+    return apiRequest<VaultStatusResponse>("/api/v1/vault/status", { signal });
   },
 
   rotateVaultSecrets(stepUpCode?: string): Promise<VaultRotateResponse> {
@@ -645,10 +667,15 @@ export const hostGridApi = {
     });
   },
 
-  listAlertWebhooks(limit = 50, offset = 0): Promise<PaginatedResponse<AlertWebhookItem>> {
+  listAlertWebhooks(
+    limit = 50,
+    offset = 0,
+    options?: { readonly signal?: AbortSignal }
+  ): Promise<PaginatedResponse<AlertWebhookItem>> {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     return apiRequest<PaginatedResponse<AlertWebhookItem>>(
-      `/api/v1/alerts/webhooks?${params.toString()}`
+      `/api/v1/alerts/webhooks?${params.toString()}`,
+      { signal: options?.signal }
     );
   },
 
@@ -685,15 +712,20 @@ export const hostGridApi = {
     );
   },
 
-  listAlertDeliveries(limit = 50, offset = 0): Promise<PaginatedResponse<AlertDeliveryItem>> {
+  listAlertDeliveries(
+    limit = 50,
+    offset = 0,
+    signal?: AbortSignal
+  ): Promise<PaginatedResponse<AlertDeliveryItem>> {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     return apiRequest<PaginatedResponse<AlertDeliveryItem>>(
-      `/api/v1/alerts/deliveries?${params.toString()}`
+      `/api/v1/alerts/deliveries?${params.toString()}`,
+      { signal }
     );
   },
 
-  getOpsMetrics(): Promise<string> {
-    return apiTextRequest("/api/v1/ops/metrics");
+  getOpsMetrics(signal?: AbortSignal): Promise<string> {
+    return apiTextRequest("/api/v1/ops/metrics", { signal });
   },
 
   pruneExpiredAuthArtifacts(dryRun = false): Promise<MaintenancePruneResponse> {
@@ -703,15 +735,22 @@ export const hostGridApi = {
     });
   },
 
-  listOpsJobs(limit = 25, offset = 0): Promise<PaginatedResponse<BackgroundJobItem>> {
+  listOpsJobs(
+    limit = 25,
+    offset = 0,
+    signal?: AbortSignal
+  ): Promise<PaginatedResponse<BackgroundJobItem>> {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     return apiRequest<PaginatedResponse<BackgroundJobItem>>(
-      `/api/v1/ops/jobs?${params.toString()}`
+      `/api/v1/ops/jobs?${params.toString()}`,
+      { signal }
     );
   },
 
-  getOpsJob(jobId: string): Promise<BackgroundJobItem> {
-    return apiRequest<BackgroundJobItem>(`/api/v1/ops/jobs/${encodeURIComponent(jobId)}`);
+  getOpsJob(jobId: string, signal?: AbortSignal): Promise<BackgroundJobItem> {
+    return apiRequest<BackgroundJobItem>(`/api/v1/ops/jobs/${encodeURIComponent(jobId)}`, {
+      signal,
+    });
   },
 
   revokeHostCredential(
@@ -729,11 +768,13 @@ export const hostGridApi = {
 
   listEnrollmentTokens(
     limit = 50,
-    offset = 0
+    offset = 0,
+    signal?: AbortSignal
   ): Promise<PaginatedResponse<EnrollmentTokenListItem>> {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     return apiRequest<PaginatedResponse<EnrollmentTokenListItem>>(
-      `/api/v1/enrollments/tokens?${params.toString()}`
+      `/api/v1/enrollments/tokens?${params.toString()}`,
+      { signal }
     );
   },
 
@@ -752,10 +793,15 @@ export const hostGridApi = {
     });
   },
 
-  listToolBundles(limit = 50, offset = 0): Promise<PaginatedResponse<ToolBundleListItem>> {
+  listToolBundles(
+    limit = 50,
+    offset = 0,
+    signal?: AbortSignal
+  ): Promise<PaginatedResponse<ToolBundleListItem>> {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     return apiRequest<PaginatedResponse<ToolBundleListItem>>(
-      `/api/v1/bundles?${params.toString()}`
+      `/api/v1/bundles?${params.toString()}`,
+      { signal }
     );
   },
 
@@ -804,12 +850,15 @@ export const hostGridApi = {
   listEolCatalog(
     osFamily?: string,
     limit = 100,
-    offset = 0
+    offset = 0,
+    signal?: AbortSignal
   ): Promise<PaginatedResponse<EolCatalogItem>> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (offset > 0) params.set("offset", String(offset));
     if (osFamily && osFamily.trim()) params.set("os_family", osFamily.trim().toLowerCase());
-    return apiRequest<PaginatedResponse<EolCatalogItem>>(`/api/v1/eol?${params.toString()}`);
+    return apiRequest<PaginatedResponse<EolCatalogItem>>(`/api/v1/eol?${params.toString()}`, {
+      signal,
+    });
   },
 
   importEolCatalog(payload: EolCatalogImportRequest): Promise<EolCatalogImportResponse> {

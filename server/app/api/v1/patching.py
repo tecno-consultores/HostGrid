@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Query, Request, status
 
 from app.api.deps import AppSettings, DbSession, UserActor
-from app.schemas.common import PaginatedResponse
+from app.schemas.common import PaginatedResponse, sanitize_query_optional
 from app.schemas.patching import (
     PatchDecisionRequest,
     PatchDryRunSubmitRequest,
@@ -43,7 +43,7 @@ async def get_patch_plans(
     return await list_patch_plans(
         session,
         actor=actor,
-        status_filter=status_filter,
+        status_filter=sanitize_query_optional(status_filter),
         limit=limit,
         offset=offset,
     )

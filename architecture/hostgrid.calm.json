@@ -216,6 +216,34 @@
           }
         }
       }
+    },
+    {
+      "unique-id": "rel-worker-to-webhook",
+      "description": "Standalone worker delivers claimed webhook_outbox entries via pinned-IP anti-SSRF outbound HTTPS HMAC-SHA256 transport.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-worker"
+          },
+          "destination": {
+            "node": "hostgrid-webhook-receiver"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-worker-to-syslog",
+      "description": "Standalone worker emits post-commit RFC 5424/5425 Syslog SIEM security and WORM audit events.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hostgrid-worker"
+          },
+          "destination": {
+            "node": "hostgrid-syslog-siem"
+          }
+        }
+      }
     }
   ],
   "controls": {
@@ -229,7 +257,7 @@
             "control-id": "QA-11X-RULE-ZERO",
             "name": "Rule Zero Ephemeral Isolation",
             "description": "Non-root read-only containers, zero committed secrets (SEC-10), and frozen lockfiles.",
-            "reference": "OWASP ASVS v4.2"
+            "reference": "OWASP ASVS 5.0"
           }
         }
       ],
@@ -304,7 +332,8 @@
       "relationships": [
         "rel-server-to-postgres",
         "rel-worker-to-postgres",
-        "rel-server-to-syslog"
+        "rel-server-to-syslog",
+        "rel-worker-to-syslog"
       ]
     },
     "vault-aes-256-gcm": {
@@ -317,12 +346,13 @@
             "control-id": "QA-11X-VAULT-GCM",
             "name": "Versioned AES-256-GCM Secret Vault",
             "description": "Authenticated encryption with key rotation (/api/v1/vault/rotate-secrets) and ephemeral zeroized buffers.",
-            "reference": "OWASP ASVS v4.2"
+            "reference": "OWASP ASVS 5.0"
           }
         }
       ],
       "nodes": [
         "hostgrid-server",
+        "hostgrid-worker",
         "hostgrid-postgres"
       ]
     },
@@ -373,7 +403,8 @@
       ],
       "relationships": [
         "rel-agentless-to-server",
-        "rel-server-to-webhook"
+        "rel-server-to-webhook",
+        "rel-worker-to-webhook"
       ]
     }
   }

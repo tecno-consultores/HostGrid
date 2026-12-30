@@ -9,7 +9,7 @@ LC_ALL=C
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${HOSTGRID_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 FORCE_SCAN=false
 STATIC_ONLY=false
 
@@ -182,7 +182,7 @@ AWK
 
   mapfile -d '' -t cmp_files < <(find "${REPO_ROOT}" -maxdepth 4 \
     \( -name node_modules -o -name .git -o -name dist -o -name .venv -o -name vendor -o -name target -o -name graphify-out -o -name tests -o -name test -o -name __tests__ \) -prune \
-    -o -type f \( -name 'docker-compose.qa*.yml' -o -name 'docker-compose.test*.yml' -o -name 'docker-compose.deploy*.yml' -o -name 'compose.qa*.yml' -o -name 'compose.test*.yml' -o -name 'compose.deploy*.yml' \) -print0 2>/dev/null)
+    -o -type f \( -name 'docker-compose.qa*.yml' -o -name 'docker-compose.test*.yml' -o -name 'docker-compose.deploy*.yml' -o -name 'docker-compose.integration*.yml' -o -name 'compose.qa*.yml' -o -name 'compose.test*.yml' -o -name 'compose.deploy*.yml' -o -name 'compose.integration*.yml' \) -print0 2>/dev/null)
   for cmp_file in "${cmp_files[@]}"; do
     rel="${cmp_file#"${REPO_ROOT}/"}"
     if ! out="$(awk -v file="${rel}" "${awk_loop_compose}" "${cmp_file}")"; then
@@ -193,7 +193,7 @@ AWK
 
   mapfile -d '' -t sh_files < <(find "${REPO_ROOT}" -maxdepth 4 \
     \( -name node_modules -o -name .git -o -name dist -o -name .venv -o -name vendor -o -name target -o -name graphify-out -o -name tests -o -name test -o -name __tests__ \) -prune \
-    -o -type f \( -name 'deploy*.sh' -o -name 'ci*.sh' -o -name 'probar-*.sh' -o -name 'release*.sh' -o -name 'Makefile' -o -name 'Makefile.example' -o -path '*/.github/workflows/*.yml' -o -path '*/.github/workflows/*.yaml' \) -print0 2>/dev/null)
+    -o -type f \( -name 'deploy*.sh' -o -name 'ci*.sh' -o -name 'probar-*.sh' -o -name 'release*.sh' -o -name 'integration-e2e.sh' -o -name 'Makefile' -o -name 'Makefile.example' -o -path '*/.github/workflows/*.yml' -o -path '*/.github/workflows/*.yaml' \) -print0 2>/dev/null)
   for sh_file in "${sh_files[@]}"; do
     rel="${sh_file#"${REPO_ROOT}/"}"
     if ! out="$(awk -v file="${rel}" "${awk_loop_script}" "${sh_file}")"; then
@@ -260,17 +260,17 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-TRIVY_DOCKER_FLAGS=(run --rm --restart=no --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache -v "${REPO_ROOT}:/app:ro" -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" -w /app "${TRIVY_IMAGE}")
+TRIVY_DOCKER_BASE=(run --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=2g --pids-limit=256 --security-opt=no-new-privileges:true -u "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_CACHE_DIR=/tmp/trivy-cache -v "${REPO_ROOT}:/app:ro" -v "${TRIVY_CACHE_HOST_DIR}:/tmp/trivy-cache" -w /app)
 
-# 1. Escaneo de misconfiguraciones IaC (Pass-Quiet / Fail-Verbose)
-if ! IAC_OUT=$(docker "${TRIVY_DOCKER_FLAGS[@]}" config . --quiet "${TRIVY_CONFIG_ARGS[@]}" --severity HIGH,CRITICAL --exit-code 1 2>&1); then
+# 1. Escaneo de misconfiguraciones IaC (Pass-Quiet / Fail-Verbose, offline)
+if ! IAC_OUT=$(docker "${TRIVY_DOCKER_BASE[@]}" --network none "${TRIVY_IMAGE}" config . --quiet "${TRIVY_CONFIG_ARGS[@]}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1 2>&1); then
   echo "❌ [Trivy IaC] Misconfiguraciones HIGH/CRITICAL detectadas:" >&2
   echo "${IAC_OUT}" >&2
   exit 1
 fi
 
-# 2. Escaneo de vulnerabilidades HIGH/CRITICAL (CVEs) en lockfiles y dependencias locales
-if ! FS_OUT=$(docker "${TRIVY_DOCKER_FLAGS[@]}" fs . --quiet --scanners vuln "${TRIVY_CONFIG_ARGS[@]}" --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1 2>&1); then
+# 2. Escaneo de vulnerabilidades HIGH/CRITICAL (CVEs) y secretos en lockfiles y dependencias locales
+if ! FS_OUT=$(docker "${TRIVY_DOCKER_BASE[@]}" "${TRIVY_IMAGE}" fs . --quiet --scanners vuln,secret "${TRIVY_CONFIG_ARGS[@]}" --db-repository "${TRIVY_DB_REPOS}" --timeout 10m --severity HIGH,CRITICAL --exit-code 1 2>&1); then
   echo "❌ [Trivy FS] Vulnerabilidades HIGH/CRITICAL detectadas:" >&2
   echo "${FS_OUT}" >&2
   exit 1

@@ -739,4 +739,37 @@ describe("hostGridApi client resilience", () => {
     expect(listener).not.toHaveBeenCalled();
     expect(getStoredToken()).toBe("active-session-token");
   });
+
+  it("forwards AbortSignal across read endpoints so superseded requests cancel cleanly", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+      if (init?.signal?.aborted) {
+        return Promise.reject(new DOMException("Aborted", "AbortError"));
+      }
+      return Promise.resolve(mockResponse({}, 200));
+    });
+
+    await expect(hostGridApi.getHost("h1", controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listHostSnapshots("h1", 50, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(
+      hostGridApi.listSnapshotFindings("s1", undefined, undefined, 25, 0, controller.signal)
+    ).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.getSnapshotDrift("s1", controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.getOpsMetrics(controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listAlertDeliveries(25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listOpsJobs(10, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.getOpsJob("j1", controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.searchCves("openssl", controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listEolCatalog("debian", 25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(
+      hostGridApi.listAlertWebhooks(100, 0, { signal: controller.signal })
+    ).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listPatchPlans(undefined, 25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listAuditLogs(25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listUsers(25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.getVaultStatus(controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listEnrollmentTokens(25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+    await expect(hostGridApi.listToolBundles(25, 0, controller.signal)).rejects.toThrow(/Aborted/i);
+  });
 });

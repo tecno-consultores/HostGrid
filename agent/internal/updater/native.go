@@ -239,7 +239,7 @@ func normalizeDryRunError(pm PackageManager, out []byte, err error) (bool, error
 	if err == nil {
 		return true, nil
 	}
-	if (pm == PackageManagerDNF || pm == PackageManagerYUM) && strings.Contains(string(out), "Operation aborted.") {
+	if (pm == PackageManagerDNF || pm == PackageManagerYUM) && strings.Contains(string(out), "Operation aborted") {
 		return true, nil
 	}
 	return false, err
@@ -457,6 +457,7 @@ func (g *NativeSafeModeGuard) CapturePrePatchForTargets(
 		KernelVersion:    probeRes.KernelVersion,
 		ActiveServices:   active,
 		PackageVersions:  versions,
+		TargetPackages:   append([]string(nil), targetPackages...),
 		RollbackCoverage: coverage,
 	}, nil
 }
@@ -498,9 +499,6 @@ func (g *NativeSafeModeGuard) VerifyPostPatch(
 }
 
 func selectRollbackTargets(preVersions, currentVersions map[string]string) map[string]string {
-	if len(currentVersions) == 0 {
-		return preVersions
-	}
 	changed := make(map[string]string)
 	for pkg, preVer := range preVersions {
 		if currVer, exists := currentVersions[pkg]; !exists || currVer != preVer {
@@ -519,7 +517,19 @@ func (g *NativeSafeModeGuard) Rollback(ctx context.Context, pre PrePatchSnapshot
 	if pm == PackageManagerUnknown {
 		return errors.New("no supported package manager detected for rollback")
 	}
-	targets, newlyAdded := g.computeRollbackPlan(ctx, pre)
+	return g.executeRollback(ctx, pre, pm, binPath)
+}
+
+func (g *NativeSafeModeGuard) executeRollback(
+	ctx context.Context,
+	pre PrePatchSnapshot,
+	pm PackageManager,
+	binPath string,
+) error {
+	targets, newlyAdded, err := g.computeRollbackPlan(ctx, pre)
+	if err != nil {
+		return err
+	}
 	if err := g.restoreChangedPackages(ctx, pre.PlanID, pm, binPath, targets); err != nil {
 		return err
 	}
@@ -529,13 +539,39 @@ func (g *NativeSafeModeGuard) Rollback(ctx context.Context, pre PrePatchSnapshot
 func (g *NativeSafeModeGuard) computeRollbackPlan(
 	ctx context.Context,
 	pre PrePatchSnapshot,
-) (map[string]string, []string) {
+) (map[string]string, []string, error) {
 	currentVersions, sbomErr := collectPackageVersionMap(ctx, g.Env)
-	if sbomErr != nil {
-		return pre.PackageVersions, nil
+	if sbomErr != nil || len(currentVersions) == 0 {
+		targets, err := g.boundedFallbackRollbackTargets(pre)
+		return targets, nil, err
 	}
 	return selectRollbackTargets(pre.PackageVersions, currentVersions),
-		SelectNewlyInstalledPackages(pre.PackageVersions, currentVersions)
+		SelectNewlyInstalledPackages(pre.PackageVersions, currentVersions),
+		nil
+}
+
+func (g *NativeSafeModeGuard) boundedFallbackRollbackTargets(
+	pre PrePatchSnapshot,
+) (map[string]string, error) {
+	if bounded := filterTargetVersions(pre.PackageVersions, pre.TargetPackages); len(bounded) > 0 {
+		return bounded, nil
+	}
+	if cached := g.cachedManifestRollbackTargets(pre); len(cached) > 0 {
+		return cached, nil
+	}
+	return nil, errors.New("post-patch SBOM unavailable and no bounded rollback targets or cached archives exist")
+}
+
+func (g *NativeSafeModeGuard) cachedManifestRollbackTargets(pre PrePatchSnapshot) map[string]string {
+	manifest, err := LoadRollbackCache(g.RollbackCacheDir, pre.PlanID)
+	if err != nil || len(manifest.CachedFiles) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(manifest.CachedFiles))
+	for pkg := range manifest.CachedFiles {
+		keys = append(keys, pkg)
+	}
+	return filterTargetVersions(pre.PackageVersions, keys)
 }
 
 func (g *NativeSafeModeGuard) restoreChangedPackages(

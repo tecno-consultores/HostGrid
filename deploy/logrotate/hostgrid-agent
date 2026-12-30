@@ -1,11 +1,10 @@
 /var/log/hostgrid-agent.log {
     daily
-    size 10M
+    maxsize 10M
     rotate 5
     compress
     delaycompress
     missingok
     notifempty
     copytruncate
-    create 0640 root root
 }

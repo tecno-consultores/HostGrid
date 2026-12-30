@@ -110,7 +110,7 @@ async def _resolve_or_upsert_host(
         arch=payload.probe.arch,
         init_system=payload.probe.init_system,
         connectivity_mode=payload.connectivity_mode,
-        environment=payload.environment,
+        environment=payload.environment or "prod",
         eol_status=eol.status,
         eol_date=eol.eol_date,
     )
@@ -137,6 +137,11 @@ def _apply_host_lynis_and_repo_fields(
         host.last_lynis_version = lynis_parsed.lynis_version or payload.lynis.lynis_version
 
 
+def _apply_host_environment(host: Host, payload: SnapshotIngestRequest) -> None:
+    if payload.environment is not None:
+        host.environment = payload.environment
+
+
 def _update_host_posture(
     *,
     host: Host,
@@ -158,7 +163,6 @@ def _update_host_posture(
     host.eol_date = eol.eol_date
     if payload.hostname:
         host.hostname = payload.hostname
-    host.environment = payload.environment
     host.capabilities_json = {
         key: val.model_dump() for key, val in payload.probe.capabilities.items()
     }
@@ -210,13 +214,14 @@ async def _persist_snapshot_pipeline(
     ingestion_source: str,
     bundle_sha256: str | None = None,
     idempotency_meta: tuple[str, str, str] | None = None,
-) -> SnapshotCreatedResponse:
+) -> tuple[SnapshotCreatedResponse, bool]:
     eol = await evaluate_host_eol(
         session,
         os_family=payload.probe.os_family,
         os_version=payload.probe.os_version,
     )
     host = await _resolve_or_upsert_host(session, payload=payload, actor=actor, eol=eol)
+    _apply_host_environment(host, payload)
     prev_snapshot = (
         await session.execute(
             select(Snapshot)
@@ -373,7 +378,7 @@ async def _commit_with_idempotency_race_guard(
     *,
     response: SnapshotCreatedResponse,
     idempotency_meta: tuple[str, str, str] | None,
-) -> SnapshotCreatedResponse:
+) -> tuple[SnapshotCreatedResponse, bool]:
     if idempotency_meta is not None:
         key_val, endpoint_val, scope_val = idempotency_meta
         session.add(
@@ -395,9 +400,9 @@ async def _commit_with_idempotency_race_guard(
                 session, key=key_val, endpoint=endpoint_val, actor_scope=scope_val
             )
             if cached is not None:
-                return cached
+                return cached, True
         raise
-    return response
+    return response, False
 
 
 def _validate_idempotency_key(raw_key: str | None) -> str | None:
@@ -442,7 +447,7 @@ async def ingest_agent_snapshot(
     actor: ActorContext,
     payload: SnapshotIngestRequest,
     idempotency_key: str | None = None,
-) -> SnapshotCreatedResponse:
+) -> tuple[SnapshotCreatedResponse, bool]:
     """Ingest snapshot pushed directly by an enrolled agent (LAN or Relay)."""
     clean_key = _validate_idempotency_key(idempotency_key)
     endpoint = "POST /api/v1/snapshots"
@@ -456,7 +461,7 @@ async def ingest_agent_snapshot(
             actor_scope=actor_scope,
         )
         if cached is not None:
-            return cached
+            return cached, True
         idempotency_meta = (clean_key, endpoint, actor_scope)
 
     source = "relay_push" if payload.connectivity_mode == "relay" else "agent_push"
@@ -492,12 +497,13 @@ async def ingest_agentless_snapshot(
         repos=payload.repos,
         lynis=payload.lynis,
     )
-    return await _persist_snapshot_pipeline(
+    response, _ = await _persist_snapshot_pipeline(
         session,
         payload=converted,
         actor=actor,
         ingestion_source="agentless_ssh",
     )
+    return response
 
 
 async def ingest_airgapped_bundle(
@@ -515,10 +521,11 @@ async def ingest_airgapped_bundle(
         actor=actor,
         raw_bytes=raw_bytes,
     )
-    return await _persist_snapshot_pipeline(
+    response, _ = await _persist_snapshot_pipeline(
         session,
         payload=validated.snapshot,
         actor=actor,
         ingestion_source="offline_bundle",
         bundle_sha256=validated.bundle_sha256,
     )
+    return response

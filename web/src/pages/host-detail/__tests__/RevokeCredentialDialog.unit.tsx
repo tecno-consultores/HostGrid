@@ -25,6 +25,8 @@ describe("RevokeCredentialDialog", () => {
     );
 
     expect(screen.getByText("Revocar credencial del agente en srv-dmz-01")).toBeInTheDocument();
+    expect(document.querySelector("dialog h2#revoke-cred-title")).not.toBeNull();
+    expect(document.querySelector("dialog h1")).toBeNull();
     expect(screen.queryByRole("alert", { hidden: true })).not.toBeInTheDocument();
 
     const input = screen.getByLabelText(/Justificación para bitácora WORM/i);
@@ -33,8 +35,13 @@ describe("RevokeCredentialDialog", () => {
     expect(onChangeRationale).toHaveBeenCalledWith("Clave rotada");
 
     const cancelBtn = screen.getByRole("button", { name: "Cancelar", hidden: true });
+    expect(cancelBtn).toHaveAttribute("data-autofocus");
     fireEvent.click(cancelBtn);
     expect(onClose).toHaveBeenCalledTimes(1);
+
+    const dialogEl = document.querySelector("dialog")!;
+    fireEvent(dialogEl, new Event("close"));
+    expect(onClose).toHaveBeenCalledTimes(2);
 
     const submitBtn = screen.getByRole("button", { name: "Confirmar revocación", hidden: true });
     expect(submitBtn).not.toBeDisabled();

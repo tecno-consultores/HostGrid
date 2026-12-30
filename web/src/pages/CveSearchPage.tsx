@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { CalendarClock, Database, RefreshCw, Search } from "lucide-react";
 import { ApiError, hostGridApi } from "../api/client";
@@ -57,19 +57,40 @@ export function CveSearchPage() {
   const [eolImportResult, setEolImportResult] = useState<EolCatalogImportResponse | null>(null);
   const [eolReevalResult, setEolReevalResult] = useState<EolFleetReevaluateResponse | null>(null);
 
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const eolAbortRef = useRef<AbortController | null>(null);
+  const manualJobAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+      eolAbortRef.current?.abort();
+      manualJobAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadEolCatalog = useCallback(async (familyFilter: string, offset = 0) => {
+    eolAbortRef.current?.abort();
+    const controller = new AbortController();
+    eolAbortRef.current = controller;
     setEolLoading(true);
     setEolError(null);
     try {
-      const res = await hostGridApi.listEolCatalog(familyFilter, PAGE_LIMIT, offset);
+      const res = await hostGridApi.listEolCatalog(
+        familyFilter,
+        PAGE_LIMIT,
+        offset,
+        controller.signal
+      );
       setEolItems(res.items);
       setEolTotal(res.total);
       setEolOffset(offset);
       setEolLoaded(true);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setEolError(err instanceof ApiError ? err.detail : "Error cargando catálogo EOL offline.");
     } finally {
-      setEolLoading(false);
+      if (!controller.signal.aborted) setEolLoading(false);
     }
   }, []);
 
@@ -128,16 +149,20 @@ export function CveSearchPage() {
   const handleSearch = async (evt: FormEvent<HTMLFormElement>) => {
     evt.preventDefault();
     if (!query.trim()) return;
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     setLoading(true);
     setError(null);
     setResultOffset(0);
     try {
-      const res = await hostGridApi.searchCves(query.trim());
+      const res = await hostGridApi.searchCves(query.trim(), controller.signal);
       setResult(res);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setError(err instanceof ApiError ? err.detail : "Error realizando búsqueda inversa.");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
 
@@ -187,25 +212,62 @@ export function CveSearchPage() {
   };
 
   const refreshAsyncJob = useCallback(async (jobId: string) => {
+    manualJobAbortRef.current?.abort();
+    const controller = new AbortController();
+    manualJobAbortRef.current = controller;
     try {
-      const updated = await hostGridApi.getOpsJob(jobId);
+      const updated = await hostGridApi.getOpsJob(jobId, controller.signal);
       setAsyncJob(updated);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setSyncError(
         err instanceof ApiError ? err.detail : "Error consultando estado del trabajo en 2º plano."
       );
     }
   }, []);
 
+  const asyncJobId = asyncJob?.id ?? null;
+  const asyncJobStatus = asyncJob?.status ?? null;
+
   useEffect(() => {
-    if (!asyncJob || (asyncJob.status !== "pending" && asyncJob.status !== "running")) {
+    if (!asyncJobId || (asyncJobStatus !== "pending" && asyncJobStatus !== "running")) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      void refreshAsyncJob(asyncJob.id);
+    let cancelled = false;
+    let timerId: number | undefined;
+    let activeController: AbortController | null = null;
+
+    const poll = async () => {
+      activeController = new AbortController();
+      try {
+        const updated = await hostGridApi.getOpsJob(asyncJobId, activeController.signal);
+        if (cancelled) return;
+        setAsyncJob(updated);
+        if (updated.status === "pending" || updated.status === "running") {
+          timerId = window.setTimeout(() => {
+            void poll();
+          }, 3000);
+        }
+      } catch (err) {
+        if (cancelled || activeController.signal.aborted) return;
+        setSyncError(
+          err instanceof ApiError
+            ? err.detail
+            : "Error consultando estado del trabajo en 2º plano."
+        );
+      }
+    };
+
+    timerId = window.setTimeout(() => {
+      void poll();
     }, 3000);
-    return () => window.clearInterval(timer);
-  }, [asyncJob, refreshAsyncJob]);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      activeController?.abort();
+    };
+  }, [asyncJobId, asyncJobStatus]);
 
   const handleRescanFleetAsync = async () => {
     setSyncing(true);
@@ -522,17 +584,28 @@ export function CveSearchPage() {
               </select>
             </div>
 
-            {isAdmin && (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={eolSaving}
-                onClick={() => void handleReevaluateEol()}
-                className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                disabled={eolLoading}
+                onClick={() => void loadEolCatalog(eolFamilyFilter, eolOffset)}
+                className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Re-evaluar EOL de Flota</span>
+                <span>Actualizar catálogo EOL</span>
               </button>
-            )}
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={eolSaving}
+                  onClick={() => void handleReevaluateEol()}
+                  className="inline-flex min-h-7 pointer-coarse:min-h-[44px] items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Re-evaluar EOL de Flota</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div

@@ -7,7 +7,14 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.common import PaginatedResponse, StrictBaseModel, sanitize_single_line
+from app.schemas.common import (
+    PaginatedResponse,
+    StrictBaseModel,
+    normalize_cve_feed_payload,
+    normalize_optional_blank_to_none,
+    normalize_single_line,
+    normalize_string_list,
+)
 from app.schemas.enrollment import ConnectivityMode, EnvironmentType
 
 
@@ -69,10 +76,10 @@ class HostUpdateRequest(StrictBaseModel):
     environment: EnvironmentType | None = None
     connectivity_mode: ConnectivityMode | None = None
 
-    @field_validator("hostname")
+    @field_validator("hostname", mode="before")
     @classmethod
-    def _clean_hostname(cls, value: str | None) -> str | None:
-        return sanitize_single_line(value).strip() if value is not None else None
+    def _clean_hostname(cls, value: Any) -> Any:
+        return normalize_single_line(value)
 
 
 class FindingResponse(StrictBaseModel):
@@ -134,10 +141,20 @@ class CveAdvisoryIn(StrictBaseModel):
     summary: str = Field(default="", max_length=2000)
     references: list[str] = Field(default_factory=list)
 
-    @field_validator("ecosystem", "package_name", "summary")
+    @field_validator("cve_id", "ecosystem", "package_name", "summary", mode="before")
     @classmethod
-    def _clean_cve_text(cls, value: str) -> str:
-        return sanitize_single_line(value).strip()
+    def _clean_cve_text(cls, value: Any) -> Any:
+        return normalize_single_line(value)
+
+    @field_validator("fixed_version", mode="before")
+    @classmethod
+    def _clean_fixed_version(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
+
+    @field_validator("references", mode="before")
+    @classmethod
+    def _clean_references(cls, value: Any) -> Any:
+        return normalize_string_list(value)
 
 
 class CveSyncRequest(StrictBaseModel):
@@ -160,12 +177,15 @@ class CveFeedImportRequest(StrictBaseModel):
     payload: str = Field(min_length=2, max_length=2_000_000)
     rescan_fleet: bool = False
 
-    @field_validator("ecosystem")
+    @field_validator("ecosystem", mode="before")
     @classmethod
-    def _clean_ecosystem(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return sanitize_single_line(value).strip() or None
+    def _clean_ecosystem(cls, value: Any) -> Any:
+        return normalize_optional_blank_to_none(value)
+
+    @field_validator("payload", mode="before")
+    @classmethod
+    def _clean_payload(cls, value: Any) -> Any:
+        return normalize_cve_feed_payload(value)
 
 
 class CveFeedImportResponse(StrictBaseModel):

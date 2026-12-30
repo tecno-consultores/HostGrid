@@ -121,14 +121,22 @@ func validateManifestBounds(manifest ToolManifest, pinnedPubKeyB64 string) error
 }
 
 func computeFileSHA256(path string) (string, error) {
+	return computeFileSHA256Bounded(path, MaxToolUncompressedBytes)
+}
+
+func computeFileSHA256Bounded(path string, maxBytes int64) (string, error) {
 	f, err := os.Open(path) // #nosec G304 -- hashing validated tool binary path inside toolsBaseDir
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, MaxToolUncompressedBytes)); err != nil {
+	n, err := io.Copy(h, io.LimitReader(f, maxBytes+1))
+	if err != nil {
 		return "", err
+	}
+	if n > maxBytes {
+		return "", fmt.Errorf("file %q exceeds maximum integrity size (%d bytes)", filepath.Base(path), maxBytes)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -554,13 +562,29 @@ func RunIsolatedLynis(ctx context.Context, lynisDir string) (LynisPayload, error
 }
 
 func verifyOptionalLynisMarker(absDir string) error {
-	if _, markerErr := os.Stat(filepath.Join(absDir, binIntegrityMarkerFile)); markerErr != nil {
-		return nil
+	_, markerErr := os.Stat(filepath.Join(absDir, binIntegrityMarkerFile))
+	if markerErr != nil {
+		return handleMissingBinIntegrityMarker(absDir, markerErr)
 	}
 	if !verifyInstalledBinaryIntegrity(absDir, "lynis") {
 		return errors.New("portable lynis binary failed SHA-256 integrity verification")
 	}
 	return nil
+}
+
+func handleMissingBinIntegrityMarker(absDir string, markerErr error) error {
+	if !errors.Is(markerErr, os.ErrNotExist) {
+		return fmt.Errorf("stat lynis integrity marker: %w", markerErr)
+	}
+	if hasManagedArchiveMarker(absDir) {
+		return errors.New("managed portable lynis bundle is missing binary integrity manifest")
+	}
+	return nil
+}
+
+func hasManagedArchiveMarker(absDir string) bool {
+	_, err := os.Stat(filepath.Join(absDir, integrityMarkerFile))
+	return err == nil || !errors.Is(err, os.ErrNotExist)
 }
 
 func resolveLynisBinary(lynisDir string) (string, string, error) {

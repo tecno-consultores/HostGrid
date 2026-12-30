@@ -26,7 +26,7 @@ BASH_QA_IMAGE ?= sinfallas/base-bash-qa@sha256:9aa9aff39303b33268917378585f1706c
 PY_UV_IMAGE ?= sinfallas/base-python-uv:3.15@sha256:74c174a5e7f7eaa76a37f76e299ef0262e072e2c892b15fd4b4273c6f7a6175d
 
 DOCKER_USER := -u $$(id -u):$$(id -g)
-DOCKER_HARDEN := --rm --restart=no --init --cpus=2 --memory=2g --pids-limit=256 --security-opt=no-new-privileges:true
+DOCKER_HARDEN := --rm --restart=no --init --cap-drop=ALL --cpus=2 --memory=2g --pids-limit=256 --security-opt=no-new-privileges:true
 
 .PHONY: help build-agent lint-agent test-agent \
         build-relay lint-relay test-relay \
@@ -264,9 +264,7 @@ build-web: ## Compila bundle de producción del frontend en contenedor Node efí
 		"$(NODE_IMAGE)" sh -c 'set -eu; cp -r /src /tmp/web; rm -rf /tmp/web/node_modules /tmp/web/dist /tmp/web/coverage; cd /tmp/web && npm ci --ignore-scripts --no-audit --no-fund && npm run build && rm -rf /out/* && cp -r /tmp/web/dist/. /out/'
 
 package-linux: build-agent build-relay ## Empaqueta binarios estáticos como .deb y .rpm en contenedor Docker
-	@if ! docker image inspect hostgrid-packager:local >/dev/null 2>&1; then \
-		docker build -t hostgrid-packager:local -f "$(CURDIR)/deploy/Dockerfile.packager" "$(CURDIR)"; \
-	fi
+	docker build -q -t hostgrid-packager:local - < "$(CURDIR)/deploy/Dockerfile.packager"
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-v "$(CURDIR):$(CURDIR)" \
@@ -298,7 +296,7 @@ sbom: ## Genera SBOM CycloneDX 1.5 JSON (y firma Ed25519 si SBOM_PRIVKEY está d
 test: test-server test-agent test-relay test-web ## Ejecuta todas las suites de pruebas (server, agent, relay, web)
 
 test-pg: ## Ejecuta pruebas reales de integración contra PostgreSQL 17 efímero
-	PG_IMAGE="$(PG_IMAGE)" PY_IMAGE="$(PY_IMAGE)" "$(CURDIR)/scripts/test-postgres.sh"
+	PG_IMAGE="$(PG_IMAGE)" PY_UV_IMAGE="$(PY_UV_IMAGE)" "$(CURDIR)/scripts/test-postgres.sh"
 
 backup-pg: ## Respalda PostgreSQL 17 en formato custom + SHA-256 (BACKUP_ARGS="...")
 	PG_IMAGE="$(PG_IMAGE)" "$(CURDIR)/scripts/backup-postgres.sh" $(BACKUP_ARGS)
@@ -320,14 +318,14 @@ scan-trivy: ## Escanea Dockerfiles, Compose y dependencias con Trivy (0 HIGH/CRI
 		-v "$(CURDIR):/workspace:ro" \
 		-v "$(CURDIR)/.agents/.cache/trivy-db:/tmp/trivy-cache" \
 		-w /workspace \
-		"$(TRIVY_IMAGE)" config --timeout 10m --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
+		"$(TRIVY_IMAGE)" config --config /workspace/.trivy.yaml --timeout 10m --severity HIGH,CRITICAL --exit-code 1 .
 	docker run $(DOCKER_HARDEN) $(DOCKER_USER) \
 		-e HOME=/tmp \
 		-e TRIVY_CACHE_DIR=/tmp/trivy-cache \
 		-v "$(CURDIR):/workspace:ro" \
 		-v "$(CURDIR)/.agents/.cache/trivy-db:/tmp/trivy-cache" \
 		-w /workspace \
-		"$(TRIVY_IMAGE)" fs --scanners vuln,secret,misconfig --db-repository public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2 --timeout 10m --severity HIGH,CRITICAL --exit-code 1 --skip-dirs web/node_modules,dist,deploy/certs .
+		"$(TRIVY_IMAGE)" fs --config /workspace/.trivy.yaml --scanners vuln,secret --db-repository public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2 --timeout 10m --severity HIGH,CRITICAL --exit-code 1 .
 
 generate-pki: ## Genera PKI TLS 1.3/mTLS y par Ed25519 en deploy/certs/ en contenedor Docker (admite PKI_ARGS="...")
 	docker run $(DOCKER_HARDEN) --network none $(DOCKER_USER) \
@@ -385,6 +383,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	HOSTGRID_E2E_APP_DB_PASSWORD=ephemeral_e2e_app_db_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
 	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
+	HOSTGRID_E2E_VAULT_KEYRING_JSON='{"k1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}' \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
 	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
@@ -394,6 +393,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	HOSTGRID_E2E_APP_DB_PASSWORD=ephemeral_e2e_app_db_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
 	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
+	HOSTGRID_E2E_VAULT_KEYRING_JSON='{"k1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}' \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
 	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
@@ -404,6 +404,7 @@ validate-compose: ## Valida sintaxis de docker-compose.yml, overlay syslog, inte
 	HOSTGRID_E2E_APP_DB_PASSWORD=ephemeral_e2e_app_db_validation_only \
 	HOSTGRID_E2E_JWT_SECRET=ephemeral_e2e_validation_secret_only \
 	HOSTGRID_E2E_AUDIT_HMAC_KEY=ephemeral_e2e_audit_hmac_validation_key_0123 \
+	HOSTGRID_E2E_VAULT_KEYRING_JSON='{"k1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}' \
 	HOSTGRID_E2E_ADMIN_PASSWORD=ephemeral_e2e_admin_only \
 	HOSTGRID_E2E_ED25519_PUB_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
 	HOSTGRID_E2E_ED25519_PRIV_B64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
@@ -457,7 +458,7 @@ qa-bdd: ## Compuerta QA-11X L06 (Karate Labs BDD API + Web contra Control Plane 
 qa-e2e-browser: ## Compuerta QA-11X L07 (Playwright Chromium real + @axe-core/playwright WCAG 2.2 AA)
 	@trap 'rc=$$?; if [ "$$rc" -ne 0 ]; then docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e logs --tail=80 || true; fi; docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e down -v --remove-orphans; exit "$$rc"' EXIT INT TERM; \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e build web && \
-	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e up -d --wait --wait-timeout 120 web && \
+	QA_UID=$$(id -u) QA_GID=$$(id -g) HOSTGRID_AUTH_RATE_LIMIT_PER_MIN=60 HOSTGRID_NGINX_AUTH_RATE_PER_MIN=60 HOSTGRID_NGINX_AUTH_BURST=30 docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e up -d --wait --wait-timeout 120 web && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile e2e run --rm -T --no-deps playwright
 
 qa-mutation: ## Compuerta QA-11X L08 (mutación real Mutmut en server/ + Stryker en web/ con MSI >= 80%)
@@ -507,6 +508,7 @@ qa-perf-fleet: ## Compuerta QA-11X L10 (k6 carga concurrente de flota: 20 agente
 	docker compose -f "$(QA_COMPOSE_FILE)" --profile load-fleet run --rm -T --no-deps k6-fleet
 
 qa-chaos: ## Compuerta QA-11X L12 (observabilidad Prometheus + caos socketless chaos-proxy + carga + verificación WORM)
+	@mkdir -p "$(CURDIR)/reports"
 	@trap 'docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos down -v --remove-orphans' EXIT INT TERM; \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos up -d --wait --wait-timeout 90 api prometheus chaos-proxy && \
 	QA_UID=$$(id -u) QA_GID=$$(id -g) docker compose -f "$(QA_COMPOSE_FILE)" --profile chaos run --rm -T -e API_BASE_URL=http://chaos-proxy:18080 k6-smoke && \
@@ -526,7 +528,7 @@ clean-cache: ## Limpia cachés técnicas de Nivel 1 (conserva reportes e imágen
 
 qa-clean: clean-cache ## Alias de limpieza de cachés QA-11X
 
-qa-all: qa-lint qa-unit qa-parity scan-trivy qa-calm certify ## Pirámide QA-11X completa (sin git push)
+qa-all: qa-lint qa-unit qa-parity qa-contracts scan-trivy qa-calm certify ## Pirámide QA-11X completa (sin git push)
 
 up: ## Levanta el stack de Control Plane + DB + Frontend con Docker Compose
 	@test -f "$(ENV_FILE)" || { echo "Falta $(ENV_FILE). Copie deploy/.env.example y configure secretos."; exit 1; }

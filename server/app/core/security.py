@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -90,11 +90,15 @@ def create_access_token(
     expire_minutes: int,
     token_version: int = 1,
     session_started_at: int | None = None,
+    max_exp_ts: int | None = None,
 ) -> tuple[str, datetime]:
     """Create a signed HS256 JWT access token and return (token, expires_at)."""
     now = utc_now()
     now_ts = int(now.timestamp())
-    expires_at = now + timedelta(minutes=expire_minutes)
+    exp_ts = now_ts + (expire_minutes * 60)
+    if max_exp_ts is not None:
+        exp_ts = min(exp_ts, max_exp_ts)
+    expires_at = datetime.fromtimestamp(exp_ts, tz=UTC)
     claims = {
         "sub": str(user_id),
         "username": username,
@@ -102,7 +106,7 @@ def create_access_token(
         "tv": token_version,
         "iat": now_ts,
         "sat": session_started_at if session_started_at is not None else now_ts,
-        "exp": int(expires_at.timestamp()),
+        "exp": exp_ts,
         "jti": str(uuid4()),
     }
     token = jwt.encode(claims, secret, algorithm="HS256")

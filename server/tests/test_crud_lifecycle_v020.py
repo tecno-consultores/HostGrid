@@ -7,16 +7,18 @@ import io
 import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
 from app.core.config import Settings
 from app.core.security import sha256_hex
 from app.db.models import AuditLog, ToolBundle
-from mutmut_gates import evaluate_mutmut_results
+from mutmut_gates import _run_mutmut_suite, evaluate_mutmut_results
 from tests.conftest import login_as
 
 
@@ -36,6 +38,29 @@ def test_mutmut_gate_fails_closed_on_zero_mutants() -> None:
     assert evaluate_mutmut_results(10, 0, 0, 0, no_tests=1) == 0.0
     assert evaluate_mutmut_results(10, 0, 0, 0, not_checked=1) == 0.0
     assert evaluate_mutmut_results(10, 0, 0, 0, no_tests=2, not_checked=3) == 0.0
+
+
+def test_l02_mutmut_gate_unlinks_stale_stats_before_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-02: _run_mutmut_suite removes stale mutants/mutmut-cicd-stats.json before mutmut run."""
+    monkeypatch.chdir(tmp_path)
+    mutants_dir = tmp_path / "mutants"
+    mutants_dir.mkdir()
+    stale = mutants_dir / "mutmut-cicd-stats.json"
+    stale.write_text('{"killed": 99}', encoding="utf-8")
+    seen_exists_at_run: list[bool] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        if len(cmd) > 1 and cmd[1] == "run":
+            seen_exists_at_run.append(stale.exists())
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr("mutmut_gates.subprocess.run", _fake_run)
+    out = _run_mutmut_suite("mutmut")
+    assert seen_exists_at_run == [False]
+    assert out == Path("mutants/mutmut-cicd-stats.json")
 
 
 async def test_fleet_kpi_summary_and_host_patch_delete_crud(

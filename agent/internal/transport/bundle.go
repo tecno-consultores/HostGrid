@@ -233,8 +233,7 @@ func deriveBundleHMACKey(agentCredential string) []byte {
 	return hkdfSHA256SingleBlock([]byte(credHash), []byte(bundleHMACSalt), []byte(bundleHMACInfo))
 }
 
-// DeriveExpectedBundleHMACForTest returns the base64 HKDF-SHA256 HMAC signature for manifestBytes.
-func DeriveExpectedBundleHMACForTest(agentCredential string, manifestBytes []byte) string {
+func computeBundleHMAC(agentCredential string, manifestBytes []byte) string {
 	key := deriveBundleHMACKey(agentCredential)
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write(manifestBytes)
@@ -247,7 +246,7 @@ func computeBundleSignature(manifestBytes []byte, sigMode string, opts ExportOpt
 		sig := ed25519.Sign(opts.Ed25519PrivKey, manifestBytes)
 		return []byte(base64.StdEncoding.EncodeToString(sig))
 	case "hmac_host":
-		return []byte(DeriveExpectedBundleHMACForTest(opts.AgentCredential, manifestBytes))
+		return []byte(computeBundleHMAC(opts.AgentCredential, manifestBytes))
 	default:
 		return []byte("sha256_integrity_only")
 	}

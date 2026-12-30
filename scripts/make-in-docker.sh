@@ -28,9 +28,7 @@ if [ "$#" -gt 0 ]; then
     done
 fi
 
-if ! docker image inspect "$MAKE_IMAGE" >/dev/null 2>&1; then
-    docker build -t "$MAKE_IMAGE" - < "$ROOT_DIR/deploy/Dockerfile.make"
-fi
+docker build -q -t "$MAKE_IMAGE" - < "$ROOT_DIR/deploy/Dockerfile.make" >/dev/null
 
 exec docker run --rm --restart=no --init --network none --read-only \
     --cap-drop=ALL \

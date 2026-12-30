@@ -7,9 +7,10 @@ import type { DriftResponse } from "../../types/api";
 
 interface DriftTabProps {
   readonly snapshotId: string;
+  readonly refreshNonce?: number;
 }
 
-export function DriftTab({ snapshotId }: DriftTabProps) {
+export function DriftTab({ snapshotId, refreshNonce = 0 }: DriftTabProps) {
   const [drift, setDrift] = useState<DriftResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -17,15 +18,16 @@ export function DriftTab({ snapshotId }: DriftTabProps) {
   useEffect(() => {
     if (!snapshotId) {
       setDrift(null);
-      return;
+      setError(null);
+      setLoading(false);
+      return undefined;
     }
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     hostGridApi
-      .getSnapshotDrift(snapshotId)
+      .getSnapshotDrift(snapshotId, controller.signal)
       .then((res) => {
-        if (!active) return;
         if (res && res.summary && Array.isArray(res.items)) {
           setDrift(res);
         } else {
@@ -33,17 +35,15 @@ export function DriftTab({ snapshotId }: DriftTabProps) {
         }
       })
       .catch((err) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setDrift(null);
         setError(err instanceof ApiError ? err.detail : "Error consultando drift del snapshot.");
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
-    return () => {
-      active = false;
-    };
-  }, [snapshotId]);
+    return () => controller.abort();
+  }, [snapshotId, refreshNonce]);
 
   return (
     <div className="mt-4 space-y-3">

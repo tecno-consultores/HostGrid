@@ -5,6 +5,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+DIST_DIR="${HOSTGRID_PKG_DIST_DIR:-$ROOT_DIR/dist}"
 VERSION="0.3.2"
 OUT_DIR="$ROOT_DIR/dist/packages"
 
@@ -110,25 +111,35 @@ fi
 EOF
 }
 
-write_relay_postinst() {
-    cat <<'EOF' > "$1"
-#!/bin/sh
-set -e
+write_relay_post_body() {
+    cat <<'EOF'
 if ! getent group hostgrid >/dev/null 2>&1; then
     if command -v groupadd >/dev/null 2>&1; then
         groupadd --system hostgrid
     elif command -v addgroup >/dev/null 2>&1; then
-        addgroup --system hostgrid
+        if addgroup --help 2>&1 | grep -Fq -- '--system'; then
+            addgroup --system hostgrid
+        else
+            addgroup -S hostgrid
+        fi
     fi
 fi
 if ! id -u hostgrid >/dev/null 2>&1; then
     if command -v useradd >/dev/null 2>&1; then
         useradd --system -g hostgrid --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
     elif command -v adduser >/dev/null 2>&1; then
-        if getent group hostgrid >/dev/null 2>&1; then
-            adduser --system --ingroup hostgrid --no-create-home --shell /sbin/nologin hostgrid
+        if adduser --help 2>&1 | grep -Fq -- '--system'; then
+            if getent group hostgrid >/dev/null 2>&1; then
+                adduser --system --ingroup hostgrid --no-create-home --shell /sbin/nologin hostgrid
+            else
+                adduser --system --group --no-create-home --shell /sbin/nologin hostgrid
+            fi
         else
-            adduser --system --group --no-create-home --shell /sbin/nologin hostgrid
+            if getent group hostgrid >/dev/null 2>&1; then
+                adduser -S -G hostgrid -H -D -s /sbin/nologin hostgrid
+            else
+                adduser -S -H -D -s /sbin/nologin hostgrid
+            fi
         fi
     fi
 fi
@@ -146,6 +157,11 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 EOF
+}
+
+write_relay_postinst() {
+    printf '#!/bin/sh\nset -e\n' > "$1"
+    write_relay_post_body >> "$1"
 }
 
 build_deb_package() {
@@ -251,37 +267,7 @@ install -D -m 0640 %{SOURCE2} %{buildroot}/etc/hostgrid/relay.env.example"
         files_block="/usr/local/bin/hostgrid-relay
 %config(noreplace) /etc/systemd/system/hostgrid-relay.service
 %config(noreplace) /etc/hostgrid/relay.env.example"
-        post_block="if ! getent group hostgrid >/dev/null 2>&1; then
-    if command -v groupadd >/dev/null 2>&1; then
-        groupadd --system hostgrid
-    elif command -v addgroup >/dev/null 2>&1; then
-        addgroup --system hostgrid
-    fi
-fi
-if ! id -u hostgrid >/dev/null 2>&1; then
-    if command -v useradd >/dev/null 2>&1; then
-        useradd --system -g hostgrid --no-create-home --home-dir /nonexistent --shell /sbin/nologin hostgrid
-    elif command -v adduser >/dev/null 2>&1; then
-        if getent group hostgrid >/dev/null 2>&1; then
-            adduser --system --ingroup hostgrid --no-create-home --shell /sbin/nologin hostgrid
-        else
-            adduser --system --group --no-create-home --shell /sbin/nologin hostgrid
-        fi
-    fi
-fi
-mkdir -p /etc/hostgrid /var/cache/hostgrid-relay
-chown root:hostgrid /etc/hostgrid
-chmod 0750 /etc/hostgrid
-if [ ! -e /etc/hostgrid/relay.env ] && [ -f /etc/hostgrid/relay.env.example ]; then
-    cp /etc/hostgrid/relay.env.example /etc/hostgrid/relay.env
-    chown root:hostgrid /etc/hostgrid/relay.env
-    chmod 0640 /etc/hostgrid/relay.env
-fi
-chown hostgrid:hostgrid /var/cache/hostgrid-relay
-chmod 0700 /var/cache/hostgrid-relay
-if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload >/dev/null 2>&1 || true
-fi"
+        post_block=$(write_relay_post_body)
         sources_extra="Source1: hostgrid-relay.service
 Source2: relay.env.example"
     fi
@@ -352,7 +338,7 @@ EOF
 rm -f "$OUT_DIR"/*.deb "$OUT_DIR"/*.rpm "$OUT_DIR/SHA256SUMS"
 
 for arch in amd64 arm64 386; do
-    agent_bin="$ROOT_DIR/dist/agent/hostgrid-agent-linux-$arch"
+    agent_bin="$DIST_DIR/agent/hostgrid-agent-linux-$arch"
     if [ ! -f "$agent_bin" ]; then
         printf 'Missing agent binary: %s\n' "$agent_bin" >&2
         exit 1
@@ -362,7 +348,7 @@ for arch in amd64 arm64 386; do
 done
 
 for arch in amd64 arm64; do
-    relay_bin="$ROOT_DIR/dist/relay/hostgrid-relay-linux-$arch"
+    relay_bin="$DIST_DIR/relay/hostgrid-relay-linux-$arch"
     if [ ! -f "$relay_bin" ]; then
         printf 'Missing relay binary: %s\n' "$relay_bin" >&2
         exit 1

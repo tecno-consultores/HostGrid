@@ -682,6 +682,10 @@ gate_08_manifest() {
     run_py_rule_zero "${SCRIPT_DIR}/bump_version_11x.py" --workspace "${REPO_ROOT}" --check || return $?
   fi
   if [ "${verified_manifest}" -eq 0 ]; then
+    if [ "${IS_UPSTREAM_BLUEPRINTS_REPO}" -eq 0 ] && [ ! -f "${REPO_ROOT}/manifest.json" ] && [ ! -f "${REPO_ROOT}/scripts/generar-manifiesto.py" ]; then
+      printf '✔ [Manifest Sync] N/A en repositorio consumidor (sin manifest.json upstream).\n'
+      return 0
+    fi
     printf '⚠️ [SKIPPED] sync_governance.py/manifest.json y generar-manifiesto.py no encontrados.\n'
     return 20
   fi
