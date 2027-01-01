@@ -2,6 +2,9 @@
 Description=HostGrid Security Posture & Governed Patching Agent
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=/etc/hostgrid/agent.json
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple

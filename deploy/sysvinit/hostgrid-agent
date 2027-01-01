@@ -1,8 +1,8 @@
 #!/bin/sh
 ### BEGIN INIT INFO
 # Provides:          hostgrid-agent
-# Required-Start:    $network $local_fs
-# Required-Stop:     $network $local_fs
+# Required-Start:    $network $local_fs $remote_fs
+# Required-Stop:     $network $local_fs $remote_fs
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
 # Short-Description: HostGrid Security Posture & Governed Patching Agent
@@ -14,7 +14,7 @@ set -eu
 NAME="${NAME:-hostgrid-agent}"
 DAEMON="${DAEMON:-/usr/local/bin/hostgrid-agent}"
 CONFIG="${CONFIG:-/etc/hostgrid/agent.json}"
-PIDFILE="${PIDFILE:-/var/run/hostgrid-agent.pid}"
+PIDFILE="${PIDFILE:-/run/hostgrid-agent.pid}"
 LOGFILE="${LOGFILE:-/var/log/hostgrid-agent.log}"
 HOSTGRID_SYSLOG="${HOSTGRID_SYSLOG:-0}"
 HOSTGRID_AGENT_EXTRA_ARGS="${HOSTGRID_AGENT_EXTRA_ARGS:-}"
@@ -128,10 +128,10 @@ do_status() {
 case "${1:-}" in
     start) do_start ;;
     stop) do_stop ;;
-    restart) do_stop; do_start ;;
+    restart|force-reload) do_stop; do_start ;;
     status) do_status ;;
     *)
-        printf 'Usage: %s {start|stop|restart|status}\n' "$0" >&2
+        printf 'Usage: %s {start|stop|restart|force-reload|status}\n' "$0" >&2
         exit 2
         ;;
 esac
